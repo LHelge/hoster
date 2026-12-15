@@ -182,7 +182,7 @@ mod tests {
         )
     }
 
-    /// Runs a TLS handshake in memory between a server using `resolver` and a ring client
+    /// Runs a TLS handshake in memory between a server using `resolver` and an aws-lc-rs client
     /// trusting `roots`, connecting to `name` (with or without SNI). Returns the leaf the client
     /// was served.
     fn handshake(
@@ -191,7 +191,7 @@ mod tests {
         name: &str,
         sni: bool,
     ) -> Result<CertificateDer<'static>, rustls::Error> {
-        let provider = Arc::new(crate::tls::Ring::provider());
+        let provider = Arc::new(crate::tls::Provider::get());
         let server_config = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()

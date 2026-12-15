@@ -276,6 +276,8 @@ impl OrchestratorRuntime {
 }
 
 fn main() -> ExitCode {
+    // Before Pingora or any client can make ring the default (ADR-0074).
+    tls::Provider::install_default();
     let cli = Cli::parse();
     let result = OrchestratorRuntime::build()
         .map_err(|err| anyhow::Error::new(err).context("building the tokio runtime"))

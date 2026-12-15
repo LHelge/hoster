@@ -11,7 +11,7 @@ The library behaviour this design depends on was checked against crate sources a
 | Topic | Version checked | How it was checked | Finding |
 |---|---|---|---|
 | Pingora | `pingora` / `pingora-core` / `pingora-proxy` / `pingora-rustls` **0.9.1** (released 2026-11-03), MSRV 1.85 | crate source | See §1.1. |
-| Pingora + rustls dynamic certs | pingora-core 0.9.1, `listeners/tls/rustls/mod.rs` | crate source | `TlsSettings::set_cert_resolver(Arc<dyn ResolvesServerCert>)` exists. When it is set, cert/key paths are ignored. The rustls backend does **not** call `TlsAccept::certificate_callback`; it logs a warning pointing to `ResolvesServerCert`. That callback only works on the OpenSSL/BoringSSL backends. `pingora-rustls` depends on `rustls 0.23` with the **`ring`** provider and installs it as the process default. Current rustls is 0.23.49, which deprecates its `ring` provider; hoster reaches it through `src/tls.rs` (ADR-0037). |
+| Pingora + rustls dynamic certs | pingora-core 0.9.1, `listeners/tls/rustls/mod.rs` | crate source | `TlsSettings::set_cert_resolver(Arc<dyn ResolvesServerCert>)` exists. When it is set, cert/key paths are ignored. The rustls backend does **not** call `TlsAccept::certificate_callback`; it logs a warning pointing to `ResolvesServerCert`. That callback only works on the OpenSSL/BoringSSL backends. `pingora-rustls` depends on `rustls 0.23` with the **`ring`** provider and installs it as the process default. Current rustls is 0.23.49, which deprecates its `ring` provider. `install_default` does nothing when a default exists, so hoster installs **aws-lc-rs** first (`src/tls.rs`, ADR-0074). |
 | instant-acme | **0.8.6** | crate source + `examples/provision.rs` | See §1.2. |
 | bollard | **0.22.0** (bollard-stubs `=1.57.0-rc.29.10.0`) | crate source | See §1.3. |
 | ghcr tag → digest | registry API, live | `curl` against `ghcr.io` | See §1.4. |
@@ -75,8 +75,8 @@ The library behaviour this design depends on was checked against crate sources a
   `finalize_csr()` takes your own CSR.
 - **Renewal info.** ARI (`Account::renewal_info`, RFC 9773) is available behind the `time`
   feature.
-- **Crypto provider.** The default features pull in **aws-lc-rs**, while Pingora uses **ring**.
-  instant-acme has a `ring` feature, and hoster uses ring throughout (ADR-0037).
+- **Crypto provider.** hoster builds it with the `aws-lc-rs` feature (ADR-0074). Its HTTP client
+  uses the process default rustls provider, so that must be installed before the account is.
 
 ### 1.3 bollard 0.22.0
 
@@ -996,7 +996,10 @@ pipeline: bytes behind a request are dropped and the connection is closed after 
   (`:authority` or `Host`, without port or trailing dot, any case) with it and answers `421` on a
   mismatch (ADR-0032).
 - **Building certified keys.** `CertifiedKey`s are built with the same rustls crypto provider
-  Pingora installs (`ring`), using `rustls::crypto::ring::sign::any_supported_type`.
+  the listener uses (aws-lc-rs), with `rustls::crypto::aws_lc_rs::sign::any_supported_type`.
+- **Key exchange.** X25519MLKEM768 where the client offers it, else a classical group. The
+  listener takes the process default provider, which hoster installs before building the Pingora
+  server, as Pingora would otherwise install ring (ADR-0074).
 
 ### 7.2 Port 80 (ADR-0015)
 

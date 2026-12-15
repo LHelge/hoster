@@ -263,10 +263,10 @@ impl ProviderKind {
         }
     }
 
-    /// The HTTP client every provider uses: rustls with ring (ADR-0037), a request timeout and
+    /// The HTTP client every provider uses: rustls with aws-lc-rs (ADR-0074), a request timeout and
     /// hoster's `User-Agent`.
     fn http_client(self, timeout: Duration) -> Result<reqwest::Client, DeliveryError> {
-        crate::tls::Ring::install_default();
+        crate::tls::Provider::install_default();
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(timeout)

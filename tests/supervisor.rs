@@ -544,8 +544,7 @@ impl<'a> Scanner<'a> {
     /// A TLS handshake on `:443` for `sni` (none: no SNI extension) offering `alpn`, then
     /// `bytes`. Returns what came back, empty when the handshake failed.
     fn tls(&self, sni: Option<&str>, alpn: &str, bytes: &[u8]) -> String {
-        #[expect(deprecated, reason = "hoster uses ring (ADR-0037, src/tls.rs)")]
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -563,6 +562,11 @@ impl<'a> Scanner<'a> {
         let mut answer = Vec::new();
         if stream.write_all(bytes).is_ok() {
             let _ = stream.read_to_end(&mut answer);
+        }
+        // Where there was a handshake, its key exchange was post-quantum: nothing in the real
+        // binary made ring the default provider (ADR-0074).
+        if let Some(group) = conn.negotiated_key_exchange_group() {
+            assert_eq!(group.name(), rustls::NamedGroup::X25519MLKEM768);
         }
         String::from_utf8_lossy(&answer).into_owned()
     }

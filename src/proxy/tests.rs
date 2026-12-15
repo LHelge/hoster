@@ -283,7 +283,7 @@ impl TestCa {
         )
     }
 
-    /// A ring client trusting only this CA, offering `alpn`.
+    /// An aws-lc-rs client trusting only this CA, offering `alpn`.
     fn connector(&self, alpn: &[&[u8]]) -> TlsConnector {
         TlsConnector::from(Arc::new(self.client_config(alpn)))
     }
@@ -292,7 +292,7 @@ impl TestCa {
     pub(crate) fn client_config(&self, alpn: &[&[u8]]) -> ClientConfig {
         let mut roots = RootCertStore::empty();
         roots.add(self.root.clone()).unwrap();
-        let provider = Arc::new(crate::tls::Ring::provider());
+        let provider = Arc::new(crate::tls::Provider::get());
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1868,6 +1868,45 @@ async fn h2_is_negotiated_and_served() {
     let h1 = h.ca.connector(&[b"http/1.1"]);
     let stream = h.handshake(&h1, "app.example.com").await.unwrap();
     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+}
+
+/// ADR-0074: a client that offers the post-quantum hybrid gets it; one that knows only
+/// classical groups, over TLS 1.3 or 1.2, still connects.
+#[tokio::test]
+async fn key_exchange_is_post_quantum_where_the_client_offers_it() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
+    use rustls::{NamedGroup, version};
+
+    let h = Harness::start().await;
+    for (groups, versions, expected) in [
+        (
+            vec![X25519, X25519MLKEM768],
+            vec![&version::TLS13],
+            NamedGroup::X25519MLKEM768,
+        ),
+        (vec![X25519], vec![&version::TLS13], NamedGroup::X25519),
+        (
+            vec![SECP384R1],
+            vec![&version::TLS12],
+            NamedGroup::secp384r1,
+        ),
+    ] {
+        let mut roots = RootCertStore::empty();
+        roots.add(h.ca.root.clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..crate::tls::Provider::get()
+        };
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let stream = h.handshake(&connector, "app.example.com").await.unwrap();
+        let group = stream.get_ref().1.negotiated_key_exchange_group();
+        assert_eq!(group.map(|group| group.name()), Some(expected));
+    }
 }
 
 /// Requests over h2 are routed like h1 ones: the SNI recorded on the connection is visible to

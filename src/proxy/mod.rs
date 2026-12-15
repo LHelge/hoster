@@ -200,6 +200,7 @@ impl Proxy {
             graceful_shutdown_timeout_seconds: Some(config.graceful_shutdown_timeout.as_secs()),
             ..ServerConf::default()
         };
+        crate::tls::Provider::install_default();
         let mut server = Server::new_with_opt_and_conf(None, conf);
         let ProxyState {
             routes,

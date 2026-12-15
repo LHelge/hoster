@@ -583,13 +583,12 @@ async fn pebble_issues_over_http01_and_the_certificate_is_served() {
         .collect();
     assert_eq!(names, vec![format!("DNSName({HOST})")]);
 
-    let client =
-        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Ring::provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyServerCert))
-            .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Provider::get()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServerCert))
+        .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(https).await.unwrap();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(client))
         .connect(ServerName::try_from(HOST).unwrap(), tcp)
@@ -679,7 +678,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyServerCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        crate::tls::Ring::provider()
+        crate::tls::Provider::get()
             .signature_verification_algorithms
             .supported_schemes()
     }

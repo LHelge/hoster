@@ -1,7 +1,7 @@
 //! The GitHub OAuth client (ADR-0021, ADR-0031): authorization code + `state` + PKCE, no
 //! scopes, then one `GET /user` to learn who logged in.
 //!
-//! HTTP goes through reqwest on rustls with the ring provider (ADR-0037) and the platform's
+//! HTTP goes through reqwest on rustls with the aws-lc-rs provider (ADR-0074) and the platform's
 //! roots. Tokens and codes are never logged or put into error messages.
 
 use std::sync::Arc;
@@ -100,7 +100,7 @@ impl GithubOAuth {
             .set_token_uri(TokenUrl::from_url(endpoints.token))
             .set_redirect_uri(RedirectUrl::new(redirect.to_owned())?);
         let tls =
-            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Ring::provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Provider::get()))
                 .with_safe_default_protocol_versions()?;
         let tls = rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier(tls)?
             .with_no_client_auth();

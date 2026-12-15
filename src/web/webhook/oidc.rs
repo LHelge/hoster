@@ -7,7 +7,7 @@
 //! whatever happens. A failed fetch never lets a token through: with no usable key the token is
 //! refused, and with no key set at all the verifier reports itself unavailable.
 //!
-//! The signature is checked with ring directly (ADR-0037). Then the claims: `iss`, `aud`, and
+//! The signature is checked with aws-lc-rs directly (ADR-0074). Then the claims: `iss`, `aud`, and
 //! `exp`/`nbf`/`iat` with 60 s of skew. Single use (`jti`) is the caller's job, as it needs
 //! the state store.
 
@@ -15,10 +15,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Url;
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -266,9 +266,9 @@ impl OidcVerifier {
     const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// A verifier accepting tokens for `audience`, with keys from `jwks_url` (GitHub's,
-    /// [`Self::GITHUB_JWKS`], in production). TLS is rustls with ring (ADR-0037).
+    /// [`Self::GITHUB_JWKS`], in production). TLS is rustls with aws-lc-rs (ADR-0074).
     pub fn new(audience: impl Into<String>, jwks_url: Url) -> anyhow::Result<Self> {
-        crate::tls::Ring::install_default();
+        crate::tls::Provider::install_default();
         let http = reqwest::Client::builder()
             .user_agent(concat!("hoster/", env!("CARGO_PKG_VERSION")))
             .timeout(Self::FETCH_TIMEOUT)

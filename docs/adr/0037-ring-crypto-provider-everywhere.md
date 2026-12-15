@@ -1,6 +1,6 @@
 # ADR-0037: Use the ring crypto provider everywhere
 
-- Status: Accepted (resolves OQ-21)
+- Status: Superseded by ADR-0074 (resolved OQ-21)
 - Date: 2026-11-07
 
 ## Decision

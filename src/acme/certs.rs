@@ -30,7 +30,7 @@ use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 use instant_acme::CertificateIdentifier;
-use rustls::crypto::ring::sign::any_supported_type;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
@@ -138,7 +138,7 @@ impl From<&X509Certificate<'_>> for Validity {
 /// A host's certificate as the proxy serves it.
 #[derive(Debug, Clone)]
 pub struct CertEntry {
-    /// The rustls key and leaf-first chain, built with the ring provider (ADR-0037).
+    /// The rustls key and leaf-first chain, built with the aws-lc-rs provider (ADR-0074).
     pub key: Arc<CertifiedKey>,
     pub validity: Validity,
     /// Who issued the leaf: its issuer's organization and common name (`Let's Encrypt R11`),
@@ -183,7 +183,7 @@ impl fmt::Debug for Certificate {
 }
 
 impl Certificate {
-    /// Parses and checks `chain_pem` and `key_pem` for `host`: the key must be one ring can sign
+    /// Parses and checks `chain_pem` and `key_pem` for `host`: the key must be one aws-lc-rs can sign
     /// with, one certificate in the chain must carry its public key and name `host`, and the chain
     /// is put in leaf-first order whatever order the PEM had.
     fn new(host: &str, chain_pem: Vec<u8>, key_pem: Vec<u8>) -> Result<Self, CertError> {
