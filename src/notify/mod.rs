@@ -266,9 +266,7 @@ impl ProviderKind {
     /// The HTTP client every provider uses: rustls with ring (ADR-0037), a request timeout and
     /// hoster's `User-Agent`.
     fn http_client(self, timeout: Duration) -> Result<reqwest::Client, DeliveryError> {
-        // reqwest is built without a bundled provider; make ring the process default unless
-        // Pingora already did.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::Ring::install_default();
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(timeout)

@@ -544,6 +544,7 @@ impl<'a> Scanner<'a> {
     /// A TLS handshake on `:443` for `sni` (none: no SNI extension) offering `alpn`, then
     /// `bytes`. Returns what came back, empty when the handshake failed.
     fn tls(&self, sni: Option<&str>, alpn: &str, bytes: &[u8]) -> String {
+        #[expect(deprecated, reason = "hoster uses ring (ADR-0037, src/tls.rs)")]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

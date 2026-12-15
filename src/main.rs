@@ -27,6 +27,7 @@ mod stack;
 mod stats;
 mod store;
 mod supervisor;
+mod tls;
 mod update;
 mod web;
 

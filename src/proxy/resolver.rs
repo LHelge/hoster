@@ -191,7 +191,7 @@ mod tests {
         name: &str,
         sni: bool,
     ) -> Result<CertificateDer<'static>, rustls::Error> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::Ring::provider());
         let server_config = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()

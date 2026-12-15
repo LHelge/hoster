@@ -17,7 +17,7 @@ askama = "0.16.1"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.23.1"
-bollard = "0.21"
+bollard = "0.22"
 bytes = "1.12.1"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -34,7 +34,7 @@ humantime-serde = "1.1.1"
 icondata = { version = "0.7.0", default-features = false, features = ["lucide"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen", "time", "x509-parser"] }
 log = "0.4.35"
-nix = { version = "0.31.3", features = ["hostname", "net"] }
+nix = { version = "0.32.0", features = ["hostname", "net"] }
 oauth2 = { version = "5.0.0", default-features = false }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "trace"] }
 pingora = { version = "0.9", default-features = false, features = ["connection_filter", "proxy", "rustls"] }
@@ -71,8 +71,8 @@ axum = { version = "0.8.9", features = ["ws"] }
 figment = { version = "0.10.19", features = ["test"] }
 http-body-util = "0.1.5"
 insta = "1.49.0"
-jsonschema = { version = "0.61.0", default-features = false }
-nix = { version = "0.31.3", features = ["signal"] }
+jsonschema = { version = "0.66.1", default-features = false }
+nix = { version = "0.32.0", features = ["signal"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "logs", "reqwest-client"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "logs"] }
