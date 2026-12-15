@@ -55,7 +55,9 @@ jobs:
 
       # rustup reads rust-toolchain.toml; the action installs cargo-audit with that toolchain.
       - name: Install toolchain
-        run: rustup toolchain install
+        run: |
+          rustup update stable --no-self-update
+          rustup toolchain install
 
       # Pinned by commit: the action gets write access to issues. This is the default branch's
       # node24 build (rustsec/audit-check#48, 2026-03-20); v2.0.0, the newest tag, runs node20.

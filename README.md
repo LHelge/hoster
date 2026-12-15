@@ -26,7 +26,9 @@ rollback and recovery.
 
 ## Development
 
-The toolchain is pinned in `rust-toolchain.toml`; rustup installs it on first use.
+hoster is built with the latest stable Rust, locally and in CI. rustup installs it on first use
+(`rust-toolchain.toml`); run `rustup update stable` to keep up with CI. Older versions are not
+supported.
 
 ```sh
 cargo build                                   # builds the `hoster` binary
