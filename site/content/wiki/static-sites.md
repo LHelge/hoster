@@ -67,9 +67,9 @@ building the image. The deploy step is the same `LHelge/hoster/actions/deploy`
 deploy history shows the short commit SHA. The build step is aphid's GitHub Action:
 
 ```yaml
-- uses: LHelge/aphid@v0.5.1
+- uses: LHelge/aphid@v0.7.0
   with:
-    version: v0.5.1     # the aphid binary; defaults to the latest release
+    version: v0.7.0     # the aphid binary; defaults to the latest release
     config: aphid.toml
     output: dist
     precompress: true   # also write .br and .gz siblings for aphid-server
@@ -104,7 +104,11 @@ log and a failed deploy to fail the run.
 - **Compression:** hoster's proxy does not compress, so the server must. aphid-server sends text
   responses with brotli or gzip, as the client's `Accept-Encoding` prefers. With
   `precompress: true` the build writes `.br` and `.gz` siblings, which are sent as they are.
-  Anything without a sibling is compressed on every request. With nginx, set `gzip on`.
+  Text without a sibling is compressed on every request. With nginx, set `gzip on`.
+- **Caching:** aphid-server 0.7.0 and later sends `Cache-Control: no-cache`, so browsers check for
+  a newer version before they reuse a file, and a deploy shows at once. Its `--cache-control`
+  option changes the header.
+- **Dot-files:** aphid-server 0.7.0 and later answers 404 for them, except under `.well-known`.
 - **Under a prefix:** the prefix is preserved by default ([ADR-0010](https://github.com/LHelge/hoster/blob/main/docs/adr/0010-prefix-preservation-and-forwarded-headers.md)), so a site routed at
   `/docs` must be built with that base path (aphid's, Hugo's or Zola's base URL setting).
   Alternatively, set `strip_prefix = true` on the route, but links in the site must then still
