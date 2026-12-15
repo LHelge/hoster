@@ -273,6 +273,11 @@ impl Harness {
         self.commands.send(AcmeCommand::Retry { host }).unwrap();
     }
 
+    fn renew(&self, host: &str) {
+        let host = host.to_owned();
+        self.commands.send(AcmeCommand::Renew { host }).unwrap();
+    }
+
     async fn next(&mut self) -> AcmeEvent {
         self.events.recv().await.expect("the task is running")
     }
@@ -463,6 +468,63 @@ async fn retry_now_attempts_at_once_but_never_inside_the_backoff() {
     h.pass(MINUTE).await;
     assert_eq!(h.acme.attempts("notes.example.com").len(), 3);
     assert_eq!(h.sent(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn renew_now_renews_a_certificate_that_is_not_due_once_it_is_two_days_old() {
+    let mut h = Harness::start(90 * DAY);
+    h.next().await;
+    h.ensure(&["notes.example.com"]);
+    h.next().await;
+
+    // Too young, and a host nobody ensured.
+    h.pass(47 * HOUR).await;
+    h.renew("notes.example.com");
+    h.renew("other.example.com");
+    h.pass(MINUTE).await;
+    assert_eq!(h.sent(), []);
+
+    // Two requests queued at once order one certificate.
+    h.pass(HOUR).await;
+    h.renew("NOTES.example.com");
+    h.renew("notes.example.com");
+    let event = h.next().await;
+    assert!(
+        matches!(&event, AcmeEvent::Issued { host, renewed: true, .. } if host == "notes.example.com"),
+        "{event:?}"
+    );
+    h.pass(2 * DAY).await;
+    assert_eq!(h.sent(), []);
+    assert_eq!(h.acme.attempts("notes.example.com").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_renew_now_is_retried_with_the_backoff_until_it_succeeds() {
+    let mut h = Harness::start(90 * DAY);
+    h.next().await;
+    h.ensure(&["notes.example.com"]);
+    h.next().await;
+    h.pass(3 * DAY).await;
+
+    h.acme.fail("notes.example.com", true);
+    h.renew("notes.example.com");
+    assert!(matches!(h.next().await, AcmeEvent::Failed { .. }));
+    // Asking again does not shorten the backoff.
+    h.renew("notes.example.com");
+    h.pass(MINUTE).await;
+    assert_eq!(h.sent(), []);
+
+    h.acme.fail("notes.example.com", false);
+    let event = h.next().await;
+    assert_eq!(issued(&event), Some("notes.example.com"), "{event:?}");
+    let attempts = h.acme.attempts("notes.example.com");
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[2] - attempts[1], 5 * MINUTE);
+    assert!(h.store.backoffs.lock().unwrap().is_empty());
+
+    // Done: the next hourly ticks leave it alone.
+    h.pass(5 * HOUR).await;
+    assert_eq!(h.acme.attempts("notes.example.com").len(), 3);
 }
 
 #[test]

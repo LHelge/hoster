@@ -1015,6 +1015,7 @@ It never proxies.
 ```
 loop select! {
   cmd = acme_rx.recv()       => Ensure{hosts}: for each host without a valid cert → issue()
+  cmd = Renew{host}          => not backing off, certificate ≥ 48 h old → issue(), retried until it succeeds (ADR-0073)
   _   = renewal_tick (1h)    => for each cert with < 1/3 lifetime left (or ARI window) → issue()
   _   = shutdown.cancelled() => break
 }
