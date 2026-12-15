@@ -2,9 +2,6 @@
 name = "hoster"
 version = "0.13.1"
 edition = "2024"
-# The minimum is the toolchain pinned in rust-toolchain.toml: CI builds and checks with that
-# version only. Raise both together.
-rust-version = "1.99"
 description = "Single-binary deployment orchestrator for one VPS: rootless podman, embedded proxy with ACME, zero-downtime deploys"
 license = "MIT OR Apache-2.0"
 readme = "README.md"

@@ -87,6 +87,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
+          rustup update stable --no-self-update
           rustup toolchain install
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools

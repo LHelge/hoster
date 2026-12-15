@@ -26,9 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # rustup reads rust-toolchain.toml and installs the pinned toolchain with rustfmt and clippy.
+      # The latest stable: the runner image's copy can be older, and `toolchain install` does not
+      # update one that is there. It adds the components and targets rust-toolchain.toml lists.
       - name: Install toolchain
-        run: rustup toolchain install
+        run: |
+          rustup update stable --no-self-update
+          rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 
@@ -111,7 +114,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install toolchain
-        run: rustup toolchain install
+        run: |
+          rustup update stable --no-self-update
+          rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 
@@ -198,7 +203,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install toolchain
-        run: rustup toolchain install
+        run: |
+          rustup update stable --no-self-update
+          rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 
@@ -217,26 +224,6 @@ jobs:
 
       - name: Check .sqlx/
         run: cargo sqlx prepare --check -- --all-targets
-
-  msrv:
-    name: MSRV (rust-version in Cargo.toml)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      # The development toolchain in rust-toolchain.toml is newer than the declared minimum, so check
-      # that the crate still builds on the `rust-version` it promises.
-      - name: Install MSRV toolchain
-        run: |
-          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
-          test -n "$msrv"
-          rustup toolchain install "$msrv" --profile minimal
-          echo "MSRV=$msrv" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check
-        run: cargo +"$MSRV" check --all-targets --locked
 
   # The slowest job by far (fat LTO), so a pull request only builds when it touches what decides
   # whether the build is static: the dependencies, the toolchain, the build script, the checks
@@ -273,6 +260,7 @@ jobs:
       - name: Install toolchain and musl-tools
         if: steps.needed.outputs.build == 'true'
         run: |
+          rustup update stable --no-self-update
           rustup toolchain install
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
