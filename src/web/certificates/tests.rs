@@ -10,7 +10,7 @@ use axum::http::Request;
 use tempfile::TempDir;
 
 use super::*;
-use crate::acme::{PublicAddresses, Resolve};
+use crate::acme::{ChainLink, KeyType, PublicAddresses, Resolve};
 use crate::config::PortRange;
 use crate::ports::PortAllocator;
 use crate::registry::{Anonymous, RegistryClient};
@@ -91,6 +91,23 @@ fn status(set: impl FnOnce(&mut CertStatus)) -> CertStatus {
     status
 }
 
+/// The details of a P-384 certificate for `host`.
+pub fn details(host: &str, now: SystemTime) -> Arc<CertDetails> {
+    Arc::new(CertDetails {
+        names: vec![host.to_owned()],
+        key: KeyType::EcdsaP384,
+        signature: "ecdsa-with-SHA384".into(),
+        serial: "06:9f:1c:33:a0:5e".into(),
+        sha256: vec!["5e"; 32].join(":"),
+        chain: vec![ChainLink {
+            subject: "YE1".into(),
+            issuer: "Root YE".into(),
+            key: KeyType::EcdsaP384,
+            not_after: now + 700 * 24 * HOUR,
+        }],
+    })
+}
+
 /// An issued admin host, a host failing with a DNS mismatch, and one not attempted yet.
 fn overview(now: SystemTime) -> CertOverview {
     CertOverview {
@@ -104,6 +121,7 @@ fn overview(now: SystemTime) -> CertOverview {
                     not_before: now - 30 * 24 * HOUR,
                     not_after: now + 60 * 24 * HOUR,
                 }),
+                details: Some(details("admin.example.com", now)),
                 status: status(|s| s.dns_checked = true),
                 backoff: None,
                 owner: CertOwner::Admin,
@@ -112,6 +130,7 @@ fn overview(now: SystemTime) -> CertOverview {
                 host: "notes.example.com".into(),
                 issuer: None,
                 validity: None,
+                details: None,
                 status: status(|s| {
                     s.error = Some("validation failed: <connection refused>".into());
                     s.retry_at = Some(now + HOUR);
@@ -128,6 +147,7 @@ fn overview(now: SystemTime) -> CertOverview {
                 host: "new.example.com".into(),
                 issuer: None,
                 validity: None,
+                details: None,
                 status: CertStatus::default(),
                 backoff: None,
                 owner: CertOwner::Stacks(vec!["new".into(), "next".into()]),
@@ -149,6 +169,7 @@ fn failing_hosts_are_the_erroring_the_pending_and_the_expired_ones() {
             not_before: now - 100 * 24 * HOUR,
             not_after: now - 10 * 24 * HOUR,
         }),
+        details: None,
         status: CertStatus::default(),
         backoff: None,
         owner: CertOwner::Stacks(vec![]),
@@ -182,9 +203,7 @@ fn page(now: SystemTime) -> String {
 /// The `<tr>` of `host` in `html`.
 fn row<'a>(html: &'a str, host: &str) -> &'a str {
     let at = html
-        .find(&format!(
-            r#"<td><code class="cert-host">{host}</code></td>"#
-        ))
+        .find(&format!(r#"<code class="cert-host">{host}</code>"#))
         .unwrap_or_else(|| panic!("no row for {host}: {html}"));
     let end = html[at..].find("</tr>").unwrap();
     &html[at..at + end]
@@ -279,6 +298,36 @@ fn the_page_shows_the_public_addresses_and_one_row_per_host() {
         "{new}"
     );
     assert!(admin.contains("hoster admin"), "{admin}");
+}
+
+#[test]
+fn a_row_with_a_certificate_expands_to_its_details() {
+    let now = SystemTime::UNIX_EPOCH + 20_000 * 24 * HOUR;
+    let html = page(now);
+    let admin = row(&html, "admin.example.com");
+    let at = html.find(r#"<tr class="cert-details""#).unwrap();
+    let opened = &html[at..at + html[at..].find("</tr>").unwrap()];
+    let id = &opened[opened.find("cert-details-").unwrap()..];
+    let id = &id[..id.find('"').unwrap()];
+    assert!(
+        html[..html.find(admin).unwrap()].ends_with(&format!(
+            r#"<details class="cert-toggle"><summary title="Certificate details" aria-controls="{id}">"#
+        )),
+        "{html}"
+    );
+    for shown in [
+        "<dd>ECDSA P-384</dd>",
+        "<dd>ecdsa-with-SHA384</dd>",
+        "<dd>06:9f:1c:33:a0:5e</dd>",
+        "YE1 ",
+        "issued by Root YE",
+        &humantime::format_rfc3339_seconds(now - 30 * 24 * HOUR).to_string(),
+    ] {
+        assert!(opened.contains(shown), "{shown}: {opened}");
+    }
+    // The hosts without a certificate have nothing to expand.
+    assert_eq!(html.matches("cert-toggle").count(), 1, "{html}");
+    assert_eq!(html.matches(r#"<tr class="cert-details""#).count(), 1);
 }
 
 #[test]
@@ -454,6 +503,7 @@ fn issued(host: &str, left: Duration, now: SystemTime) -> CertRow {
             not_before: now + left - 90 * 24 * HOUR,
             not_after: now + left,
         }),
+        details: None,
         status: CertStatus::default(),
         backoff: None,
         owner: CertOwner::Stacks(vec!["blog".into()]),
@@ -684,6 +734,7 @@ fn the_alert_names_a_failing_renewal_before_a_host_without_a_certificate() {
             not_before: now - 100 * 24 * HOUR,
             not_after: now - 10 * 24 * HOUR,
         }),
+        details: None,
         status: CertStatus::default(),
         backoff: None,
         owner: CertOwner::Stacks(vec!["old".into()]),
@@ -930,6 +981,7 @@ async fn the_admin_host_is_always_listed_with_the_configured_addresses() {
             host: "admin.example.com".into(),
             issuer: None,
             validity: None,
+            details: None,
             status: CertStatus::default(),
             backoff: None,
             owner: CertOwner::Admin,

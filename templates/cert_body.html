@@ -41,7 +41,7 @@
     <tbody>
       {%- for row in body.rows %}
       <tr>
-        <td><code class="cert-host">{{ row.host }}</code></td>
+        <td>{% if row.details.is_some() %}<details class="cert-toggle"><summary title="Certificate details" aria-controls="cert-details-{{ row.index }}"><code class="cert-host">{{ row.host }}</code></summary></details>{% else %}<code class="cert-host">{{ row.host }}</code>{% endif %}</td>
         <td class="mono cert-nowrap">{% if let Some(stacks) = row.stacks %}{% if stacks.is_empty() %}<span class="muted">—</span>{% else %}{% for stack in stacks %}{% if !loop.first %}, {% endif %}<a href="{{ stack.href }}">{{ stack.name }}</a>{% endfor %}{% endif %}{% else %}<span class="muted">hoster admin</span>{% endif %}</td>
         <td class="mono cert-nowrap">{% if let Some(issuer) = row.issuer %}{{ issuer }}{% else %}<span class="muted">none</span>{% endif %}</td>
         <td class="mono">{{ row.challenge() }}</td>
@@ -65,6 +65,26 @@
           </form>
         </td>
       </tr>
+      {%- if let Some(details) = row.details %}
+      {%- let cert = details.certificate %}
+      <tr class="cert-details" id="cert-details-{{ row.index }}"><td colspan="8">
+        <dl class="kv">
+          <dt>Names</dt><dd>{{ cert.names.join(", ") }}</dd>
+          <dt>Key</dt><dd>{{ cert.key }}</dd>
+          <dt>Signature</dt><dd>{{ cert.signature }}</dd>
+          <dt>Valid from</dt><dd><time datetime="{{ details.not_before }}">{{ details.not_before }}</time></dd>
+          <dt>Valid until</dt><dd><time datetime="{{ details.not_after }}">{{ details.not_after }}</time></dd>
+          <dt>Renews from</dt><dd><time datetime="{{ details.renew_at }}">{{ details.renew_at }}</time>, or earlier if the CA asks for it</dd>
+          <dt>Serial</dt><dd>{{ cert.serial }}</dd>
+          <dt>SHA-256</dt><dd>{{ cert.sha256 }}</dd>
+          <dt>Chain</dt><dd>{% if cert.chain.is_empty() %}<span class="muted">no CA certificates served</span>{% else %}<ol class="cert-chain">
+            {%- for link in cert.chain %}
+            <li>{{ link.subject }} <span class="muted">· {{ link.key }} · issued by {{ link.issuer }} · until {{ link.until() }}</span></li>
+            {%- endfor %}
+          </ol>{% endif %}</dd>
+        </dl>
+      </td></tr>
+      {%- endif %}
       {%- endfor %}
     </tbody>
   </table></div>

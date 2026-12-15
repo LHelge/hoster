@@ -909,6 +909,7 @@ async fn the_dashboard_shows_the_overview_in_a_live_region() {
                 not_before: now - 87 * DAY,
                 not_after: now + 3 * DAY + Duration::from_secs(60),
             }),
+            details: None,
             status: Default::default(),
             backoff: None,
             owner: crate::web::certificates::CertOwner::Stacks(vec!["blog".into()]),

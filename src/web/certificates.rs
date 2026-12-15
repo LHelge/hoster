@@ -19,6 +19,9 @@
 //! The handlers reach the orchestrator, the served certificates, the DNS check and the backoffs
 //! through [`CertificateControl`], so the tests use a fake.
 //!
+//! A row with a certificate expands to its [`CertDetails`] in a second table row, which the
+//! stylesheet shows while the `<details>` around the host name is open: no script or request.
+//!
 //! The dashboard shows the certificates at a glance ([`CertGlance`], from
 //! [`Certificates::glance`]): a KPI tile and the hosts soonest to expire, with the same status
 //! words as this page's table.
@@ -40,7 +43,8 @@ use super::pages::{Flash, FlashKind, Layout, Page, Section, Shell};
 use super::stacks::Outcome;
 use super::ui::{CertState, Kpi, Meter, Pill, Tone};
 use crate::acme::{
-    Backoff, BackoffStore, Backoffs, CertMap, DnsCheck, DnsMismatch, DnsVerdict, Validity,
+    Backoff, BackoffStore, Backoffs, CertDetails, CertMap, DnsCheck, DnsMismatch, DnsVerdict,
+    Validity,
 };
 use crate::orchestrator::{CertStatus, Orchestrator};
 use crate::runtime::ContainerRuntime;
@@ -52,6 +56,8 @@ pub struct CertRow {
     /// The served certificate's issuer and validity, if the host has one.
     pub issuer: Option<String>,
     pub validity: Option<Validity>,
+    /// What its expanded row shows.
+    pub details: Option<Arc<CertDetails>>,
     /// What the ACME task reported since startup.
     pub status: CertStatus,
     /// The persisted backoff, while the host is failing.
@@ -365,6 +371,7 @@ impl<R: ContainerRuntime> CertificateAccess<R> {
                 CertRow {
                     owner,
                     issuer: entry.as_ref().map(|e| e.issuer.clone()),
+                    details: entry.as_ref().map(|e| Arc::clone(&e.details)),
                     validity: entry.map(|e| e.validity),
                     backoff: backoffs.remove(&host),
                     status,
@@ -793,6 +800,29 @@ impl Expiry {
     }
 }
 
+/// What a row with a certificate expands to.
+#[derive(Debug)]
+struct DetailsView {
+    certificate: Arc<CertDetails>,
+    /// RFC 3339.
+    not_before: String,
+    not_after: String,
+    /// When hoster renews it, unless the CA asks for it earlier (ARI).
+    renew_at: String,
+}
+
+impl DetailsView {
+    fn new(certificate: &Arc<CertDetails>, validity: Validity) -> Self {
+        let at = |time| humantime::format_rfc3339_seconds(time).to_string();
+        Self {
+            certificate: Arc::clone(certificate),
+            not_before: at(validity.not_before),
+            not_after: at(validity.not_after),
+            renew_at: at(validity.renew_at()),
+        }
+    }
+}
+
 /// One row of the table.
 #[derive(Debug)]
 struct RowView {
@@ -811,6 +841,8 @@ struct RowView {
     next_attempt: String,
     dns: DnsView,
     failing: bool,
+    /// `None` without a certificate: nothing to expand.
+    details: Option<DetailsView>,
 }
 
 impl RowView {
@@ -861,6 +893,11 @@ impl RowView {
             next_attempt,
             dns: DnsView::of_status(&row.status, public_known),
             failing: row.is_failing(now),
+            details: row
+                .details
+                .as_ref()
+                .zip(row.validity)
+                .map(|(details, validity)| DetailsView::new(details, validity)),
         }
     }
 

@@ -1,8 +1,12 @@
 use std::os::unix::fs::PermissionsExt;
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, date_time_ymd};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P384_SHA384, SerialNumber, date_time_ymd,
+};
 
 use super::*;
+use crate::acme::details::{ChainLink, KeyType};
 
 /// A CA-signed leaf for `hosts`, as (leaf PEM, CA PEM, leaf key PEM).
 struct Issued {
@@ -110,6 +114,72 @@ fn entries_name_the_issuer_of_the_leaf() {
     assert_eq!(entry.issuer, "Test CA");
     assert_eq!(entry.validity, validity);
     assert_eq!(map.hosts(), ["app.example.com"]);
+}
+
+#[test]
+fn entries_describe_the_leaf_and_the_chain_in_served_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (map, _) = open(dir.path());
+    let cert = Issued::with(&["app.example.com", "www.example.com"], |params| {
+        params.serial_number = Some(SerialNumber::from(vec![0x01, 0xab, 0xcd]));
+    });
+    // The CA comes first in the file; the details follow the served order.
+    let chain = format!("{}{}", cert.ca, cert.leaf);
+    map.insert("app.example.com", chain, cert.key.clone())
+        .unwrap();
+    let details = map.entry("app.example.com").unwrap().details;
+    assert_eq!(details.names, ["app.example.com", "www.example.com"]);
+    assert_eq!(details.key, KeyType::EcdsaP384);
+    assert_eq!(details.signature, "ecdsa-with-SHA384");
+    assert_eq!(details.serial, "01:ab:cd");
+    assert_eq!(details.sha256.len(), 32 * 3 - 1);
+    let [
+        ChainLink {
+            subject,
+            issuer,
+            key,
+            ..
+        },
+    ] = details.chain.as_slice()
+    else {
+        panic!("one CA certificate: {details:?}");
+    };
+    assert_eq!((subject.as_str(), issuer.as_str()), ("Test CA", "Test CA"));
+    assert_eq!(*key, KeyType::EcdsaP384);
+}
+
+#[test]
+fn key_types_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (map, _) = open(dir.path());
+    for (algorithm, key_type, signature) in [
+        (
+            &PKCS_ECDSA_P256_SHA256,
+            KeyType::EcdsaP256,
+            "ecdsa-with-SHA256",
+        ),
+        (
+            &PKCS_ECDSA_P384_SHA384,
+            KeyType::EcdsaP384,
+            "ecdsa-with-SHA384",
+        ),
+    ] {
+        let key = KeyPair::generate_for(algorithm).unwrap();
+        let cert = CertificateParams::new(vec!["app.example.com".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        map.insert("app.example.com", cert.pem(), key.serialize_pem())
+            .unwrap();
+        let details = map.entry("app.example.com").unwrap().details;
+        assert_eq!(details.key, key_type);
+        assert_eq!(details.signature, signature);
+        assert!(details.chain.is_empty());
+    }
+
+    assert_eq!(KeyType::EcdsaP384.to_string(), "ECDSA P-384");
+    assert_eq!(KeyType::EcdsaP256.to_string(), "ECDSA P-256");
+    assert_eq!(KeyType::Rsa(2048).to_string(), "RSA 2048");
 }
 
 #[test]

@@ -8,6 +8,7 @@ mod account;
 mod atomic;
 mod certs;
 mod challenge;
+mod details;
 mod dns;
 mod issue;
 mod task;
@@ -23,6 +24,9 @@ pub use account::{AccountError, AccountStore};
 )]
 pub use certs::{CertEntry, CertError, CertMap, LoadReport, Validity};
 pub use challenge::ChallengeMap;
+pub use details::CertDetails;
+#[cfg(test)]
+pub use details::{ChainLink, KeyType};
 #[cfg(test)]
 pub use dns::Resolve;
 pub use dns::{DnsCheck, DnsMismatch, DnsVerdict, PublicAddresses};

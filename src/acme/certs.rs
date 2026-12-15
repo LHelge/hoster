@@ -39,6 +39,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 
 use super::atomic::AtomicFile;
+use super::details::CertDetails;
 
 /// Why a certificate was rejected or could not be stored.
 #[derive(Debug, thiserror::Error)]
@@ -133,6 +134,8 @@ pub struct CertEntry {
     /// Who issued the leaf: its issuer's organization and common name (`Let's Encrypt R11`),
     /// or the whole distinguished name when it has neither.
     pub issuer: String,
+    /// What the certificates page shows of it when its row is expanded.
+    pub details: Arc<CertDetails>,
 }
 
 /// The contents of `meta.json`.
@@ -197,7 +200,7 @@ impl Certificate {
             .public_key()
             .ok_or_else(|| CertError::KeyMismatch { host: host.clone() })?;
 
-        let (chain, validity, issuer) = {
+        let (chain, validity, issuer, details) = {
             let parsed = chain
                 .iter()
                 .map(|der| {
@@ -219,6 +222,11 @@ impl Certificate {
             let validity = Validity::from(&parsed[leaf]);
             let issuer = Self::issuer(&parsed[leaf]);
             let order = Self::leaf_first_order(&parsed, leaf);
+            let details = CertDetails::new(
+                &parsed[leaf],
+                &chain[leaf],
+                order.iter().skip(1).map(|i| &parsed[*i]),
+            );
             drop(parsed);
             let mut slots: Vec<Option<CertificateDer<'static>>> =
                 chain.into_iter().map(Some).collect();
@@ -226,7 +234,7 @@ impl Certificate {
                 .into_iter()
                 .map(|i| slots[i].take().expect("each index appears once"))
                 .collect::<Vec<_>>();
-            (chain, validity, issuer)
+            (chain, validity, issuer, details)
         };
 
         let ari_cert_id = CertificateIdentifier::try_from(&chain[0])
@@ -243,6 +251,7 @@ impl Certificate {
                 key: Arc::new(key),
                 validity,
                 issuer,
+                details: Arc::new(details),
             },
             ari_cert_id,
         })
