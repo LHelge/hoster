@@ -754,6 +754,7 @@ impl Fixtures {
                 not_before: now + left - 90 * DAY,
                 not_after: now + left,
             }),
+            details: Some(super::certificates::tests::details(host, now)),
             status: status(&|s| s.dns_checked = true),
             backoff: None,
             owner,
@@ -783,6 +784,7 @@ impl Fixtures {
                     host: "shop.example.com".into(),
                     issuer: None,
                     validity: None,
+                    details: None,
                     status: status(&|s| {
                         s.error = Some(
                             "urn:ietf:params:acme:error:connection: <connection refused>".into(),
@@ -808,6 +810,7 @@ impl Fixtures {
                     host: "wiki.example.com".into(),
                     issuer: None,
                     validity: None,
+                    details: None,
                     status: CertStatus::default(),
                     backoff: None,
                     owner: stack("wiki"),
