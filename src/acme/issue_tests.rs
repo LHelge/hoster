@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P384_SHA384};
 
 use super::*;
 
@@ -158,9 +158,10 @@ impl CaOrder for FakeOrder {
         }
     }
 
+    /// A P-384 key, as instant-acme generates it (ADR-0073).
     async fn finalize(&mut self) -> Result<String, instant_acme::Error> {
         self.ca.record(Event::Finalize);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         let pem = key.serialize_pem();
         self.key = Some(key);
         Ok(pem)
@@ -252,7 +253,13 @@ async fn issues_installs_and_withdraws_the_challenge() {
     );
     assert!(fx.challenges.get(&token).is_none(), "challenge withdrawn");
 
-    assert!(fx.certs.get("app.example.com").is_some());
+    let key = fx.certs.get("app.example.com").expect("served");
+    assert!(
+        key.key
+            .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP384_SHA384])
+            .is_some(),
+        "the handshake signs with the P-384 key"
+    );
     assert_eq!(fx.certs.validity("app.example.com"), Some(validity));
     let host_dir = fx.dir.path().join("certs/app.example.com");
     for file in ["fullchain.pem", "privkey.pem", "meta.json"] {
