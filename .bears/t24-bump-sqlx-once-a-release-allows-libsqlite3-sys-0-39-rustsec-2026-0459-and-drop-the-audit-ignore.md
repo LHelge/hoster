@@ -1,10 +1,10 @@
 ---
 id: t24
 title: Bump sqlx once a release allows libsqlite3-sys >= 0.39 (RUSTSEC-2026-0459), and drop the audit ignore
-status: open
+status: done
 priority: P2
 created: "2026-11-11T21:29:12.665846303Z"
-updated: "2026-11-11T21:29:12.665846303Z"
+updated: "2026-12-15T09:03:21.300624000Z"
 tags:
   - security
   - store
@@ -21,8 +21,8 @@ hoster is not exposed (it opens only its own hoster.db in its 0700 data dir; the
 - Ship it in the next patch release (README "Cutting a release").
 
 ## Acceptance
-- [ ] `cargo audit` passes with `RUSTSEC-2026-0459` no longer in `.cargo/audit.toml`
-- [ ] `cargo tree -i libsqlite3-sys` shows >= 0.39
+- [x] `cargo audit` passes with `RUSTSEC-2026-0459` no longer in `.cargo/audit.toml`
+- [x] `cargo tree -i libsqlite3-sys` shows >= 0.39
 
 ## References
 - `.cargo/audit.toml`, `Cargo.toml` (`sqlx`), `src/store/`

@@ -379,9 +379,7 @@ impl RegistryClient {
     /// A client using `credentials` for token requests (ADR-0025). TLS is rustls with ring
     /// (ADR-0037).
     pub fn new(credentials: Arc<dyn RegistryCredentials>) -> Result<Self, RegistryError> {
-        // reqwest is built without a bundled provider; make ring the process default unless
-        // Pingora already did.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::Ring::install_default();
         let http = reqwest::Client::builder()
             .user_agent(concat!("hoster/", env!("CARGO_PKG_VERSION")))
             .timeout(REQUEST_TIMEOUT)

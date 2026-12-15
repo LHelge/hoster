@@ -23,10 +23,10 @@ use bollard::models::{
     PortSummaryTypeEnum, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    ListNetworksOptionsBuilder, LogsOptions, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    RemoveImageOptionsBuilder, RemoveVolumeOptions, StatsOptionsBuilder,
-    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
+    ListContainersOptionsBuilder, ListNetworksOptionsBuilder, LogsOptions, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder, RemoveVolumeOptions,
+    StatsOptionsBuilder, StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{API_DEFAULT_VERSION, Docker, body_full};
 use futures_util::StreamExt;
@@ -155,7 +155,7 @@ impl PodmanRuntime {
     /// Connects to the first existing socket of `socket` (see [`PodmanSocket`]), then
     /// negotiates the API version and pings (startup step 4, docs/architecture.md §4).
     ///
-    /// bollard defaults to API 1.53 while podman 6.1 serves 1.44, so the version must be
+    /// bollard defaults to API 1.57 while podman 6.1 serves 1.44, so the version must be
     /// negotiated down before any other call (§1.3).
     pub async fn connect(socket: &PodmanSocket) -> Result<Self, RuntimeError> {
         let missing = |path: String| RuntimeError::SocketMissing { path };
@@ -214,7 +214,11 @@ impl PodmanRuntime {
 
     /// Whether the image is in local storage already.
     async fn has_image(&self, reference: &str) -> Result<bool, RuntimeError> {
-        match self.docker.inspect_image(reference).await {
+        match self
+            .docker
+            .inspect_image(reference, None::<InspectImageOptions>)
+            .await
+        {
             Ok(_) => Ok(true),
             Err(BollardError::DockerResponseServerError {
                 status_code: 404, ..
@@ -952,7 +956,7 @@ impl ContainerRuntime for PodmanRuntime {
         let call = Call::new(Operation::ImageVolumes, ObjectKind::Image, &reference);
         let inspected = self
             .docker
-            .inspect_image(&reference)
+            .inspect_image(&reference, None::<InspectImageOptions>)
             .await
             .map_err(|err| call.error(err))?;
         let mut volumes = inspected
@@ -969,6 +973,7 @@ impl ContainerRuntime for PodmanRuntime {
         self.docker
             .start_container(id.as_ref(), None)
             .await
+            .map(|_started| ())
             .map_err(|err| call.error(err))
     }
 
@@ -982,7 +987,7 @@ impl ContainerRuntime for PodmanRuntime {
             .stop_container(id.as_ref(), Some(options))
             .await
         {
-            Ok(()) => return Ok(()),
+            Ok(_stopped) => return Ok(()),
             Err(err) => err,
         };
         if Call::failed_netns_teardown(&err)
@@ -4026,7 +4031,11 @@ mod tests {
                 .await
                 .expect("commit an image with a HEALTHCHECK");
             let tagged = format!("{repository}:latest");
-            let image = runtime.docker.inspect_image(&tagged).await.unwrap();
+            let image = runtime
+                .docker
+                .inspect_image(&tagged, None::<InspectImageOptions>)
+                .await
+                .unwrap();
             let digest = image
                 .repo_digests
                 .iter()

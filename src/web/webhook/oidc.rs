@@ -268,7 +268,7 @@ impl OidcVerifier {
     /// A verifier accepting tokens for `audience`, with keys from `jwks_url` (GitHub's,
     /// [`Self::GITHUB_JWKS`], in production). TLS is rustls with ring (ADR-0037).
     pub fn new(audience: impl Into<String>, jwks_url: Url) -> anyhow::Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::Ring::install_default();
         let http = reqwest::Client::builder()
             .user_agent(concat!("hoster/", env!("CARGO_PKG_VERSION")))
             .timeout(Self::FETCH_TIMEOUT)

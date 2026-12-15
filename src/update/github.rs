@@ -106,9 +106,7 @@ impl GithubReleases {
 
     /// A source with the repository API at `repo` and the given URL policy (tests).
     pub(super) fn with(mut repo: Url, policy: UrlPolicy) -> Result<Self, reqwest::Error> {
-        // reqwest is built without a bundled provider; make ring the process default unless
-        // Pingora already did.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::Ring::install_default();
         if !repo.path().ends_with('/') {
             repo.set_path(&format!("{}/", repo.path()));
         }

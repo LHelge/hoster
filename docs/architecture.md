@@ -11,9 +11,9 @@ The library behaviour this design depends on was checked against crate sources a
 | Topic | Version checked | How it was checked | Finding |
 |---|---|---|---|
 | Pingora | `pingora` / `pingora-core` / `pingora-proxy` / `pingora-rustls` **0.9.1** (released 2026-11-03), MSRV 1.85 | crate source | See §1.1. |
-| Pingora + rustls dynamic certs | pingora-core 0.9.1, `listeners/tls/rustls/mod.rs` | crate source | `TlsSettings::set_cert_resolver(Arc<dyn ResolvesServerCert>)` exists. When it is set, cert/key paths are ignored. The rustls backend does **not** call `TlsAccept::certificate_callback`; it logs a warning pointing to `ResolvesServerCert`. That callback only works on the OpenSSL/BoringSSL backends. `pingora-rustls` depends on `rustls 0.23` with the **`ring`** provider and installs it as the process default. Current rustls is 0.23.46. |
+| Pingora + rustls dynamic certs | pingora-core 0.9.1, `listeners/tls/rustls/mod.rs` | crate source | `TlsSettings::set_cert_resolver(Arc<dyn ResolvesServerCert>)` exists. When it is set, cert/key paths are ignored. The rustls backend does **not** call `TlsAccept::certificate_callback`; it logs a warning pointing to `ResolvesServerCert`. That callback only works on the OpenSSL/BoringSSL backends. `pingora-rustls` depends on `rustls 0.23` with the **`ring`** provider and installs it as the process default. Current rustls is 0.23.49, which deprecates its `ring` provider; hoster reaches it through `src/tls.rs` (ADR-0037). |
 | instant-acme | **0.8.5** | crate source + `examples/provision.rs` | See §1.2. |
-| bollard | **0.21.1** (bollard-stubs `=1.53.1-rc.29.3.1`) | crate source | See §1.3. |
+| bollard | **0.22.0** (bollard-stubs `=1.57.0-rc.29.10.0`) | crate source | See §1.3. |
 | ghcr tag → digest | registry API, live | `curl` against `ghcr.io` | See §1.4. |
 | Rootless podman, 127.0.0.1 publishing | podman **6.1.4**, netavark, pasta 2026_10_02, rootless | live probe through the compat API | See §1.5. |
 | Supporting crates | `arc-swap` 1.9.3, `tokio` 1.54.1, `sqlx` 0.9.0 (ADR-0022) | crates.io | Current versions; no API concerns. |
@@ -77,13 +77,13 @@ The library behaviour this design depends on was checked against crate sources a
 - **Crypto provider.** The default features pull in **aws-lc-rs**, while Pingora uses **ring**.
   instant-acme has a `ring` feature, and hoster uses ring throughout (ADR-0037).
 
-### 1.3 bollard 0.21.1
+### 1.3 bollard 0.22.0
 
 - **Podman is supported directly.** bollard documents podman as a first-class target.
   `Docker::connect_with_podman_defaults()` probes `$DOCKER_HOST` →
   `$XDG_RUNTIME_DIR/podman/podman.sock` → `/run/user/$UID/podman/podman.sock` → system socket.
   `connect_with_unix(path, timeout, version)` is the explicit form.
-- **Pitfall: the API version must be negotiated.** bollard's `API_DEFAULT_VERSION` is **1.53**, but
+- **Pitfall: the API version must be negotiated.** bollard's `API_DEFAULT_VERSION` is **1.57**, but
   podman 6.1.4's Docker-compatible API reports **`ApiVersion` 1.44** (`MinAPIVersion` 1.24). The
   client must call `Docker::negotiate_version()` right after connecting, which downgrades to the
   server's version. Pinning 1.44 is the alternative. A `/v1.53/_ping` happened to succeed, but

@@ -99,10 +99,9 @@ impl GithubOAuth {
             .set_auth_uri(AuthUrl::from_url(endpoints.authorize))
             .set_token_uri(TokenUrl::from_url(endpoints.token))
             .set_redirect_uri(RedirectUrl::new(redirect.to_owned())?);
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?;
+        let tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Ring::provider()))
+                .with_safe_default_protocol_versions()?;
         let tls = rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier(tls)?
             .with_no_client_auth();
         let http = reqwest::Client::builder()
