@@ -96,7 +96,7 @@ impl GithubReleases {
     const API_LIMIT: u64 = 1024 * 1024;
     const MAX_REDIRECTS: usize = 5;
 
-    /// The production source. TLS is rustls with ring (ADR-0037).
+    /// The production source. TLS is rustls with aws-lc-rs (ADR-0074).
     pub fn new() -> Result<Self, reqwest::Error> {
         Self::with(
             Url::parse(Self::REPO_API).expect("valid URL"),
@@ -106,7 +106,7 @@ impl GithubReleases {
 
     /// A source with the repository API at `repo` and the given URL policy (tests).
     pub(super) fn with(mut repo: Url, policy: UrlPolicy) -> Result<Self, reqwest::Error> {
-        crate::tls::Ring::install_default();
+        crate::tls::Provider::install_default();
         if !repo.path().ends_with('/') {
             repo.set_path(&format!("{}/", repo.path()));
         }

@@ -2,7 +2,8 @@
 //! ([`AcmeTask`], run in production by [`AcmeService`]), on-disk certificate storage (ADR-0016)
 //! and HTTP-01 issuance of one certificate per hostname ([`Issuer`]).
 //!
-//! instant-acme is built on ring only (ADR-0037); `scripts/check-no-aws-lc.sh` guards that in CI.
+//! instant-acme is built on aws-lc-rs, and its HTTP client uses the process default provider
+//! (ADR-0074, `src/tls.rs`).
 
 mod account;
 mod atomic;

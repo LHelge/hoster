@@ -991,7 +991,7 @@ async fn the_sdks_otlp_http_exporters_round_trip() {
     use opentelemetry_sdk::trace::SdkTracerProvider;
 
     // The exporters build reqwest clients, which need a crypto provider even for plain HTTP.
-    crate::tls::Ring::install_default();
+    crate::tls::Provider::install_default();
     // One receiver for each signal, as the tap hands out one kind of entry at a time.
     let mut traces = Fixture::new(64);
     let mut logs = Fixture::with_key(traces.key.clone(), 64);

@@ -47,7 +47,7 @@ becomes a new ADR here.
 | [0034](0034-hoster-restarts-accept-gap.md) | Accept a short ingress gap on hoster restart; spike systemd socket activation later (resolves OQ-18) | see ADR |
 | [0035](0035-confirmed-implementation-details.md) | Confirmed implementation details from architecture.md (resolves OQ-28) | see ADR |
 | [0036](0036-certificates-issued-at-apply-non-blocking.md) | Certificates requested at stack apply after a DNS check; deploys never wait (resolves OQ-16; DNS check advisory per 0051) | see ADR |
-| [0037](0037-ring-crypto-provider-everywhere.md) | ring crypto provider everywhere (resolves OQ-21) | see ADR |
+| [0037](0037-ring-crypto-provider-everywhere.md) | ring crypto provider everywhere (resolves OQ-21; superseded by 0074) | see ADR |
 | [0038](0038-host-driven-health-probes-no-limits-v1.md) | hoster-driven HTTP/TCP health probes; no resource limits in v1 (resolves OQ-07; default path per 0051; exec checks per 0056; optional limits and OOM-named aborts per 0059) | see ADR |
 | [0039](0039-per-service-update-strategy.md) | Per-service update = start-first (default) or stop-first (resolves OQ-14; mixed-stack ordering superseded by 0048) | see ADR |
 | [0040](0040-deploy-concurrency-and-coalescing.md) | One active deployment per stack; queue keeps only the newest target (resolves OQ-15) | see ADR |
@@ -84,6 +84,7 @@ becomes a new ADR here.
 | [0071](0071-stack-networks-from-a-configured-pool.md) | Stack networks take a free /24 from one hoster.toml `network_pool` (default `10.89.0.0/16`, RFC 1918, at least a /24), chosen against podman's existing networks at create and stored by podman only; no stack-file setting; existing networks keep their subnet, doctor reports ones outside the pool; apps trust the pool (resolves OQ-46; amends 0006, 0024) | Per-stack `[network] subnet`, deterministic per-stack subnets, documenting the gateway only, recreating existing networks, an opt-in pool |
 | [0072](0072-trace-ids-from-json-stdout-lines.md) | The log follower reads a JSON line's `trace_id`/`traceId` and `span_id`/`spanId` (top level or under `fields`) into the record's id columns when they are well-formed W3C ids, a span id only beside a trace id, and removes the mapped keys from the fields; fixed keys, no setting (resolves OQ-47; amends 0067) | Leaving it to OTLP logs, configurable keys per service, vendor key names, keeping the keys as fields, `traceparent` |
 | [0073](0073-p384-certificate-keys.md) | New and renewed certificates get ECDSA P-384 keys (instant-acme 0.8.6); existing P-256 ones move at their normal renewal, or with **Renew now** per host, refused while backing off or younger than 48 h (amends 0015) | Re-issuing all at once, no button, a `key_type` setting, RSA-3072, own CSR |
+| [0074](0074-aws-lc-rs-for-post-quantum-key-exchange.md) | aws-lc-rs is the TLS crypto provider everywhere, so X25519MLKEM768 is preferred and classical groups still work; installed first in `main`, before Pingora can make ring the default; guarded by handshake tests (supersedes 0037) | Staying on ring (deprecated by rustls), own hybrid group from RustCrypto `ml-kem`, waiting for ring |
 
 ## Template
 

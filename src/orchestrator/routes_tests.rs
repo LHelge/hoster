@@ -570,12 +570,11 @@ port = 9000
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert.der().clone()).unwrap();
-    let client =
-        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Ring::provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::Provider::get()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tls = TlsConnector::from(Arc::new(client));
 
     let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
