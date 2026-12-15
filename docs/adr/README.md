@@ -25,7 +25,7 @@ becomes a new ADR here.
 | [0012](0012-reject-cross-stack-route-collisions.md) | Reject cross-stack (host, prefix) collisions | Last-writer-wins, host-level ownership |
 | [0013](0013-dedicated-hostnames-for-signature-stable-services.md) | Signature-stable services (S3) get their own hostname | **Path-routing S3** |
 | [0014](0014-rustls-with-custom-cert-resolver.md) | rustls + custom `ResolvesServerCert` over ArcSwap SNI map | **BoringSSL certificate callback** |
-| [0015](0015-acme-http01-via-instant-acme.md) | instant-acme, HTTP-01 on :80 (redirect otherwise), background renewal | TLS-ALPN-01, certbot |
+| [0015](0015-acme-http01-via-instant-acme.md) | instant-acme, HTTP-01 on :80 (redirect otherwise), background renewal (P-384 keys and renewal on request per 0073) | TLS-ALPN-01, certbot |
 | [0016](0016-persist-acme-state-defer-dns01.md) | Persist account key and certs on disk; DNS-01 deferred | In-memory, DNS-01 now |
 | [0017](0017-zero-downtime-deploy-sequence.md) | Start → health-check → atomic swap → drain → remove | Recreate, fixed blue/green ports |
 | [0018](0018-no-app-specific-features.md) | No app-specific features | Templates, built-in DBs |
@@ -83,6 +83,7 @@ becomes a new ADR here.
 | [0070](0070-deployment-status-for-ci.md) | CI reads a deployment with `GET /hooks/deploy/{stack}/deployments/{id}` and its OIDC token: ADR-0047's checks, but a read neither checks nor records the `jti`; the token must pass the stack's `[deploy]` rule and the deployment must have been started by the same workflow run (`repository` and `run_id` of its provenance); JSON state, terminal, reason, timestamps and URL; one 404 for unknown and foreign ids; the deploy action's opt-in `wait`/`timeout` (10m) polls every 5 s (resolves OQ-45; amends 0042, 0047) | A fresh token per poll, a read capability in the 202, scoping by the `[deploy]` rule alone, SSE for CI, waiting by default |
 | [0071](0071-stack-networks-from-a-configured-pool.md) | Stack networks take a free /24 from one hoster.toml `network_pool` (default `10.89.0.0/16`, RFC 1918, at least a /24), chosen against podman's existing networks at create and stored by podman only; no stack-file setting; existing networks keep their subnet, doctor reports ones outside the pool; apps trust the pool (resolves OQ-46; amends 0006, 0024) | Per-stack `[network] subnet`, deterministic per-stack subnets, documenting the gateway only, recreating existing networks, an opt-in pool |
 | [0072](0072-trace-ids-from-json-stdout-lines.md) | The log follower reads a JSON line's `trace_id`/`traceId` and `span_id`/`spanId` (top level or under `fields`) into the record's id columns when they are well-formed W3C ids, a span id only beside a trace id, and removes the mapped keys from the fields; fixed keys, no setting (resolves OQ-47; amends 0067) | Leaving it to OTLP logs, configurable keys per service, vendor key names, keeping the keys as fields, `traceparent` |
+| [0073](0073-p384-certificate-keys.md) | New and renewed certificates get ECDSA P-384 keys (instant-acme 0.8.6); existing P-256 ones move at their normal renewal, or with **Renew now** per host, refused while backing off or younger than 48 h (amends 0015) | Re-issuing all at once, no button, a `key_type` setting, RSA-3072, own CSR |
 
 ## Template
 
