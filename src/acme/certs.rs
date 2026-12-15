@@ -96,6 +96,16 @@ pub struct Validity {
 }
 
 impl Validity {
+    /// How old a certificate must be before the operator can renew it ahead of time: at most
+    /// four orders a week for a host, within Let's Encrypt's five certificates per exact set
+    /// of names in seven days (ADR-0073).
+    const RENEWABLE_AGE: Duration = Duration::from_secs(48 * 60 * 60);
+
+    /// From when the certificate can be renewed on request, before it is due.
+    pub fn renewable_from(&self) -> SystemTime {
+        self.not_before + Self::RENEWABLE_AGE
+    }
+
     /// Whether the certificate is past its end of validity at `now`.
     pub fn is_expired_at(&self, now: SystemTime) -> bool {
         now >= self.not_after

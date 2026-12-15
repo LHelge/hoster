@@ -3,7 +3,7 @@
 //! under a header naming hoster's own public addresses, which that check compares against.
 //!
 //! The page (epic 8bf) has summary tiles, an alert for the worst problem, and the table sorted
-//! by expiry with the problems first. Four actions, all HTMX posts:
+//! by expiry with the problems first. Five actions, all HTMX posts:
 //!
 //! - **check dns** (`POST /certificates/dns`) compares one host's A/AAAA records with the
 //!   public addresses again and swaps the result into the host's DNS cell. The result is also
@@ -11,6 +11,9 @@
 //! - **retry** (`POST /certificates/retry`) asks the ACME task to attempt the host now. It is
 //!   refused, with the time left, while the host's persisted backoff runs (ADR-0035 #5), so the
 //!   button cannot spend the CA's rate limits.
+//! - **Renew now** (`POST /certificates/renew`), in a row's details, asks for a new certificate
+//!   although the served one is not due (ADR-0073). It is refused while the backoff runs and
+//!   while the certificate is younger than 48 hours ([`Validity::renewable_from`]).
 //! - **Check all DNS** (`POST /certificates/dns/all`) runs that check for every host at once and
 //!   answers with the page body (tiles, alert and table) re-rendered under a summary flash.
 //! - **Retry failing** (`POST /certificates/retry/failing`) asks for an attempt for every
@@ -167,6 +170,11 @@ pub enum CertActionError {
         retry_at: SystemTime,
         left: Duration,
     },
+    #[error("{host}'s certificate was issued too recently to renew")]
+    TooRecent {
+        host: String,
+        renewable_from: SystemTime,
+    },
     #[error("the ACME task is not running")]
     AcmeStopped,
     #[error("cannot read the ACME backoffs")]
@@ -189,6 +197,10 @@ pub trait CertificateControl: Send + Sync + 'static {
 
     /// Asks the ACME task to attempt `host` now, unless its backoff has not elapsed.
     async fn retry(&self, host: &str) -> Result<(), CertActionError>;
+
+    /// Asks the ACME task to renew `host`'s certificate now although it is not due, unless its
+    /// backoff has not elapsed or the certificate is too young (ADR-0073).
+    async fn renew(&self, host: &str) -> Result<(), CertActionError>;
 
     /// Runs [`check_dns`](Self::check_dns) for every managed host at once.
     async fn check_all_dns(&self) -> DnsSweep {
@@ -221,7 +233,8 @@ pub trait CertificateControl: Send + Sync + 'static {
                 Err(CertActionError::BackingOff { host, retry_at, .. }) => {
                     sweep.backing_off.push((host, retry_at));
                 }
-                Err(CertActionError::UnknownHost(_)) => {}
+                // A retry is not refused for a young certificate.
+                Err(CertActionError::UnknownHost(_) | CertActionError::TooRecent { .. }) => {}
                 Err(err @ (CertActionError::AcmeStopped | CertActionError::Store(_))) => {
                     return Err(err);
                 }
@@ -390,6 +403,21 @@ impl<R: ContainerRuntime> CertificateAccess<R> {
             Err(CertActionError::UnknownHost(host))
         }
     }
+
+    /// Refuses `host` while its persisted backoff runs.
+    async fn check_backoff(&self, host: &str) -> Result<(), CertActionError> {
+        let backoffs = self.backoffs.load().await.map_err(CertActionError::Store)?;
+        if let Some(backoff) = backoffs.get(host)
+            && let Some(left) = backoff.remaining(SystemTime::now())
+        {
+            return Err(CertActionError::BackingOff {
+                host: host.to_owned(),
+                retry_at: backoff.retry_at,
+                left,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -432,17 +460,26 @@ impl<R: ContainerRuntime> CertificateControl for CertificateAccess<R> {
 
     async fn retry(&self, host: &str) -> Result<(), CertActionError> {
         let host = self.managed(host)?;
-        let backoffs = self.backoffs.load().await.map_err(CertActionError::Store)?;
-        if let Some(backoff) = backoffs.get(&host)
-            && let Some(left) = backoff.remaining(SystemTime::now())
+        self.check_backoff(&host).await?;
+        if self.orchestrator.retry_certificate(&host) {
+            Ok(())
+        } else {
+            Err(CertActionError::AcmeStopped)
+        }
+    }
+
+    async fn renew(&self, host: &str) -> Result<(), CertActionError> {
+        let host = self.managed(host)?;
+        self.check_backoff(&host).await?;
+        if let Some(validity) = self.certs.validity(&host)
+            && validity.renewable_from() > SystemTime::now()
         {
-            return Err(CertActionError::BackingOff {
+            return Err(CertActionError::TooRecent {
                 host,
-                retry_at: backoff.retry_at,
-                left,
+                renewable_from: validity.renewable_from(),
             });
         }
-        if self.orchestrator.retry_certificate(&host) {
+        if self.orchestrator.renew_certificate(&host) {
             Ok(())
         } else {
             Err(CertActionError::AcmeStopped)
@@ -515,6 +552,23 @@ impl Certificates {
         }
     }
 
+    /// `POST /certificates/renew`: asks for a new certificate before the served one is due.
+    pub async fn renew(
+        Extension(certificates): Extension<Certificates>,
+        Form(form): Form<HostForm>,
+    ) -> Response {
+        match certificates.0.renew(&form.host).await {
+            Ok(()) => Outcome::success(format!(
+                "Asked the ACME task to renew {} now. The current certificate is served until \
+                 the new one arrives.",
+                form.host.trim().to_ascii_lowercase()
+            ))
+            .with_link("/certificates".to_owned(), "Reload the certificates")
+            .into_response(),
+            Err(err) => Self::refused(&err, SystemTime::now()).into_response(),
+        }
+    }
+
     /// `POST /certificates/dns/all`: checks every host's DNS, then answers with the page body
     /// re-rendered under a summary of what was found.
     pub async fn check_all_dns(Extension(certificates): Extension<Certificates>) -> Response {
@@ -548,6 +602,17 @@ impl Certificates {
                      {}). Retrying earlier would spend the CA's rate limits.",
                     Left(*retry_at, now),
                     humantime::format_rfc3339_seconds(*retry_at),
+                ),
+            ),
+            CertActionError::TooRecent {
+                host,
+                renewable_from,
+            } => Outcome::error(
+                StatusCode::CONFLICT,
+                format!(
+                    "Not renewing {host}: its certificate is less than 48 hours old, and the CA \
+                     limits how often it issues one for the same name. It can be renewed from {}.",
+                    humantime::format_rfc3339_seconds(*renewable_from),
                 ),
             ),
             CertActionError::AcmeStopped => Outcome::error(
@@ -809,16 +874,21 @@ struct DetailsView {
     not_after: String,
     /// When hoster renews it, unless the CA asks for it earlier (ARI).
     renew_at: String,
+    /// From when **Renew now** is offered, while the certificate is too young for it.
+    renewable_from: Option<String>,
 }
 
 impl DetailsView {
-    fn new(certificate: &Arc<CertDetails>, validity: Validity) -> Self {
+    fn new(certificate: &Arc<CertDetails>, validity: Validity, now: SystemTime) -> Self {
         let at = |time| humantime::format_rfc3339_seconds(time).to_string();
         Self {
             certificate: Arc::clone(certificate),
             not_before: at(validity.not_before),
             not_after: at(validity.not_after),
             renew_at: at(validity.renew_at()),
+            renewable_from: Some(validity.renewable_from())
+                .filter(|from| *from > now)
+                .map(at),
         }
     }
 }
@@ -897,7 +967,7 @@ impl RowView {
                 .details
                 .as_ref()
                 .zip(row.validity)
-                .map(|(details, validity)| DetailsView::new(details, validity)),
+                .map(|(details, validity)| DetailsView::new(details, validity, now)),
         }
     }
 

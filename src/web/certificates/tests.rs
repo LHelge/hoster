@@ -35,6 +35,7 @@ pub struct FakeCertificates {
     /// Hosts backing off, with the end of their backoff.
     pub backing_off: Mutex<HashMap<String, SystemTime>>,
     pub retried: Mutex<Vec<String>>,
+    pub renewed: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -72,6 +73,11 @@ impl CertificateControl for FakeCertificates {
             });
         }
         self.retried.lock().unwrap().push(host.to_owned());
+        Ok(())
+    }
+
+    async fn renew(&self, host: &str) -> Result<(), CertActionError> {
+        self.renewed.lock().unwrap().push(host.to_owned());
         Ok(())
     }
 }
@@ -487,6 +493,45 @@ async fn retry_now_is_refused_with_the_time_left_while_backing_off() {
     assert_eq!(
         *app.certificates.retried.lock().unwrap(),
         ["new.example.com"]
+    );
+}
+
+#[tokio::test]
+async fn renew_now_is_offered_once_the_certificate_is_old_enough() {
+    let now = SystemTime::UNIX_EPOCH + 20_000 * 24 * HOUR;
+    assert!(page(now).contains(r##"hx-post="/certificates/renew" hx-target="#renew-"##));
+    let mut young = overview(now);
+    let from = now + HOUR;
+    young.hosts[0].validity = Some(Validity {
+        not_before: from - 48 * HOUR,
+        not_after: now + 88 * 24 * HOUR,
+    });
+    let html = CertBodyPartial {
+        body: CertBody::new(&young, now),
+    }
+    .render()
+    .unwrap();
+    assert!(!html.contains("/certificates/renew"), "{html}");
+    assert!(
+        html.contains(&format!(
+            "ahead of time from {}",
+            humantime::format_rfc3339_seconds(from)
+        )),
+        "{html}"
+    );
+
+    let app = TestApp::new().await;
+    let browser = app.sign_in().await;
+    let form = encoded(&[("host", "admin.example.com")]);
+    let response = app
+        .send(post("/certificates/renew", &browser, FORM, form))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.contains("to renew admin.example.com now"), "{html}");
+    assert_eq!(
+        *app.certificates.renewed.lock().unwrap(),
+        ["admin.example.com"]
     );
 }
 
@@ -1089,4 +1134,59 @@ fn an_acme_error_is_escaped_and_breaks_after_its_colons() {
         error.to_string(),
         "urn:<wbr>ietf:<wbr>params:<wbr>acme:<wbr>error:<wbr>connection:<wbr> &#60;refused&#62; &#38; co"
     );
+}
+
+#[tokio::test]
+async fn renew_is_gated_on_the_backoff_and_the_certificates_age() {
+    const ADMIN: &str = "admin.example.com";
+    let p = Production::new().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    p.orchestrator.connect_acme(tx);
+    let install = |age: Duration| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![ADMIN.to_owned()]).unwrap();
+        params.not_before = (SystemTime::now() - age).into();
+        let cert = params.self_signed(&key).unwrap();
+        p.access
+            .certs
+            .insert(ADMIN, cert.pem(), key.serialize_pem())
+            .unwrap();
+    };
+
+    install(47 * HOUR);
+    let refused = p.access.renew(ADMIN).await.unwrap_err();
+    assert!(
+        matches!(refused, CertActionError::TooRecent { .. }),
+        "{refused:?}"
+    );
+    let html = Certificates::refused(&refused, SystemTime::now())
+        .render()
+        .unwrap();
+    assert!(html.contains("less than 48 hours old"), "{html}");
+
+    install(49 * HOUR);
+    let backoff = Backoff {
+        failures: 1,
+        retry_at: SystemTime::now() + HOUR,
+    };
+    let backoffs = BTreeMap::from([(ADMIN.to_owned(), backoff)]);
+    BackoffStore::save(&p.store, &backoffs).await.unwrap();
+    assert!(matches!(
+        p.access.renew(ADMIN).await,
+        Err(CertActionError::BackingOff { .. })
+    ));
+    assert!(rx.try_recv().is_err(), "nothing was sent while refused");
+
+    BackoffStore::save(&p.store, &Backoffs::new())
+        .await
+        .unwrap();
+    p.access.renew("Admin.example.com").await.unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        crate::acme::AcmeCommand::Renew { host: ADMIN.into() }
+    );
+    assert!(matches!(
+        p.access.renew("other.example.com").await,
+        Err(CertActionError::UnknownHost(_))
+    ));
 }

@@ -2,10 +2,10 @@
 id: a85
 title: Certificate details and P-384 keys
 type: epic
-status: open
+status: done
 priority: P2
 created: "2026-12-15T07:25:00.123877Z"
-updated: "2026-12-15T07:25:00.123877Z"
+updated: "2026-12-15T08:34:32.099109Z"
 tags:
   - acme
   - web

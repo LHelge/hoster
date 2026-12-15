@@ -230,12 +230,23 @@ impl CertHosts {
 
     /// Asks the ACME task to try `host` again now; whether a running task was told.
     pub(super) fn retry(&self, host: &str) -> bool {
-        self.acme.as_ref().is_some_and(|acme| {
-            acme.send(AcmeCommand::Retry {
-                host: host.to_ascii_lowercase(),
-            })
-            .is_ok()
+        self.request(AcmeCommand::Retry {
+            host: host.to_ascii_lowercase(),
         })
+    }
+
+    /// Asks the ACME task to renew `host`'s certificate now; whether a running task was told.
+    pub(super) fn renew(&self, host: &str) -> bool {
+        self.request(AcmeCommand::Renew {
+            host: host.to_ascii_lowercase(),
+        })
+    }
+
+    /// Sends the operator's `command` to the ACME task; whether a running task was told.
+    fn request(&self, command: AcmeCommand) -> bool {
+        self.acme
+            .as_ref()
+            .is_some_and(|acme| acme.send(command).is_ok())
     }
 
     /// The status of every routed host, and of any other host the ACME task reported on (the
@@ -339,6 +350,14 @@ impl<R: ContainerRuntime> Orchestrator<R> {
     /// no ACME task is connected or it has stopped.
     pub fn retry_certificate(&self, host: &str) -> bool {
         self.lock().certs.retry(host)
+    }
+
+    /// Asks the ACME task to renew `host`'s certificate now, due or not
+    /// (`AcmeCommand::Renew`, ADR-0073). The task skips hosts it does not manage, hosts still
+    /// backing off and certificates renewed too recently. `false` when no ACME task is
+    /// connected or it has stopped.
+    pub fn renew_certificate(&self, host: &str) -> bool {
+        self.lock().certs.renew(host)
     }
 }
 

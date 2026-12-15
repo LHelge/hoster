@@ -339,6 +339,7 @@ impl WebApp {
             .route("/certificates", get(Certificates::page))
             .route("/certificates/dns", post(Certificates::check_dns))
             .route("/certificates/retry", post(Certificates::retry))
+            .route("/certificates/renew", post(Certificates::renew))
             .route("/certificates/dns/all", post(Certificates::check_all_dns))
             .route(
                 "/certificates/retry/failing",

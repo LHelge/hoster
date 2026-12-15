@@ -83,6 +83,18 @@
             {%- endfor %}
           </ol>{% endif %}</dd>
         </dl>
+        <div class="cert-renew">
+          {%- if let Some(from) = details.renewable_from %}
+          <p class="muted">Issued less than 48 hours ago; it can be renewed ahead of time from {{ from }}.</p>
+          {%- else %}
+          <form class="inline-form" hx-post="/certificates/renew" hx-target="#renew-{{ row.index }}">
+            <input type="hidden" name="host" value="{{ row.host }}">
+            <button type="submit">Renew now<span class="visually-hidden"> {{ row.host }}</span></button>
+          </form>
+          <p class="muted">Orders a new certificate with a new ECDSA P-384 key. This one is served until it arrives.</p>
+          {%- endif %}
+        </div>
+        <div id="renew-{{ row.index }}" aria-live="polite"></div>
       </td></tr>
       {%- endif %}
       {%- endfor %}

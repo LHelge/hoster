@@ -54,6 +54,10 @@ pub enum AcmeCommand {
     /// The operator asked to try `host` again now (the certificates page). Like any attempt it
     /// is skipped while the host's backoff runs and when its certificate is not due.
     Retry { host: String },
+    /// The operator asked to renew `host`'s certificate now, due or not (ADR-0073). Skipped
+    /// while the host's backoff runs and while the certificate is too young
+    /// ([`Validity::renewable_from`]); a request that fails is retried until it succeeds.
+    Renew { host: String },
 }
 
 /// What the ACME task reports to the orchestrator (architecture §3.3 #2).
@@ -306,6 +310,8 @@ struct Worker {
     task: AcmeTask,
     /// The hosts that need a certificate; always includes the admin host.
     wanted: BTreeSet<String>,
+    /// The hosts whose certificate is renewed although it is not due, until that succeeds.
+    requested: BTreeSet<String>,
     backoffs: Backoffs,
 }
 
@@ -325,6 +331,7 @@ impl Worker {
         let worker = Self {
             task,
             wanted,
+            requested: BTreeSet::new(),
             backoffs,
         };
         worker.refresh_public().await;
@@ -349,6 +356,7 @@ impl Worker {
                 if host == self.task.admin_host {
                     return;
                 }
+                self.requested.remove(&host);
                 if self.wanted.remove(&host) {
                     tracing::info!(
                         host,
@@ -362,6 +370,22 @@ impl Worker {
             AcmeCommand::Retry { host } => {
                 let host = host.to_ascii_lowercase();
                 if self.wanted.contains(&host) {
+                    self.check(&host, shutdown).await;
+                }
+            }
+            AcmeCommand::Renew { host } => {
+                let host = host.to_ascii_lowercase();
+                let now = self.task.clock.now();
+                // The page checks both too, but a second request may have been queued behind
+                // the one that just renewed the certificate.
+                let backing_off = self.backoffs.get(&host).is_some_and(|b| b.retry_at > now);
+                let too_young = self
+                    .task
+                    .acme
+                    .validity(&host)
+                    .is_some_and(|validity| validity.renewable_from() > now);
+                if self.wanted.contains(&host) && !backing_off && !too_young {
+                    self.requested.insert(host.clone());
                     self.check(&host, shutdown).await;
                 }
             }
@@ -416,7 +440,7 @@ impl Worker {
         if self.backoffs.get(host).is_some_and(|b| b.retry_at > now) {
             return;
         }
-        if !self.due(host, now).await {
+        if !self.requested.contains(host) && !self.due(host, now).await {
             // A certificate arrived some other way; a stale backoff must not keep waking us.
             if self.backoffs.remove(host).is_some() {
                 self.persist().await;
@@ -440,6 +464,7 @@ impl Worker {
         };
         let event = match issued {
             Ok(validity) => {
+                self.requested.remove(host);
                 if self.backoffs.remove(host).is_some() {
                     self.persist().await;
                 }
