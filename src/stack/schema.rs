@@ -207,9 +207,9 @@ impl Pattern {
         r"(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[0-9a-f]{64})?$",
     );
     /// A humantime duration such as `500ms`, `30s`, `1h 30m` or `1.5s`. A fraction can't be of
-    /// nanoseconds.
+    /// nanoseconds. Only exactly `0` needs no unit.
     pub const DURATION: &str = concat!(
-        "^[",
+        "^(0|[",
         whitespace!(),
         "]*(",
         duration_number!(),
@@ -224,11 +224,11 @@ impl Pattern {
         r"|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h",
         r"|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y))[",
         whitespace!(),
-        "]*)+$",
+        "]*)+)$",
     );
     /// A duration whose every number is zero.
     pub const ZERO_DURATION: &str = concat!(
-        "^[",
+        "^(0|[",
         whitespace!(),
         "]*(0[0",
         whitespace!(),
@@ -238,7 +238,7 @@ impl Pattern {
         whitespace!(),
         "]*)?[A-Za-zµ]+[",
         whitespace!(),
-        "]*)+$",
+        "]*)+)$",
     );
     /// `2xx`-style status classes or one status code.
     pub const EXPECT_STATUS: &str = "^([1-5]xx|[1-5][0-9][0-9])$";
