@@ -10,6 +10,9 @@
 //! streamed because no body filter is installed (ADR-0011), and each route's timeouts end up in
 //! the upstream [`PeerOptions`].
 //!
+//! A route that opted in to HSTS (ADR-0075) has `Strict-Transport-Security` on every final
+//! response: the app's, unless the app sent its own header, and the error pages.
+//!
 //! Every request, answered or failed, ends in the `logging` hook, which builds one
 //! [`AccessRecord`] and from it writes a `debug` line to the access log (target
 //! [`ACCESS_TARGET`], or [`UNROUTED_TARGET`] for a request that matched no route), counts the
@@ -44,7 +47,7 @@ use crate::config::Timeouts;
 use crate::logging::{ACCESS_TARGET, UNROUTED_TARGET};
 use crate::logs::LogSink;
 use crate::routing::{InflightGuard, Owner, RouteEntry, RouteTable, Target};
-use crate::stack::RouteTimeouts;
+use crate::stack::{Hsts, RouteTimeouts};
 use crate::stats::{RequestOutcome, TrackedRequest, Traffic};
 use crate::store::{RequestId, RequestRow, Timestamp};
 
@@ -200,7 +203,7 @@ impl ProxyHttp for RoutingProxy {
             }
             Some(Target::Unix(_)) => return Ok(false),
         };
-        page.send(session).await;
+        page.with_hsts(ctx.hsts()).send(session).await;
         Ok(true)
     }
 
@@ -227,14 +230,28 @@ impl ProxyHttp for RoutingProxy {
 
     /// Notes when the response header arrived. What follows it (a body, an event stream, an
     /// upgraded connection) can last as long as it likes without counting as latency.
+    ///
+    /// Then adds the route's HSTS policy, unless the app sent one (ADR-0075).
     async fn response_filter(
         &self,
         _session: &mut Session,
-        _upstream_response: &mut ResponseHeader,
+        upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         ctx.header_after
             .get_or_insert_with(|| ctx.started.elapsed());
+        // An interim response (100, 103) comes before the one that shows whether the app has a
+        // policy of its own. 101 is final: nothing follows it.
+        let status = upstream_response.status;
+        let interim = status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS;
+        if let Some(hsts) = ctx.hsts()
+            && !interim
+            && !upstream_response
+                .headers
+                .contains_key(header::STRICT_TRANSPORT_SECURITY)
+        {
+            upstream_response.insert_header(header::STRICT_TRANSPORT_SECURITY, hsts.to_string())?;
+        }
         Ok(())
     }
 
@@ -277,11 +294,11 @@ impl ProxyHttp for RoutingProxy {
         &self,
         session: &mut Session,
         e: &Error,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> FailToProxy {
         let error_code = match ErrorPage::for_error(e) {
             Some(page) => {
-                page.send(session).await;
+                page.with_hsts(ctx.hsts()).send(session).await;
                 page.status.as_u16()
             }
             None => 0,
@@ -524,6 +541,11 @@ impl RequestCtx {
             .as_ref()
             .or_err(ErrorType::InternalError, "request has no matched route")
     }
+
+    /// The HSTS policy of the matched route; `None` without a route (ADR-0075).
+    fn hsts(&self) -> Option<Hsts> {
+        self.route.as_ref()?.hsts
+    }
 }
 
 /// How one request is rewritten for its upstream (ADR-0010, architecture §6.3).
@@ -687,6 +709,9 @@ impl Timeouts {
 pub(super) struct ErrorPage {
     status: StatusCode,
     retry_after: Option<Duration>,
+    /// The matched route's HSTS policy; `None` unless set by [`ErrorPage::with_hsts`], because
+    /// `:80` sends these pages too.
+    hsts: Option<Hsts>,
 }
 
 impl From<StatusCode> for ErrorPage {
@@ -694,6 +719,7 @@ impl From<StatusCode> for ErrorPage {
         Self {
             status,
             retry_after: None,
+            hsts: None,
         }
     }
 }
@@ -702,9 +728,15 @@ impl ErrorPage {
     /// 503 with `Retry-After`, for a service in its stop-first gap.
     fn unavailable(retry_after: Duration) -> Self {
         Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
             retry_after: Some(retry_after),
+            ..Self::from(StatusCode::SERVICE_UNAVAILABLE)
         }
+    }
+
+    /// This page with the HSTS policy of the route the request matched, if it has one
+    /// (ADR-0075).
+    fn with_hsts(self, hsts: Option<Hsts>) -> Self {
+        Self { hsts, ..self }
     }
 
     /// The page for a request that failed while proxying, or `None` when the client is gone.
@@ -744,6 +776,9 @@ impl ErrorPage {
             // at least 1: `Retry-After: 0` invites a tight retry loop.
             let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
             resp.insert_header(header::RETRY_AFTER, secs.max(1))?;
+        }
+        if let Some(hsts) = self.hsts {
+            resp.insert_header(header::STRICT_TRANSPORT_SECURITY, hsts.to_string())?;
         }
         Ok(resp)
     }

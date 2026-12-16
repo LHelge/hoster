@@ -894,6 +894,7 @@ struct RouteEntry {
     strip_prefix: bool,
     target: Target,
     timeouts: RouteTimeouts,      // connect, read, write, idle (ADR-0011)
+    hsts: Option<Hsts>,           // Strict-Transport-Security max-age (ADR-0075); None on reserved routes
 }
 enum Target {
     Loopback(Arc<Upstream>),                   // a routed service: 127.0.0.1:<port>, inflight counter (§3.2)
@@ -959,6 +960,14 @@ What the proxy does with malformed and ambiguous framing (conflicting lengths, o
 is held to: the request is refused, or exactly one request reaches the upstream in a form that
 can be framed one way only, and the upstream connection is clean afterwards. Pingora does not
 pipeline: bytes behind a request are dropped and the connection is closed after its response.
+
+**The response header (ADR-0075).** `response_filter` changes one thing in the app's response: for
+a route with `hsts` it adds `Strict-Transport-Security: max-age=<seconds>`, unless the app sent
+that header itself. Interim responses (100, 103) are passed on without it, because the app's own
+header may still follow. Every `ErrorPage` for a matched route with `hsts` carries it too (503 in
+a stop-first gap; 502, 504, 400 and 500 from `fail_to_proxy`). The 404 and 421 sent without a
+route do not, and nothing on `:80` does. The admin host's route has no `hsts`: the admin app sends
+its own header (§9).
 
 ### 6.4 How the RouteTable is updated
 
