@@ -1,6 +1,6 @@
 [package]
 name = "hoster"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 description = "Single-binary deployment orchestrator for one VPS: rootless podman, embedded proxy with ACME, zero-downtime deploys"
 license = "MIT OR Apache-2.0"
