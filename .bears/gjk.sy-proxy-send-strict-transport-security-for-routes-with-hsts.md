@@ -1,16 +1,17 @@
 ---
 id: gjk.sy
 title: "Proxy: send Strict-Transport-Security for routes with hsts"
-status: open
+status: done
 priority: P2
 created: "2026-12-16T08:45:30.999166Z"
-updated: "2026-12-16T08:45:30.999166Z"
+updated: "2026-12-16T09:52:41.564988Z"
 tags:
   - proxy
   - security
   - docs
 depends_on:
   - gjk.9c
+attempts: 1
 ---
 
 ## Summary
@@ -27,9 +28,9 @@ The proxy adds the header for a matched route that has `hsts`, on the app's resp
 
 ## Acceptance
 
-- [ ] Tests over the proxy: header added; the app's own header kept, with no duplicate; `"0s"` gives `max-age=0`; no header without `hsts`
-- [ ] Tests: 503 and 502 of a route with `hsts` carry it; a 404 for an unmatched prefix and the `:80` redirect do not
-- [ ] The guide and architecture.md are updated and `aphid build` in `site/` passes
+- [x] Tests over the proxy: header added; the app's own header kept, with no duplicate; `"0s"` gives `max-age=0`; no header without `hsts`
+- [x] Tests: 503 and 502 of a route with `hsts` carry it; a 404 for an unmatched prefix and the `:80` redirect do not
+- [x] The guide and architecture.md are updated and `aphid build` in `site/` passes
 
 ## References
 

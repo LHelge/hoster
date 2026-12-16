@@ -2,10 +2,10 @@
 id: gjk
 title: "HSTS per route: opt-in Strict-Transport-Security from the proxy"
 type: epic
-status: open
+status: done
 priority: P2
 created: "2026-12-16T08:45:07.924461Z"
-updated: "2026-12-16T08:45:07.924461Z"
+updated: "2026-12-16T09:52:41.569124Z"
 tags:
   - proxy
   - stack

@@ -26,7 +26,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -49,6 +49,8 @@ use crate::store::RequestRow;
 use crate::web::{Listen, TestApp, WebServer};
 
 const CHUNK: usize = 64 * 1024;
+/// The header the upstream app sends at `/own-hsts`.
+const OWN_HSTS: &str = "max-age=60; includeSubDomains";
 static ZEROS: [u8; CHUNK] = [0; CHUNK];
 
 // ---------------------------------------------------------------------------------------------
@@ -67,6 +69,7 @@ fn upstream_app(state: AppState) -> axum::Router {
         .route("/sse", get(sse))
         .route("/slow/{ms}", get(slow))
         .route("/ws", any(ws))
+        .route("/own-hsts", get(own_hsts))
         .fallback(echo)
         .with_state(state)
 }
@@ -129,6 +132,11 @@ async fn sse(State(state): State<AppState>) -> impl IntoResponse {
 async fn slow(Path(ms): Path<u64>) -> &'static str {
     tokio::time::sleep(Duration::from_millis(ms)).await;
     "late"
+}
+
+/// An app with an HSTS policy of its own.
+async fn own_hsts() -> impl IntoResponse {
+    [("strict-transport-security", OWN_HSTS)]
 }
 
 /// Echoes text frames; the `101` answer tells which `traceparent` the upgrade request carried.
@@ -239,6 +247,9 @@ struct Harness {
     flaky_requests: Arc<AtomicUsize>,
     /// What the upstream behind `raw.example.com` received.
     recorder: Recorder,
+    /// Holds the port behind `down.example.com` without listening: connections are refused, and
+    /// no test running in parallel can be given the port.
+    down: std::sync::Mutex<Option<TcpSocket>>,
     shutdown: watch::Sender<Option<ShutdownSignal>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// hoster's admin app behind `hoster.example.com`, and the server running it.
@@ -450,11 +461,9 @@ impl Harness {
         let recorder_port = recorder_listener.local_addr().unwrap().port();
         tokio::spawn(recorder.clone().serve(recorder_listener));
 
-        let down_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let down = TcpSocket::new_v4().unwrap();
+        down.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let down_port = down.local_addr().unwrap().port();
 
         let none = RouteTimeouts::default;
         let short_read = RouteTimeouts {
@@ -618,6 +627,7 @@ impl Harness {
             resets,
             flaky_requests,
             recorder,
+            down: std::sync::Mutex::new(Some(down)),
             shutdown,
             thread: Some(thread),
             admin,
@@ -651,6 +661,31 @@ impl Harness {
                 upstreams: BTreeMap::from([(8080, upstream)]),
             },
         );
+        let table = RouteTable::build(&desired, &self.reserved).unwrap();
+        self.routes.store(Arc::new(table));
+    }
+
+    /// Starts listening on the port behind `down.example.com`, for a test that answers there
+    /// itself.
+    fn listen_down(&self) -> TcpListener {
+        let socket = self.down.lock().unwrap().take();
+        socket.expect("not listening yet").listen(16).unwrap()
+    }
+
+    /// Publishes a table in which every route of `hosts` has `hsts`, as applying the stack file
+    /// with that value does.
+    fn set_hsts(&self, hosts: &[&str], hsts: Duration) {
+        let mut desired = self.desired.clone();
+        let site = desired.get_mut(&name("site")).unwrap();
+        let mut stack = Stack::clone(site.stack());
+        for route in stack.services.values_mut().flat_map(|s| &mut s.routes) {
+            if hosts.contains(&route.host.as_ref()) {
+                route.hsts = Some(hsts.try_into().unwrap());
+            }
+        }
+        let services = std::mem::take(&mut site.services);
+        *site = DesiredStack::new(stack);
+        site.services = services;
         let table = RouteTable::build(&desired, &self.reserved).unwrap();
         self.routes.store(Arc::new(table));
     }
@@ -745,6 +780,15 @@ impl Reply {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Every `Strict-Transport-Security` value, in the order received.
+    fn hsts(&self) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("strict-transport-security"))
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 
     fn text(&self) -> &str {
@@ -1955,6 +1999,158 @@ async fn a_host_that_is_not_the_sni_name_is_misdirected() {
         .write(b"GET /v1/x HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n")
         .await;
     assert_eq!(client.reply().await.status, 421);
+}
+
+// ---------------------------------------------------------------------------------------------
+// HSTS (ADR-0075)
+
+const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+#[tokio::test]
+async fn hsts_is_added_to_the_responses_of_a_route_that_has_it() {
+    let h = Harness::start().await;
+    assert!(h.get("app.example.com", "/x").await.hsts().is_empty());
+
+    h.set_hsts(&["app.example.com"], YEAR);
+    for target in ["/x", "/api/x"] {
+        let reply = h.get("app.example.com", target).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(reply.hsts(), ["max-age=31536000"], "{target}");
+    }
+    // Another host of the same service is left alone.
+    let reply = h.get("api.example.com", "/v1/x").await;
+    assert_eq!(reply.status, 200);
+    assert!(reply.hsts().is_empty(), "{reply:?}");
+    // The admin app sends its own header, once.
+    let reply = h.get("hoster.example.com", "/").await;
+    assert_eq!(reply.hsts(), ["max-age=31536000"]);
+
+    h.set_hsts(&["app.example.com"], Duration::ZERO);
+    let reply = h.get("app.example.com", "/x").await;
+    assert_eq!(reply.hsts(), ["max-age=0"]);
+}
+
+#[tokio::test]
+async fn the_apps_own_hsts_header_wins() {
+    let h = Harness::start().await;
+    for hsts in [None, Some(YEAR), Some(Duration::ZERO)] {
+        if let Some(hsts) = hsts {
+            h.set_hsts(&["app.example.com"], hsts);
+        }
+        let reply = h.get("app.example.com", "/own-hsts").await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.hsts(), [OWN_HSTS], "{hsts:?}");
+    }
+}
+
+/// An interim response goes out before the app's own header can be seen, so it has no policy;
+/// the `101` of an upgrade is final and has one.
+#[tokio::test]
+async fn hsts_is_on_the_final_response_only() {
+    let h = Harness::start().await;
+    h.set_hsts(&["down.example.com", "app.example.com"], YEAR);
+    // An app that sends 103 before its answer, on the port of `down.example.com`.
+    let listener = h.listen_down();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut conn = Client(BufReader::new(stream));
+        conn.request_head().await.unwrap();
+        conn.write(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+    });
+    let mut client = h.connect("down.example.com").await;
+    client
+        .write(b"GET / HTTP/1.1\r\nHost: down.example.com\r\nConnection: close\r\n\r\n")
+        .await;
+    let (status, headers) = client.head().await;
+    let body = Vec::new();
+    let interim = Reply {
+        status,
+        headers,
+        body,
+    };
+    assert_eq!(interim.status, 103);
+    assert!(interim.header("link").is_some(), "{interim:?}");
+    assert!(interim.hsts().is_empty(), "{interim:?}");
+    let reply = client.reply().await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.hsts(), ["max-age=31536000"]);
+
+    let mut client = h.connect("app.example.com").await;
+    client
+        .write(
+            b"GET /ws HTTP/1.1\r\nHost: app.example.com\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+    let (status, headers) = client.head().await;
+    let body = Vec::new();
+    let upgraded = Reply {
+        status,
+        headers,
+        body,
+    };
+    assert_eq!(upgraded.status, 101, "{upgraded:?}");
+    assert_eq!(upgraded.hsts(), ["max-age=31536000"]);
+}
+
+#[tokio::test]
+async fn error_pages_of_a_matched_route_carry_its_hsts() {
+    let h = Harness::start().await;
+    let pages = [
+        ("gap.example.com", "/", 503),
+        ("down.example.com", "/", 502),
+        ("slow.example.com", "/slow/2000", 504),
+    ];
+    for (host, target, status) in pages {
+        let reply = h.get(host, target).await;
+        assert_eq!(reply.status, status, "{host}");
+        assert!(reply.hsts().is_empty(), "{reply:?}");
+    }
+    h.set_hsts(&pages.map(|(host, ..)| host), YEAR);
+    for (host, target, status) in pages {
+        let reply = h.get(host, target).await;
+        assert_eq!(reply.status, status, "{host}");
+        assert_eq!(reply.hsts(), ["max-age=31536000"], "{host}");
+    }
+
+    // A body the proxy cannot read ends a request that has already matched its route.
+    h.set_hsts(&["raw.example.com"], Duration::ZERO);
+    let mut client = h.connect("raw.example.com").await;
+    client
+        .write(
+            b"POST / HTTP/1.1\r\nHost: raw.example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+              0x5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+    let reply = client.reply().await;
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert_eq!(reply.hsts(), ["max-age=0"]);
+}
+
+#[tokio::test]
+async fn answers_without_a_route_and_on_port_80_have_no_hsts() {
+    let h = Harness::start().await;
+    h.set_hsts(&["app.example.com", "api.example.com"], YEAR);
+
+    let unmatched = h.get("api.example.com", "/other").await;
+    assert_eq!(unmatched.status, 404);
+    let head = "GET /v1/x HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+    let misdirected = h.request_with_sni("app.example.com", head).await;
+    assert_eq!(misdirected.status, 421);
+    let redirect = h.get_http("app.example.com", "/").await;
+    assert_eq!(redirect.status, 308);
+    let challenge = h
+        .get_http("app.example.com", "/.well-known/acme-challenge/unknown")
+        .await;
+    assert_eq!(challenge.status, 404);
+    for reply in [unmatched, misdirected, redirect, challenge] {
+        assert!(reply.hsts().is_empty(), "{reply:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

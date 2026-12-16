@@ -461,11 +461,36 @@ What the receiver accepts and keeps, its limits, and how to set up an app are in
 | `strip_prefix` | bool | no | `false` | Remove the matched prefix before forwarding ([ADR-0010](https://github.com/LHelge/hoster/blob/main/docs/adr/0010-prefix-preservation-and-forwarded-headers.md)). Has no effect on `/`; validation warns if it is set there. |
 | `port` | integer | yes | — | Container port, 1–65535, i.e. the port the app listens on inside the container. hoster allocates the host port and binds it on `127.0.0.1`; the app never sees it. **The app must bind `0.0.0.0` or `::`, not `127.0.0.1`:** rootless port forwarding cannot reach a loopback-bound listener. Single-port services also receive it as `PORT` (see `env`). Host-level redirects (`www` → apex) are not expressible in v1 ([ADR-0051](https://github.com/LHelge/hoster/blob/main/docs/adr/0051-poller-bootstrap-advisory-dns-health-default-port.md)); declare both hosts as routes or redirect in the app. |
 | `timeouts` | table | no | hoster defaults | `connect`, `read`, `write`, `idle` as durations ([ADR-0011](https://github.com/LHelge/hoster/blob/main/docs/adr/0011-streaming-bodies-and-per-route-timeouts.md)). `read` and `write` also bound how long a client may stall while sending a request body or reading a response, so a route with long-lived streams (WebSockets, server-sent events) raises them. |
+| `hsts` | string | no | not sent | How long browsers should use only HTTPS for the host, as a duration such as `"365d"`: the `max-age` of the `Strict-Transport-Security` header hoster sends ([ADR-0075](https://github.com/LHelge/hoster/blob/main/docs/adr/0075-opt-in-hsts-per-route.md)). Whole seconds only; `"0s"` makes browsers forget it. See *HSTS* below. |
 
-Every routed host is served over HTTPS only, and port 80 redirects to it. hoster does not add
-`Strict-Transport-Security` to an app's responses: whether a host wants HSTS, and for which
-subdomains, is the app's choice, and the app can send the header itself. (hoster's own admin
-host sends it.)
+Every routed host is served over HTTPS only, and port 80 redirects to it.
+
+**HSTS** ([ADR-0075](https://github.com/LHelge/hoster/blob/main/docs/adr/0075-opt-in-hsts-per-route.md)).
+With `hsts` set, hoster sends `Strict-Transport-Security: max-age=<seconds>` on the route's
+responses, and a browser that has seen it uses only HTTPS for the host until that time has passed
+since its last visit. Without the field hoster adds nothing.
+
+```toml
+[[services.web.routes]]
+host = "app.example.com"
+port = 8080
+hsts = "1h"    # later "365d"
+```
+
+- **Start short.** Browsers remember the policy, and you cannot take it back from one that does not
+  visit again. Try `"1h"` first and raise it once everything on the host works over HTTPS.
+- **Undo it with `"0s"`.** It sends `max-age=0`, which makes each browser that visits forget the
+  policy. Removing the field does not: browsers then keep the policy until it runs out.
+- **The app's own header wins.** If a response from the app has `Strict-Transport-Security`, hoster
+  leaves it as it is and adds none, also with `"0s"`. hoster's own error pages for the route, such
+  as a 502 or 503, carry the value of `hsts`.
+- **One policy per host.** Browsers keep one for the whole host, so it also covers the host's routes
+  that leave `hsts` unset, although hoster sends nothing on those. Two routes of one host in the
+  same stack cannot have different values. Other stacks are not compared: if their values for a
+  host differ, the browser keeps the one it saw last, so set the same value in each.
+- **Only this host.** hoster never sends `includeSubDomains` or `preload`, which affect other names.
+  An app that wants them sends the header itself.
+- **A change redeploys the service**, like any other change to its route.
 
 **Headers the app receives** ([ADR-0010](https://github.com/LHelge/hoster/blob/main/docs/adr/0010-prefix-preservation-and-forwarded-headers.md), [ADR-0069](https://github.com/LHelge/hoster/blob/main/docs/adr/0069-otlp-receiver-and-edge-trace-context.md)).
 hoster is the edge, so it sets these on every request it forwards and overwrites what a client
@@ -488,6 +513,10 @@ sent under the same names:
 - A host hoster keeps for itself → error, at any prefix: the admin host, and
   `host.containers.internal`, the name containers reach hoster's OpenTelemetry receiver by
   (§2.2.5).
+- Different `hsts` values on two routes of the same host inside the stack → error, in one service or
+  in two. A route without `hsts` does not conflict, and neither do equal durations written
+  differently (`"365d"` and `"8760h"`).
+- An `hsts` that is not whole seconds, such as `"500ms"` → error.
 - Durations parse as humantime strings: `"500ms"`, `"30s"`, `"5m"`.
 
 ## 2.4 Health check (ADR-0038, ADR-0056)
