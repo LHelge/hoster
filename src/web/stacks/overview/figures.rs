@@ -501,6 +501,7 @@ mod tests {
                 retry_after: Duration::from_secs(1),
             },
             timeouts: RouteTimeouts::default(),
+            hsts: None,
         };
         let _open = traffic.route("notes.example.com", &route);
         let figures = notes_figures(&Readings {

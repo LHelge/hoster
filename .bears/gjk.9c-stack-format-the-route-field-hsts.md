@@ -1,15 +1,16 @@
 ---
 id: gjk.9c
 title: "Stack format: the route field hsts"
-status: open
+status: done
 priority: P2
 created: "2026-12-16T08:45:21.738548Z"
-updated: "2026-12-16T08:45:21.738548Z"
+updated: "2026-12-16T09:39:47.553491Z"
 tags:
   - stack
   - orchestrator
 depends_on:
   - gjk.bm
+attempts: 1
 ---
 
 ## Summary
@@ -27,10 +28,10 @@ Parse, validate and hash `hsts` on a route and carry it into the route table. Th
 
 ## Acceptance
 
-- [ ] `"365d"` and `"0s"` parse; `"500ms"` and garbage are reported at the field's span
-- [ ] Conflicting values for one host in one stack are rejected, within a service and across services
-- [ ] A test shows that a stack without `hsts` keeps its previous config hash and that setting it changes the hash
-- [ ] The committed schema has the field and its tests pass
+- [x] `"365d"` and `"0s"` parse; `"500ms"` and garbage are reported at the field's span
+- [x] Conflicting values for one host in one stack are rejected, within a service and across services
+- [x] A test shows that a stack without `hsts` keeps its previous config hash and that setting it changes the hash
+- [x] The committed schema has the field and its tests pass
 
 ## References
 

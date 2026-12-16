@@ -22,7 +22,7 @@ use super::schema::Field;
 use super::{
     AutoUpdate, ByteSize, ConfigFile, ContainerPath, Cpus, DEFAULT_DRAIN_TIMEOUT,
     DEFAULT_HEALTH_PATH, DEFAULT_STOP_TIMEOUT, DeployAuth, Diagnostic, ExpectStatus, FieldPath,
-    FileMode, FileOwner, FileSource, HealthCheck, Host, ImageRef, Limits, Location, Name,
+    FileMode, FileOwner, FileSource, HealthCheck, Host, Hsts, ImageRef, Limits, Location, Name,
     NormalizedPrefix, ParsedStack, Probe, Route, RouteTimeouts, SUPPORTED_VERSION, Service, Stack,
     StackError, TagVersion, UpdateStrategy,
 };
@@ -43,8 +43,9 @@ type Int = Spanned<i64>;
 /// another `tmpfs` path; a tag or digest on images other
 /// than CI-built `ghcr.io` ones, and `track` only on those; `http` and `tcp` checks only on
 /// routed services, against a route's port; a timings-only `health` table only on routed
-/// services. It also rejects durations that overflow or whose fraction is not a whole number of
-/// nanoseconds, such as `"0.001h"`, and sizes over 9223372036854775807 bytes.
+/// services; different `hsts` values on routes of one host. It also rejects durations that
+/// overflow or whose fraction is not a whole number of nanoseconds, such as `"0.001h"`, an `hsts`
+/// that is not whole seconds, and sizes over 9223372036854775807 bytes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "hoster stack file")]
@@ -401,6 +402,14 @@ struct RawRoute {
     /// Proxy timeouts for this route (ADR-0011); unset ones use hoster's defaults.
     #[serde(default)]
     timeouts: RawTimeouts,
+    /// Send `Strict-Transport-Security` (HSTS) with this duration as its `max-age`, e.g.
+    /// `"365d"` (ADR-0075): browsers then use only HTTPS for the whole host for that long after
+    /// each visit. Whole seconds. Unset sends nothing, which does not clear a policy that
+    /// browsers already have; `"0s"` does. An app that sends the header itself keeps its own.
+    /// Routes of one host in the stack must not set different values.
+    #[serde(default)]
+    #[schemars(schema_with = "Field::duration")]
+    hsts: Option<Str>,
 }
 
 /// Per-route proxy timeouts (ADR-0011), as durations greater than zero such as `"60s"`.
@@ -705,6 +714,7 @@ impl RawStack {
         }
         Self::check_dependency_cycles(v, &services_path, self.services.get_ref());
         Self::check_file_total(v, &services_path, self.services.get_ref());
+        Self::check_hsts_conflicts(v, &services_path, self.services.get_ref());
         let keys: BTreeSet<String> = self.services.get_ref().keys().cloned().collect();
         let mut services = BTreeMap::new();
         let mut all_valid = true;
@@ -762,6 +772,47 @@ impl RawStack {
                         ),
                     );
                     return;
+                }
+            }
+        }
+    }
+
+    /// Browsers keep one HSTS policy per host, so routes of one host must agree on it (ADR-0075
+    /// point 6): every route that differs from the first one to set a value is an error. Values
+    /// that are invalid by themselves are the routes' own errors.
+    fn check_hsts_conflicts(
+        v: &mut Validator<'_>,
+        services_path: &FieldPath,
+        services: &BTreeMap<String, Spanned<RawService>>,
+    ) {
+        let mut first: BTreeMap<&str, (Hsts, &str, FieldPath)> = BTreeMap::new();
+        for (key, service) in services {
+            for (i, route) in service.get_ref().routes.iter().enumerate() {
+                let Some(value) = &route.hsts else {
+                    continue;
+                };
+                let text = value.get_ref().as_str();
+                let Some(hsts) = humantime::parse_duration(text)
+                    .ok()
+                    .and_then(|max_age| Hsts::try_from(max_age).ok())
+                else {
+                    continue;
+                };
+                let host = route.host.get_ref().as_str();
+                let path = services_path.key(key).key("routes").index(i);
+                match first.get(host) {
+                    Some((other, other_text, other_path)) if *other != hsts => v.error(
+                        &path.key("hsts"),
+                        value.span(),
+                        format!(
+                            "{text:?} conflicts with {other_text:?} of {other_path} for the same \
+                             host `{host}`: browsers keep one HSTS policy per host"
+                        ),
+                    ),
+                    Some(_) => {}
+                    None => {
+                        first.insert(host, (hsts, text, path));
+                    }
                 }
             }
         }
@@ -1507,6 +1558,7 @@ impl RawRoute {
             );
         }
         let port = v.port(&path.key("port"), &self.port);
+        let hsts = self.hsts(v, path);
         let timeouts = self.timeouts.validate(v, &path.key("timeouts"));
         Some(Route {
             host: host?,
@@ -1514,7 +1566,19 @@ impl RawRoute {
             strip_prefix,
             port: port?,
             timeouts: timeouts?,
+            hsts: hsts?,
         })
+    }
+
+    fn hsts(&self, v: &mut Validator<'_>, path: &FieldPath) -> Option<Option<Hsts>> {
+        let max_age = v.optional_duration(path, "hsts", &self.hsts)?;
+        let (Some(value), Some(max_age)) = (&self.hsts, max_age) else {
+            return Some(None);
+        };
+        Hsts::try_from(max_age)
+            .map_err(|e| v.error(&path.key("hsts"), value.span(), e))
+            .ok()
+            .map(Some)
     }
 }
 

@@ -55,6 +55,7 @@ fn stack(stack_name: &str, routes: &[(&str, &str, &str)]) -> Stack {
                 strip_prefix: false,
                 port: 8080,
                 timeouts: RouteTimeouts::default(),
+                hsts: None,
             });
     }
     Stack {

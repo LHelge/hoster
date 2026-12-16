@@ -55,7 +55,7 @@ impl ConfigHash {
             .routes
             .iter()
             .map(|r| {
-                json!({
+                let mut route = json!({
                     "host": r.host.to_string(),
                     "prefix": r.prefix.to_string(),
                     "strip_prefix": r.strip_prefix,
@@ -66,7 +66,12 @@ impl ConfigHash {
                         opt_millis(r.timeouts.write),
                         opt_millis(r.timeouts.idle),
                     ],
-                })
+                });
+                // New in ADR-0075 and hashed only when set, so the hashes of other routes stand.
+                if let Some(hsts) = r.hsts {
+                    route["hsts"] = Value::from(u64::from(hsts));
+                }
+                route
             })
             .collect();
         let secret_refs: BTreeMap<&str, Value> = service
@@ -890,6 +895,32 @@ update = "stop-first"
         assert_eq!(
             hash(&secret, "storage", &none),
             hash(&secret, "storage", &version(1))
+        );
+    }
+
+    /// ADR-0075: `hsts` is part of the hash only when set, by its seconds, so the hashes of
+    /// services without it stay what they were before the field existed.
+    #[test]
+    fn config_hash_covers_hsts_only_when_set() {
+        let none = SecretVersions::new();
+        let with = |hsts: &str| {
+            let source = STACK.replace("port = 8080", &format!("port = 8080\nhsts = \"{hsts}\""));
+            hash(&stack(&source), "api", &none)
+        };
+        let plain = hash(&stack(STACK), "api", &none);
+        assert_eq!(
+            plain.as_ref(),
+            "4bce81af92a232529921c7cb06c4d660a465d6be8910de2dec81b75e664327c9",
+            "the hash from before `hsts` existed"
+        );
+        let year = with("365d");
+        assert_ne!(plain, year);
+        assert_ne!(plain, with("0s"), "`0s` is set, unlike no field");
+        assert_ne!(year, with("30d"));
+        assert_eq!(
+            year,
+            with("8760h"),
+            "the same duration, written differently"
         );
     }
 

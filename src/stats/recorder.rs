@@ -321,6 +321,7 @@ mod tests {
                     retry_after: SECOND,
                 },
                 timeouts: RouteTimeouts::default(),
+                hsts: None,
             };
             for _ in 0..count {
                 self.traffic.route(HOST, &route).finish(RequestOutcome {

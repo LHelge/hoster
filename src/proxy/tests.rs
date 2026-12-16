@@ -165,6 +165,7 @@ fn route(host: &str, prefix: &str, strip_prefix: bool, timeouts: RouteTimeouts) 
         strip_prefix,
         port: 8080,
         timeouts,
+        hsts: None,
     }
 }
 

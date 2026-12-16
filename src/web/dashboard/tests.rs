@@ -156,6 +156,7 @@ fn entry(owner: Owner, prefix: &str) -> RouteEntry {
             retry_after: Duration::from_secs(1),
         },
         timeouts: RouteTimeouts::default(),
+        hsts: None,
     }
 }
 
