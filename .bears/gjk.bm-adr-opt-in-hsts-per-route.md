@@ -1,13 +1,14 @@
 ---
 id: gjk.bm
 title: "ADR: opt-in HSTS per route"
-status: open
+status: done
 priority: P2
 created: "2026-12-16T08:45:14.034440Z"
-updated: "2026-12-16T08:45:14.034440Z"
+updated: "2026-12-16T09:06:16.900301Z"
 tags:
   - docs
   - proxy
+attempts: 1
 ---
 
 ## Summary
@@ -24,7 +25,7 @@ Record the owner's decision of 2026-12-16 (the epic's body, `gjk`) as the next f
 
 ## Acceptance
 
-- [ ] The ADR covers every decided point and is in the index
+- [x] The ADR covers every decided point and is in the index
 
 ## References
 
