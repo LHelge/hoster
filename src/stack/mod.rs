@@ -336,6 +336,43 @@ pub struct Route {
     /// Container port the app listens on.
     pub port: u16,
     pub timeouts: RouteTimeouts,
+    /// The HSTS policy the proxy sends for this route (ADR-0075); `None` sends none. Routes of
+    /// one host in a stack never have two different ones.
+    pub hsts: Option<Hsts>,
+}
+
+/// An HSTS policy (ADR-0075): how long a browser uses only HTTPS for the host, in whole
+/// seconds. Zero makes it forget the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hsts {
+    max_age_secs: u64,
+}
+
+impl TryFrom<Duration> for Hsts {
+    type Error = String;
+
+    fn try_from(max_age: Duration) -> Result<Self, Self::Error> {
+        if max_age.subsec_nanos() != 0 {
+            return Err("must be whole seconds: the header's `max-age` has no fractions".into());
+        }
+        Ok(Self {
+            max_age_secs: max_age.as_secs(),
+        })
+    }
+}
+
+/// The `max-age` in seconds.
+impl From<Hsts> for u64 {
+    fn from(hsts: Hsts) -> Self {
+        hsts.max_age_secs
+    }
+}
+
+/// The value of the `Strict-Transport-Security` header, e.g. `max-age=31536000`.
+impl fmt::Display for Hsts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "max-age={}", self.max_age_secs)
+    }
 }
 
 /// Per-route proxy timeouts (ADR-0011); `None` means hoster's default.

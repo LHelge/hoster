@@ -127,6 +127,7 @@ async fn dashboard_shows_the_statistics() {
             retry_after: Duration::from_secs(1),
         },
         timeouts: RouteTimeouts::default(),
+        hsts: None,
     };
     // Three requests in the history, two minutes ago; one finished just now, not flushed yet.
     let mut latency = Histogram::default();

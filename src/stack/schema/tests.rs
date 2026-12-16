@@ -846,6 +846,29 @@ fn durations_agree() {
     agrees_on_strings(&with_app("stop_timeout = @@"), &durations);
 }
 
+/// `hsts` takes zero, unlike the route's timeouts. Durations that are not whole seconds are in
+/// [`semantic_rules_are_parser_only`]. A bare `"0"` is left out: the parser takes it for every
+/// duration, the schema's shared pattern wants a unit.
+#[test]
+fn hsts_durations_agree() {
+    agrees_on_strings(
+        &MINIMAL.replace("port = 8080", "port = 8080\nhsts = @@"),
+        &[
+            "365d",
+            "8760h",
+            "0s",
+            "1h 30m",
+            "1000ms",
+            "1.0s",
+            "",
+            "365",
+            "-1s",
+            "a year",
+            "max-age=1",
+        ],
+    );
+}
+
 #[test]
 fn positive_durations_agree() {
     let around_zero = [
@@ -1168,6 +1191,16 @@ fn semantic_rules_are_parser_only() {
         (
             "an overflowing duration",
             with_app("stop_timeout = \"99999999999999999999s\""),
+        ),
+        (
+            "an hsts that is not whole seconds",
+            MINIMAL.replace("port = 8080", "port = 8080\nhsts = \"500ms\""),
+        ),
+        (
+            "different hsts values for one host",
+            MINIMAL.replace("port = 8080", "port = 8080\nhsts = \"365d\"")
+                + "\n[[services.app.routes]]\nhost = \"demo.example.com\"\nprefix = \"/api\"\n\
+                   port = 8080\nhsts = \"30d\"\n",
         ),
         (
             "a size over i64::MAX bytes",

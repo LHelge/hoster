@@ -603,6 +603,19 @@ const SUBSTITUTION_ERRORS: &[(&str, &str, &str, &str)] = &[
         "port = 8080\ntimeouts = { total = \"1s\" }",
         "unknown field `total`",
     ),
+    // HSTS
+    (
+        "bad hsts",
+        "port = 8080",
+        "port = 8080\nhsts = \"a year\"",
+        "services.app.routes[0].hsts: invalid duration `a year`",
+    ),
+    (
+        "fractional hsts",
+        "port = 8080",
+        "port = 8080\nhsts = \"500ms\"",
+        "services.app.routes[0].hsts: must be whole seconds",
+    ),
 ];
 
 #[test]
@@ -1795,6 +1808,106 @@ fn secret_refs_list_env_then_files() {
             "demo/db for file /etc/db2"
         ]
     );
+}
+
+/// A stack with a service per item of `services`, each with a route per (host, TOML lines).
+fn routed(services: &[&[(&str, &str)]]) -> String {
+    let mut source = "version = 1\nname = \"demo\"\n".to_owned();
+    for (s, routes) in services.iter().enumerate() {
+        source += &format!("[services.s{s}]\nimage = \"ghcr.io/acme/app\"\n");
+        for (r, (host, lines)) in routes.iter().enumerate() {
+            source += &format!(
+                "[[services.s{s}.routes]]\nhost = \"{host}\"\nprefix = \"/{s}/{r}\"\n\
+                 port = 80\n{lines}\n"
+            );
+        }
+    }
+    source
+}
+
+#[test]
+fn hsts_parses_and_renders_the_header_value() {
+    let hsts = |lines: &str| {
+        let parsed = parse(&routed(&[&[("a.example.com", lines)]])).expect("valid");
+        parsed.stack.services.values().next().unwrap().routes[0].hsts
+    };
+    assert_eq!(hsts(""), None);
+    for (value, header) in [
+        ("365d", "max-age=31536000"),
+        ("8760h", "max-age=31536000"),
+        ("0s", "max-age=0"),
+        ("1500ms 500ms", "max-age=2"),
+    ] {
+        let hsts = hsts(&format!("hsts = \"{value}\"")).expect("set");
+        assert_eq!(hsts.to_string(), header, "{value}");
+    }
+}
+
+#[test]
+fn hsts_errors_point_at_the_field() {
+    for value in ["500ms", "1.5s", "a year", "365", ""] {
+        let line = format!("hsts = \"{value}\"");
+        let source = routed(&[&[("a.example.com", line.as_str())]]);
+        let errors = errors(&source);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].starts_with("line 9, column 8: services.s0.routes[0].hsts: "),
+            "{value}: {errors:#?}"
+        );
+    }
+}
+
+/// ADR-0075 point 6: one value per host in a stack, compared as durations.
+#[test]
+fn conflicting_hsts_values_for_one_host_are_rejected() {
+    let (year, month) = (
+        ("a.example.com", "hsts = \"365d\""),
+        ("a.example.com", "hsts = \"30d\""),
+    );
+    let conflict = |at: &str, other: &str| {
+        format!(
+            "{at}.hsts: \"30d\" conflicts with \"365d\" of {other} for the same host \
+             `a.example.com`: browsers keep one HSTS policy per host"
+        )
+    };
+    assert_eq!(
+        errors(&routed(&[&[year, month]])),
+        [conflict(
+            "line 14, column 8: services.s0.routes[1]",
+            "services.s0.routes[0]"
+        )]
+    );
+    assert_eq!(
+        errors(&routed(&[&[year], &[month]])),
+        [conflict(
+            "line 16, column 8: services.s1.routes[0]",
+            "services.s0.routes[0]"
+        )]
+    );
+    // An unset route in between hides nothing, and `0s` is a value like any other.
+    let unset = ("a.example.com", "");
+    let zero = ("a.example.com", "hsts = \"0s\"");
+    assert_eq!(errors(&routed(&[&[year, unset, zero]])).len(), 1);
+
+    for (why, services) in [
+        ("unset does not conflict", [[year, unset], [unset, year]]),
+        (
+            "equal durations, written differently",
+            [[year, ("a.example.com", "hsts = \"8760h\"")], [year, year]],
+        ),
+        (
+            "other hosts",
+            [[year, year], [("b.example.com", "hsts = \"30d\""), unset]],
+        ),
+    ] {
+        let services = services.each_ref().map(<[_; 2]>::as_slice);
+        let parsed = parse(&routed(&services));
+        assert!(parsed.is_ok(), "{why}: {parsed:?}");
+    }
+    // An unset route does not take the other's value.
+    let stack = parse(&routed(&[&[year, unset]])).unwrap().stack;
+    let routes = &stack.services.values().next().unwrap().routes;
+    assert!(routes[0].hsts.is_some() && routes[1].hsts.is_none());
 }
 
 #[test]

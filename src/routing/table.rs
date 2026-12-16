@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::collision::{CollisionError, Owner, Reserved, RouteClaims, RouteOwner};
 use super::desired::{DesiredState, ServiceState};
 use super::upstream::{UnixUpstream, Upstream};
-use crate::stack::{NormalizedPrefix, RouteTimeouts};
+use crate::stack::{Hsts, NormalizedPrefix, RouteTimeouts};
 
 /// Every route hoster serves, grouped by host. Built whole from desired state by
 /// [`RouteTable::build`] and never changed afterwards; the orchestrator publishes a new one.
@@ -32,6 +32,9 @@ pub struct RouteEntry {
     pub strip_prefix: bool,
     pub target: Target,
     pub timeouts: RouteTimeouts,
+    /// The HSTS policy the route opted in to (ADR-0075). `None` on the reserved routes: the
+    /// admin app sends its own header.
+    pub hsts: Option<Hsts>,
 }
 
 impl RouteEntry {
@@ -75,6 +78,7 @@ impl RouteTable {
                 strip_prefix: false,
                 target: Target::Unix(Arc::clone(upstream)),
                 timeouts: RouteEntry::RESERVED_TIMEOUTS,
+                hsts: None,
             });
         }
         for desired_stack in desired.stacks() {
@@ -106,6 +110,7 @@ impl RouteTable {
                             strip_prefix: route.strip_prefix,
                             target,
                             timeouts: route.timeouts,
+                            hsts: route.hsts,
                         });
                 }
             }
@@ -253,6 +258,7 @@ impl RouteEntry {
         self.owner == other.owner
             && self.strip_prefix == other.strip_prefix
             && self.timeouts == other.timeouts
+            && self.hsts == other.hsts
             && self.target.same_as(&other.target)
     }
 }
@@ -290,7 +296,8 @@ pub struct RouteDiff {
     pub to: u64,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    /// Same (host, prefix), but a new target, owner, strip setting or timeouts.
+    /// Same (host, prefix), but a new target, owner, strip setting, timeouts or HSTS
+    /// policy.
     pub changed: Vec<String>,
 }
 

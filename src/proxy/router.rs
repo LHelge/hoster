@@ -778,6 +778,7 @@ mod tests {
                 "/run/test.sock",
             )))),
             timeouts: RouteTimeouts::default(),
+            hsts: None,
         }
     }
 

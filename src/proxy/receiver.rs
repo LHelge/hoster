@@ -91,6 +91,7 @@ impl ReceiverRoute {
                 target: Target::Unix(Arc::new(UnixUpstream::from(socket))),
                 // The proxy's defaults: exports are short requests.
                 timeouts: RouteTimeouts::default(),
+                hsts: None,
             },
             addresses: Arc::new(Interfaces),
         }

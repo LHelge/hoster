@@ -58,6 +58,7 @@ fn stack(stack_name: &str, routes: &[Decl<'_>]) -> Stack {
                 strip_prefix,
                 port,
                 timeouts: RouteTimeouts::default(),
+                hsts: None,
             });
     }
     Stack {
@@ -372,6 +373,42 @@ fn diff_names_added_removed_and_retargeted_routes() {
         )
     );
     assert!(after.diff(&after).is_empty());
+}
+
+/// ADR-0075: a route's HSTS policy reaches its entry, and changing only that shows in the diff.
+#[test]
+fn hsts_is_carried_and_compared() {
+    let upstream = Arc::new(Upstream::loopback(20001, name("a"), name("web"), 1));
+    let table = |hsts: Option<Duration>| {
+        let mut stack = stack("a", &[("web", "a.example.com", "/", 80, false)]);
+        let service = stack.services.get_mut(&name("web")).unwrap();
+        service.routes[0].hsts = hsts.map(|d| d.try_into().unwrap());
+        let desired =
+            DesiredStack::new(stack).with_live(name("web"), vec![(80, Arc::clone(&upstream))]);
+        RouteTable::build(&[desired].into_iter().collect(), &admin()).unwrap()
+    };
+    let hsts = |table: &RouteTable, host| table.lookup(host, "/").unwrap().hsts;
+
+    let unset = table(None);
+    let year = table(Some(Duration::from_secs(31_536_000)));
+    assert_eq!(hsts(&unset, "a.example.com"), None);
+    assert_eq!(
+        hsts(&year, "a.example.com")
+            .map(|h| h.to_string())
+            .as_deref(),
+        Some("max-age=31536000")
+    );
+    assert_eq!(hsts(&year, "hoster.example.com"), None);
+    assert_eq!(year.diff(&unset).changed, ["a.example.com/"]);
+    assert_eq!(
+        table(Some(Duration::ZERO)).diff(&year).changed,
+        ["a.example.com/"]
+    );
+    assert!(
+        table(Some(Duration::from_secs(31_536_000)))
+            .diff(&year)
+            .is_empty()
+    );
 }
 
 #[test]
