@@ -517,7 +517,7 @@ sent under the same names:
   in two. A route without `hsts` does not conflict, and neither do equal durations written
   differently (`"365d"` and `"8760h"`).
 - An `hsts` that is not whole seconds, such as `"500ms"` → error.
-- Durations parse as humantime strings: `"500ms"`, `"30s"`, `"5m"`.
+- Durations parse as humantime strings: `"500ms"`, `"30s"`, `"5m"`. Only `"0"` needs no unit.
 
 ## 2.4 Health check (ADR-0038, ADR-0056)
 

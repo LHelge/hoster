@@ -837,7 +837,10 @@ const DURATIONS: &[&str] = &[
 
 #[test]
 fn durations_agree() {
-    let zero = ["0s", "0ms 0s", "0.0s", "00s"];
+    // Only exactly "0" is a duration without a unit.
+    let zero = [
+        "0s", "0ms 0s", "0.0s", "00s", "0", "00", " 0", "0 ", "0.0", "0 0",
+    ];
     let durations: Vec<&str> = DURATIONS.iter().chain(&zero).copied().collect();
     agrees_on_strings(
         &MINIMAL.replace("name = \"demo\"", "name = \"demo\"\ndrain_timeout = @@"),
@@ -847,8 +850,7 @@ fn durations_agree() {
 }
 
 /// `hsts` takes zero, unlike the route's timeouts. Durations that are not whole seconds are in
-/// [`semantic_rules_are_parser_only`]. A bare `"0"` is left out: the parser takes it for every
-/// duration, the schema's shared pattern wants a unit.
+/// [`semantic_rules_are_parser_only`].
 #[test]
 fn hsts_durations_agree() {
     agrees_on_strings(
@@ -857,6 +859,7 @@ fn hsts_durations_agree() {
             "365d",
             "8760h",
             "0s",
+            "0",
             "1h 30m",
             "1000ms",
             "1.0s",
@@ -872,7 +875,7 @@ fn hsts_durations_agree() {
 #[test]
 fn positive_durations_agree() {
     let around_zero = [
-        "0s", "0ms 0s", "0.0s", "00s", "0 0s", "0. 0s", "0.5s", "0s 1ms", "0 1s", "10s",
+        "0s", "0ms 0s", "0.0s", "00s", "0 0s", "0. 0s", "0.5s", "0s 1ms", "0 1s", "10s", "0", "00",
     ];
     let durations: Vec<&str> = DURATIONS.iter().chain(&around_zero).copied().collect();
     agrees_on_strings(
