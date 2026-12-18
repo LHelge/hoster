@@ -45,7 +45,7 @@ use super::{
     ObjectKind, Operation, PortBinding, PublishedPort, RunningExec, RuntimeError, VolumeSpec,
     label,
 };
-use super::{Download, MountedVolume, TransferPath, Upload, Uploaded};
+use super::{Download, FileName, MountedVolume, TransferPath, Upload, Uploaded};
 use super::{LeftoverTerminal, ShProbe, TerminalEnding, TerminalSession, TerminalSpec};
 use crate::registry::{Anonymous, RegistryCredential, RegistryCredentials};
 use crate::stack::PinnedImage;
@@ -1182,6 +1182,18 @@ impl ContainerRuntime for PodmanRuntime {
 
     async fn upload(&self, id: &ContainerId, upload: &Upload) -> Result<Uploaded, RuntimeError> {
         self.upload_file(id, upload).await
+    }
+
+    async fn check_upload(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> Result<(), RuntimeError> {
+        self.upload_target(id, dir, name, overwrite)
+            .await
+            .map(|_| ())
     }
 
     async fn volume_at(

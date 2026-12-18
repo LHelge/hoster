@@ -91,7 +91,7 @@ use self::settings::{
 use self::stacks::{StackControl, StackFile, Stacks};
 use self::system::{LocalHost, System};
 use self::telemetry::Telemetry;
-use self::terminals::Terminals;
+use self::terminals::{Spool, Terminals};
 pub(crate) use self::ui::Tone;
 use self::webhook::{OidcVerifier, Webhook};
 
@@ -275,6 +275,7 @@ impl WebApp {
         let updates = UpdatesSection::new(store.clone(), updates);
         let mut app = WebApp::new(
             auth,
+            &config.state_dir,
             runtime,
             Arc::new(certificates),
             Arc::new(orchestrator),
@@ -298,6 +299,7 @@ impl WebApp {
     )]
     fn new(
         auth: Auth,
+        state_dir: &Path,
         containers: Arc<dyn ContainerSource>,
         certificates: Arc<dyn CertificateControl>,
         stacks: Arc<dyn StackControl>,
@@ -315,6 +317,7 @@ impl WebApp {
             Arc::clone(&containers),
             Arc::clone(&stacks),
             Arc::clone(&auth),
+            Spool::in_state_dir(state_dir),
         );
         WebApp {
             terminals,
@@ -477,6 +480,18 @@ impl WebApp {
                 get(Terminals::page).post(Terminals::open),
             )
             .route("/terminal/sessions/{ticket}/socket", get(Terminals::socket))
+            .route(
+                "/stacks/{name}/services/{service}/files",
+                get(Terminals::files_page),
+            )
+            .route(
+                "/stacks/{name}/services/{service}/files/download",
+                get(Terminals::download),
+            )
+            .route(
+                "/stacks/{name}/services/{service}/files/upload",
+                post(Terminals::upload).layer(DefaultBodyLimit::max(Terminals::UPLOAD_BODY_LIMIT)),
+            )
             .route("/hooks/deploy", post(Webhook::deploy))
             .route(
                 "/hooks/deploy/{stack}/deployments/{id}",
@@ -523,7 +538,8 @@ impl WebApp {
     /// Binds `listen` and serves [`WebApp::router`] in a background task until `token` is
     /// cancelled, then finishes in-flight requests and ends the open terminals (see
     /// [`WebServer::stop`]). Before it binds, it lists the terminals an earlier hoster left
-    /// running, which it then ends in the background (architecture §4 step 8).
+    /// running, which it then ends in the background (architecture §4 step 8), and deletes the
+    /// uploads it left in the spool.
     pub async fn start(
         self,
         listen: Listen,
@@ -535,6 +551,8 @@ impl WebApp {
         // Terminals end when it stops too, and the stop waits for them to.
         app.terminals = app.terminals.closing_with(token.clone());
         drop(app.terminals.sweep().await);
+        // Uploads an earlier hoster was spooling when it stopped are of no use now.
+        app.terminals.clear_spool().await;
         let terminals = app.terminals.tasks();
         let router = app.router();
         let mut server = match &listen {

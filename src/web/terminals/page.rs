@@ -17,9 +17,11 @@ use axum::extract::{Extension, Path, Query};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use super::transfer::TransferCard;
 use super::{OpenError, Running, Terminals};
 use crate::web::InlineStyles;
 use crate::web::assets::Assets;
+use crate::web::auth::Session;
 use crate::web::pages::{Layout, Page, Section, Shell};
 use crate::web::stacks::Outcome;
 
@@ -32,7 +34,7 @@ pub struct PageQuery {
 
 impl PageQuery {
     /// The generation asked for, when the query names one.
-    fn generation(&self) -> Option<u32> {
+    pub(super) fn generation(&self) -> Option<u32> {
         self.generation.trim().trim_start_matches('g').parse().ok()
     }
 }
@@ -55,30 +57,45 @@ pub struct TerminalPage {
     stack: String,
     service: String,
     generations: Vec<GenerationOption>,
+    /// File transfer, in its own card below the terminal.
+    transfer: TransferCard,
 }
 
-impl TerminalPage {
-    /// The page for `running`, with `wanted` preselected when it runs.
-    fn new(layout: Layout, stack: &str, running: &Running, wanted: Option<u32>) -> Self {
+impl Running {
+    /// The generations a page offers, newest first, with `wanted` selected when it runs and
+    /// else [`Running::preferred`].
+    pub(super) fn options(&self, wanted: Option<u32>) -> Vec<GenerationOption> {
         let selected = wanted
-            .filter(|&generation| running.position(generation).is_some())
-            .or_else(|| running.preferred());
-        let generations = running
-            .containers
+            .filter(|&generation| self.position(generation).is_some())
+            .or_else(|| self.preferred());
+        self.containers
             .iter()
             .rev()
             .map(|(_, container, generation)| GenerationOption {
                 generation: generation.generation,
                 container: container.clone(),
-                current: running.current == Some(generation.generation),
+                current: self.current == Some(generation.generation),
                 selected: selected == Some(generation.generation),
             })
-            .collect();
+            .collect()
+    }
+}
+
+impl TerminalPage {
+    /// The page for `running`, with `wanted` preselected when it runs.
+    fn new(
+        layout: Layout,
+        stack: &str,
+        running: &Running,
+        wanted: Option<u32>,
+        session: &Session,
+    ) -> Self {
         Self {
             layout,
             stack: stack.to_owned(),
             service: running.service.clone(),
-            generations,
+            generations: running.options(wanted),
+            transfer: TransferCard::new(stack, running, wanted, session).beside_terminal(),
         }
     }
 
@@ -132,6 +149,7 @@ impl Terminals {
     /// form left disabled and the reason said.
     pub async fn page(
         Extension(terminals): Extension<Terminals>,
+        Extension(session): Extension<Session>,
         shell: Shell,
         Path((stack, service)): Path<(String, String)>,
         Query(query): Query<PageQuery>,
@@ -147,7 +165,7 @@ impl Terminals {
                 return Outcome::error(status, err.to_string()).page(layout);
             }
         };
-        let page = TerminalPage::new(layout, &stack, &running, query.generation());
+        let page = TerminalPage::new(layout, &stack, &running, query.generation(), &session);
         (Extension(InlineStyles), Page(page)).into_response()
     }
 }
@@ -156,7 +174,6 @@ impl Terminals {
 mod tests {
     use super::*;
     use crate::runtime::{ContainerId, ServiceGeneration};
-    use crate::web::auth::Session;
 
     fn running(current: Option<u32>, generations: &[u32]) -> Running {
         Running {
@@ -180,8 +197,9 @@ mod tests {
     }
 
     fn page(running: &Running, wanted: Option<u32>) -> TerminalPage {
-        let layout = Layout::new(Section::Stacks, &Session::for_tests("octocat", "c0ffee"));
-        TerminalPage::new(layout, "notes", running, wanted)
+        let session = Session::for_tests("octocat", "c0ffee");
+        let layout = Layout::new(Section::Stacks, &session);
+        TerminalPage::new(layout, "notes", running, wanted, &session)
     }
 
     fn selected(page: &TerminalPage) -> Vec<u32> {

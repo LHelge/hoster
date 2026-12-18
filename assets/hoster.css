@@ -2422,3 +2422,21 @@ code.field-name { font-size: 13px; overflow-wrap: anywhere; }
 .terminal-status { font-family: var(--mono); }
 .terminal-status[hidden], .terminal-buttons [hidden] { display: none; }
 .terminal-noscript { padding: 14px 18px; border-left: 3px solid var(--warn); }
+
+/* ---- File transfer (ADR-0076 §8): a download and an upload form in one card, on the terminal
+   page and on a service's files page. */
+.transfer-form + .transfer-form { border-top: 1px solid var(--divider); }
+.transfer-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.transfer-fields legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+.transfer-fields label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.transfer-fields .transfer-path { flex: 1 1 18rem; }
+.transfer-fields .transfer-check { flex-direction: row; align-items: center; gap: 6px; align-self: center; }
+.transfer-note { margin: 8px 0 0; font-size: 12px; }

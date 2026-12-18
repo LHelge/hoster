@@ -19,8 +19,8 @@ use tokio_util::io::ReaderStream;
 use super::super::files::{PathStat, UploadFailure};
 use super::super::transfer::{TarReader, UploadArchive};
 use super::super::{
-    ContainerId, ContainerInfo, Download, MountedVolume, ObjectKind, Operation, RuntimeError,
-    TransferPath, TransferRefusal, Upload, Uploaded,
+    ContainerId, ContainerInfo, Download, FileName, MountedVolume, ObjectKind, Operation,
+    RuntimeError, TransferPath, TransferRefusal, Upload, Uploaded,
 };
 use super::{Call, PodmanRuntime};
 
@@ -101,25 +101,25 @@ impl PodmanRuntime {
         Ok(download)
     }
 
-    /// [`ContainerRuntime::upload`](super::super::ContainerRuntime::upload): the archive stat of
-    /// the directory and of the file, then `PUT …/archive?path=<dir>` with `copyUIDGID` and
-    /// `noOverwriteDirNonDir`, the body read from disk as it is sent.
-    pub(super) async fn upload_file(
+    /// That the container runs, then the archive stat of the directory and of the file: a
+    /// directory that is a file is refused, a missing one is fine (podman creates it); an
+    /// existing directory at the target is refused, an existing file unless `overwrite`.
+    /// Answers whether a file would be replaced.
+    pub(super) async fn upload_target(
         &self,
         id: &ContainerId,
-        upload: &Upload,
-    ) -> Result<Uploaded, RuntimeError> {
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> Result<bool, RuntimeError> {
         self.running_container(id).await?;
-        let target = upload.dir.join(&upload.name);
-        let dir_exists = match self
-            .stat(id, upload.dir.as_ref(), Operation::Transfer)
-            .await?
-        {
+        let target = dir.join(name);
+        let dir_exists = match self.stat(id, dir.as_ref(), Operation::Transfer).await? {
             PathStat::Missing => false,
             PathStat::Found { is_dir: true, .. } => true,
             PathStat::Found { .. } | PathStat::Dangling { .. } => {
                 return Err(TransferRefusal::NotDirectory {
-                    path: upload.dir.to_string(),
+                    path: dir.to_string(),
                 }
                 .into());
             }
@@ -129,22 +129,32 @@ impl PodmanRuntime {
         } else {
             PathStat::Missing
         };
-        let replaced = match existing {
-            PathStat::Missing => false,
-            PathStat::Found { is_dir: true, .. } => {
-                return Err(TransferRefusal::Directory {
-                    path: target.to_string(),
-                }
-                .into());
+        match existing {
+            PathStat::Missing => Ok(false),
+            PathStat::Found { is_dir: true, .. } => Err(TransferRefusal::Directory {
+                path: target.to_string(),
             }
-            _ if upload.overwrite => true,
-            _ => {
-                return Err(TransferRefusal::Exists {
-                    path: target.to_string(),
-                }
-                .into());
+            .into()),
+            _ if overwrite => Ok(true),
+            _ => Err(TransferRefusal::Exists {
+                path: target.to_string(),
             }
-        };
+            .into()),
+        }
+    }
+
+    /// [`ContainerRuntime::upload`](super::super::ContainerRuntime::upload): the checks of
+    /// [`Self::upload_target`], then `PUT …/archive?path=<dir>` with `copyUIDGID` and
+    /// `noOverwriteDirNonDir`, the body read from disk as it is sent.
+    pub(super) async fn upload_file(
+        &self,
+        id: &ContainerId,
+        upload: &Upload,
+    ) -> Result<Uploaded, RuntimeError> {
+        let replaced = self
+            .upload_target(id, &upload.dir, &upload.name, upload.overwrite)
+            .await?;
+        let target = upload.dir.join(&upload.name);
 
         let unreadable = |err: io::Error| RuntimeError::Api {
             operation: Operation::Transfer,
@@ -560,6 +570,27 @@ mod tests {
                 })
             );
             assert_eq!(sh(&runtime, &id, "cat /tmp/f").await.1, "old\n");
+            // The check alone decides the same, before any file is there to send.
+            let check = |dir: &str, name: &str, overwrite| {
+                let runtime = runtime.clone();
+                let id = id.clone();
+                let (dir, name) = (path(dir), name.parse::<FileName>().unwrap());
+                async move { runtime.check_upload(&id, &dir, &name, overwrite).await }
+            };
+            assert_eq!(
+                check("/tmp", "f", false).await.unwrap_err(),
+                refused(TransferRefusal::Exists {
+                    path: "/tmp/f".into()
+                })
+            );
+            check("/tmp", "f", true).await.unwrap();
+            check("/tmp/new/dir", "f", false).await.unwrap();
+            assert_eq!(
+                check("/tmp/f", "x", true).await.unwrap_err(),
+                refused(TransferRefusal::NotDirectory {
+                    path: "/tmp/f".into()
+                })
+            );
             let replaced = runtime
                 .upload(&id, &upload("/tmp", "f", true))
                 .await

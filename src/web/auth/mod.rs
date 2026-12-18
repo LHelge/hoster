@@ -17,6 +17,14 @@
 //!   that is present and equals the admin origin exactly. The guard decides that as a
 //!   [`SocketGrant`] and lets the handler answer, which uses up the ticket first and then
 //!   refuses with a 403, never a redirect. Nothing logs the path, which holds the ticket.
+//! - A file download from a container (`/stacks/{stack}/services/{service}/files/download`,
+//!   ADR-0076 §8) is a GET that reads, but it is audited, so it needs what a POST's origin
+//!   check needs of `Sec-Fetch-Site`: `same-origin` when the browser sends it (and the admin
+//!   origin in `Origin`, when sent).
+//! - A file upload into a container (`/stacks/{stack}/services/{service}/files/upload`) is a
+//!   POST like any other, origin check included, but its CSRF token may come as the multipart
+//!   body's first field, `csrf`, instead of the header, so the form works without JavaScript.
+//!   The guard leaves that check to the handler, which makes it before it reads the file.
 //!
 //! Sessions live 12 h at most and end earlier after `web.session_idle_timeout` without a
 //! request. The sidebar host card's poll ([`HostCard::PATH`], ADR-0066 §9) needs a live session
@@ -191,12 +199,34 @@ enum Access {
     /// and is refused with a 403 by its handler (after it used up the ticket) rather than sent
     /// to log in.
     Socket,
+    /// A file download from a container: needs a session like [`Access::Admin`], and a
+    /// same-origin `Sec-Fetch-Site` when the browser sends one, although it is a GET.
+    Download,
+    /// A file upload into a container: like [`Access::Admin`], except that the handler checks
+    /// the CSRF token, which may come in the multipart body instead of the header.
+    Upload,
 }
 
 impl Access {
     /// Whether a request without a session is sent to log in.
     fn needs_session(self) -> bool {
-        matches!(self, Access::Admin | Access::Poll)
+        matches!(
+            self,
+            Access::Admin | Access::Poll | Access::Download | Access::Upload
+        )
+    }
+
+    /// Whether `path` is `/stacks/{stack}/services/{service}/files/{last}`.
+    fn service_files(path: &str, last: &str) -> bool {
+        let Some(rest) = path.strip_prefix("/stacks/") else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        matches!(
+            parts.as_slice(),
+            [stack, "services", service, "files", end]
+                if !stack.is_empty() && !service.is_empty() && *end == last
+        )
     }
 }
 
@@ -214,6 +244,10 @@ impl From<&str> for Access {
             Access::Poll
         } else if path.starts_with("/terminal/sessions/") && path.ends_with("/socket") {
             Access::Socket
+        } else if Access::service_files(path, "download") {
+            Access::Download
+        } else if Access::service_files(path, "upload") {
+            Access::Upload
         } else {
             Access::Admin
         }
@@ -406,6 +440,10 @@ impl Auth {
             tracing::warn!(method = %request.method(), path = request.uri().path(), "cross-origin request refused");
             return (StatusCode::FORBIDDEN, "cross-origin request refused\n").into_response();
         }
+        if access == Access::Download && !auth.fetched_same_origin(request.headers()) {
+            tracing::warn!(path = request.uri().path(), "cross-origin download refused");
+            return (StatusCode::FORBIDDEN, "cross-origin request refused\n").into_response();
+        }
         let session = match auth.session(request.headers(), access).await {
             Ok(session) => session,
             Err(err) => {
@@ -414,6 +452,7 @@ impl Auth {
             }
         };
         if changes_state
+            && access != Access::Upload
             && let Some(session) = &session
             && !request
                 .headers()
@@ -449,6 +488,33 @@ impl Auth {
             Some(origin) => origin.as_bytes() == self.settings.origin.as_bytes(),
             None => fetch_site.is_some(),
         }
+    }
+
+    /// Whether a request that reads but is audited (a file download) was made by the admin app
+    /// itself, as far as the browser says: `Sec-Fetch-Site`, when sent, must be `same-origin`,
+    /// and `Origin`, when sent, the admin origin. Unlike [`Self::same_origin`], neither is
+    /// required: a browser sends no `Origin` on a navigation, and a client that is not a browser
+    /// sends neither.
+    fn fetched_same_origin(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get("sec-fetch-site")
+            .is_none_or(|site| site == "same-origin")
+            && headers
+                .get(header::ORIGIN)
+                .is_none_or(|origin| origin.as_bytes() == self.settings.origin.as_bytes())
+    }
+
+    /// Whether `sent` is the CSRF token of `session`, compared in constant time: the upload
+    /// handler's check of the token its form sends in the body (see the module docs).
+    pub(in crate::web) fn csrf_matches(session: &Session, sent: &str) -> bool {
+        RandomToken::eq_secret(sent, &session.csrf_token)
+    }
+
+    /// The CSRF header's value, when the request has one.
+    pub(in crate::web) fn csrf_header(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(Self::CSRF_HEADER)
+            .and_then(|value| value.to_str().ok())
     }
 
     /// Whether the request carries an `Origin` header equal to the admin origin. A WebSocket

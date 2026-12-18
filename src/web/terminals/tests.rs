@@ -53,14 +53,14 @@ fn steady() -> Timing {
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// `notes/api` g2 running (the fake orchestrator's current generation), a signed-in browser.
-struct Harness {
-    app: TestApp,
-    browser: Browser,
-    api: ContainerId,
+pub(super) struct Harness {
+    pub(super) app: TestApp,
+    pub(super) browser: Browser,
+    pub(super) api: ContainerId,
 }
 
 impl Harness {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with(steady()).await
     }
 
@@ -75,7 +75,7 @@ impl Harness {
         Self { app, browser, api }
     }
 
-    fn terminals(&self) -> &Terminals {
+    pub(super) fn terminals(&self) -> &Terminals {
         &self.app.app.terminals
     }
 
@@ -150,7 +150,7 @@ impl Harness {
         events
     }
 
-    fn events_of(&self, kind: EventKind) -> Vec<Event> {
+    pub(super) fn events_of(&self, kind: EventKind) -> Vec<Event> {
         self.events()
             .into_iter()
             .filter(|event| event.kind == kind)
@@ -159,7 +159,7 @@ impl Harness {
 }
 
 /// Starts a container of `notes/<service>` generation `generation`.
-async fn start(app: &TestApp, service: &str, generation: u32) -> ContainerId {
+pub(super) async fn start(app: &TestApp, service: &str, generation: u32) -> ContainerId {
     let generation = ServiceGeneration {
         stack: "notes".parse().unwrap(),
         service: service.parse().unwrap(),

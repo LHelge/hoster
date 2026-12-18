@@ -175,7 +175,6 @@ pub struct Uploaded {
 
 /// One regular file being read out of a container.
 #[derive(Debug)]
-#[allow(dead_code, reason = "the file transfer pages (Bears nqr.by) read it")]
 pub struct Download {
     /// The file's name: the last segment of the path asked for, also for a symbolic link (whose
     /// target's content it carries).

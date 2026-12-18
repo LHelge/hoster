@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{#- The file transfer page of a service (src/web/terminals/transfer.rs, ADR-0076 §8): the transfer
+    card alone, under the strict CSP, linked from the stack overview's running rows. A transfer's
+    answer is this page with the outcome above the card. -#}
+{% block title %}Files in {{ service }} · {{ stack }}{% endblock %}
+{% block crumb %}<a href="/stacks">~/stacks</a>/<a href="{{ self.stack_url() }}">{{ stack }}</a>/{{ service }}/files{% endblock %}
+{% block heading %}Files in <span class="mono">{{ service }}</span>{% endblock %}
+{% block content %}
+{% include "transfer_card.html" %}
+{% endblock %}

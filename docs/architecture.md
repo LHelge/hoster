@@ -1189,7 +1189,7 @@ certs/<host>/meta.json     # not_after, issued_at, CA directory, ARI cert id
 | Admin → hoster | The web UI sits on a reserved admin host. Requests need a session from GitHub OAuth, and only the account whose handle matches `HOSTER_ADMIN_GITHUB` is accepted (ADR-0031). Axum listens on a 0600 Unix socket, so containers can't reach it. State-changing requests are POSTs with CSRF protection. A strict CSP is possible because all assets are embedded (ADR-0021). Every response of the admin app carries `Strict-Transport-Security: max-age=31536000` for the admin host alone, so a browser that has been there once never makes the plain-HTTP request `:80` would redirect. |
 | Internet → apps | Only through declared routes. Container ports are bound to loopback only (§1.5). |
 | CI → hoster | A GitHub Actions OIDC ID token in `Authorization: Bearer`. hoster checks the RS256 signature against GitHub's JWKS, the issuer, the audience (the admin host by default), the expiry, and that the `jti` hasn't been used before. The claims must satisfy the stack's `[deploy]` rule (`repository_id` required, optional refs/environment/workflow). Each digest must belong to its service's configured repo. No shared secret exists (ADR-0042, ADR-0047). A job follows its deployment with `GET /hooks/deploy/{stack}/deployments/{id}`: the same token checks except the `jti`, which a read neither checks nor uses up, the same `[deploy]` rule, and only deployments the token's own workflow run started (`repository` and `run_id` of the provenance); every other id is one `404` (ADR-0070). |
-| Admin → containers | A terminal (ADR-0076, §14) runs an exec in a running, hoster-managed container only, never on the host and never `Privileged`, as the container's user or the one the operator names, and only where the image has `sh`. It opens through a CSRF-checked POST that returns a single-use, 30 s ticket bound to the login session, and the WebSocket handshake needs that ticket, the same live session and an `Origin` equal to the admin origin. The login is re-checked every 60 s. Nothing typed or shown is recorded anywhere. File transfer reaches the same containers through podman's archive API. The terminal page alone allows `style-src 'unsafe-inline'`; scripts stay `'self'` there too. |
+| Admin → containers | A terminal (ADR-0076, §14) runs an exec in a running, hoster-managed container only, never on the host and never `Privileged`, as the container's user or the one the operator names, and only where the image has `sh`. It opens through a CSRF-checked POST that returns a single-use, 30 s ticket bound to the login session, and the WebSocket handshake needs that ticket, the same live session and an `Origin` equal to the admin origin. The login is re-checked every 60 s. Nothing typed or shown is recorded anywhere. File transfer reaches the same containers through podman's archive API; a download is a GET that needs a same-origin `Sec-Fetch-Site` when the browser sends one, and an upload's form carries its CSRF token as its first field, checked before the file is read. The terminal page alone allows `style-src 'unsafe-inline'`; scripts stay `'self'` there too. |
 | hoster → podman | The rootless socket of hoster's own user. A podman compromise is bounded by that user's privileges. |
 | Apps → host | Rootless user namespaces. No socket, no privileged mode, own network per stack. The admin app listens on a 0600 Unix socket, so containers cannot reach it even if they can reach host loopback (ADR-0031). Optional per-service `memory`, `pids` and `cpus` limits on delegated cgroup controllers keep one container from starving the host, hoster and the proxy; without them a container has only podman's 2048-pid cap (ADR-0059, §8). |
 | Secrets at rest | Account key and cert keys are `0600`. App secrets are encrypted with XChaCha20-Poly1305 in SQLite, with the key in a separate 0600 file or a user systemd credential (ADR-0029). Once revealed, they are plaintext in the hoster user's podman storage: env secrets in the container config, and secret files in the container's layer (ADR-0057). |
@@ -1558,6 +1558,39 @@ record is the event log (§11).
   `volume`, deepest destination at or above the path, compared as written) tell whether the path
   is in a volume or in the layer. One transfer at a time per direction. Each writes a
   `file_downloaded` or `file_uploaded` event. Neither needs `sh` or JavaScript.
+  In code (`src/web/terminals/transfer.rs`, `templates/transfer_card.html`, `files.html`), as
+  methods of the terminal manager, which picks the container from the service's running
+  generations as the terminal page does (`?generation=` / the `generation` field, `7` or `g7`,
+  empty for the current or else the newest):
+  `GET /stacks/{stack}/services/{service}/files` is a page of its own with the transfer card,
+  under the strict CSP, linked as **files** next to **terminal** on the stack overview's running
+  service rows and running container rows of other generations; the terminal page shows the
+  same card below the terminal, its forms with `target="_blank"` so the answer opens in a new
+  tab and the terminal stays. `GET …/files/download?generation=&path=` streams the file with
+  `Content-Length`, `Content-Disposition: attachment` (an ASCII `filename` and the full name in
+  `filename*`) and `Cache-Control: no-store`. It is a GET, but audited, so the auth guard
+  refuses it when `Sec-Fetch-Site` is sent and is not `same-origin` (also `none`, a URL typed
+  or pasted), or when `Origin` is sent and is not the admin origin. `file_downloaded` is
+  written when the server drops the body after every byte of the file went out without an
+  error from podman (hyper stops reading at `Content-Length`, so the stream's own end is not
+  waited for); a download that fails or is dropped midway writes none. `POST …/files/upload` is a multipart
+  form whose fields are `csrf`, `generation`, `dir`, `overwrite` and, last, `file` (its name is
+  the browser's file name). So that it works without JavaScript, its CSRF token may be the
+  `csrf` field instead of the `X-CSRF-Token` header: the guard still makes the origin check and
+  leaves the token to the handler, which compares it before it reads the file, and refuses
+  with the guard's 403 otherwise. Every field before the file is checked (directory, file name,
+  generation, the one-upload slot) before a byte is spooled, and so is the target, with
+  `ContainerRuntime::check_upload` (the upload's own archive stats, alone): a directory that is
+  a file, or an existing file without overwrite, is refused at once; the upload checks again. The spool is
+  `<state_dir>/upload-spool/` (0700; files 0600, named by a random hash), each file deleted when
+  its request ends, however it ends, and the directory emptied by `WebApp::start` before the
+  app serves. The cap is counted while spooling (413 past 4 GiB) on top of the route's
+  `DefaultBodyLimit` of 4 GiB and 64 KiB. Refusals and outcomes are the files page with a flash
+  and the fields filled in again: 404 (no stack, service or file), 409 (not running, another
+  transfer in that direction, an existing file without overwrite), 413, 422 (a bad path, name
+  or generation, a directory, a device, not a directory) and 502 (podman failed). An upload's
+  answer names the path, size and generation, whether it replaced a file, and the volume it is
+  in or that it is in the container's layer, which a redeploy discards.
 - **The page.** `/stacks/{stack}/services/{service}/terminal` loads the vendored xterm.js 6, its
   fit and WebGL addons and `assets/terminal.js` (ADR-0060's rules), and no other page loads them.
   The WebGL renderer is loaded before the terminal opens where WebGL2 exists; the DOM renderer is
@@ -1580,4 +1613,5 @@ record is the event log (§11).
   Latte and Mocha), set again on a `prefers-color-scheme` change; JetBrains Mono is loaded before
   `open()`, since the WebGL renderer measures its glyph atlas there. The Terminal action is on
   each running service row of the stack overview and on its running container rows of other
-  generations. File transfer (ADR-0076 §8) gets its own card below the terminal.
+  generations. File transfer (ADR-0076 §8) has its own card below the terminal, the one the
+  files page shows (above).

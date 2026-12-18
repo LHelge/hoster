@@ -19,6 +19,8 @@
 //!   of the map (any attempt uses it up) and needs it to be the same login's and unexpired, or
 //!   answers 403. The frames and every way a session ends are in `bridge.rs`.
 //! - `POST /system/terminals/{id}/end` ends an open session from the System page's list.
+//! - `…/services/{service}/files`, `…/files/download` and `…/files/upload` are file transfer
+//!   with the same containers (`transfer.rs`), which needs no terminal session and no `sh`.
 //!
 //! A ticket is 256 random bits, kept only in memory with the login session's token hash, for
 //! 30 s and one use. At most [`Terminals::MAX_SESSIONS`] sessions are open across hoster, each
@@ -33,6 +35,10 @@ mod command_line;
 mod page;
 #[cfg(test)]
 mod tests;
+mod transfer;
+
+pub use self::transfer::Spool;
+use self::transfer::Transfers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -72,6 +78,8 @@ pub struct Terminals {
     inner: Arc<Inner>,
     /// Cancelled when the app stops: every session ends with `hoster stopping`.
     stop: CancellationToken,
+    /// File transfer's limits and spool (`transfer.rs`).
+    transfers: Arc<Transfers>,
 }
 
 /// The session's time limits (ADR-0076 §2, §3, §6). Tests shorten them.
@@ -319,9 +327,20 @@ impl Running {
             .or_else(|| self.containers.last().map(|(_, _, g)| g.generation))
     }
 
+    /// The generation a form's `generation` field names: `7` or `g7`, `None` when empty.
+    fn wanted(field: &str) -> Result<Option<u32>, OpenError> {
+        match field.trim().trim_start_matches('g') {
+            "" => Ok(None),
+            number => number
+                .parse()
+                .map(Some)
+                .map_err(|_| OpenError::BadGeneration(field.to_owned())),
+        }
+    }
+
     /// The container of generation `wanted`, or else of [`Running::preferred`].
     fn pick(
-        mut self,
+        &self,
         wanted: Option<u32>,
     ) -> Result<(ContainerId, String, ServiceGeneration), OpenError> {
         let index = match wanted {
@@ -337,7 +356,7 @@ impl Running {
                 .and_then(|generation| self.position(generation))
                 .ok_or_else(|| OpenError::NotRunning(self.service.clone()))?,
         };
-        Ok(self.containers.swap_remove(index))
+        Ok(self.containers[index].clone())
     }
 }
 
@@ -423,11 +442,12 @@ impl Terminals {
     const SWEEP_LOOKBACK: u32 = EventQuery::MAX;
 
     /// The manager for containers from `runtime`, stacks and the event log through `stacks`,
-    /// and logins checked by `auth`.
+    /// and logins checked by `auth`, with uploads spooled to `spool`.
     pub fn new(
         runtime: Arc<dyn ContainerSource>,
         stacks: Arc<dyn StackControl>,
         auth: Arc<Auth>,
+        spool: Spool,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -440,7 +460,15 @@ impl Terminals {
                 next_id: AtomicU64::new(1),
             }),
             stop: CancellationToken::new(),
+            transfers: Arc::new(Transfers::new(spool, Self::MAX_UPLOAD)),
         }
+    }
+
+    /// The same manager, whose uploads may be at most `cap` bytes (tests).
+    #[cfg(test)]
+    fn with_upload_cap(mut self, cap: u64) -> Self {
+        self.transfers = Arc::new(Transfers::new(self.transfers.spool().clone(), cap));
+        self
     }
 
     /// A fresh manager like this one, with the time limits `timing` (tests).
@@ -458,6 +486,7 @@ impl Terminals {
                 next_id: AtomicU64::new(1),
             }),
             stop: self.stop,
+            transfers: self.transfers,
         }
     }
 
@@ -656,14 +685,7 @@ impl Terminals {
         service: &str,
         form: OpenForm,
     ) -> Result<(String, Target), OpenError> {
-        let wanted = match form.generation.trim().trim_start_matches('g') {
-            "" => None,
-            number => Some(
-                number
-                    .parse::<u32>()
-                    .map_err(|_| OpenError::BadGeneration(form.generation.clone()))?,
-            ),
-        };
+        let wanted = Running::wanted(&form.generation)?;
         let argv = match form.command.trim() {
             "" => Vec::new(),
             line => line.parse::<CommandLine>()?.into(),
