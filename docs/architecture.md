@@ -380,7 +380,14 @@ included) through `systemd-run --user`. The spike, with commands and the cases n
   without any flag**; a file over a directory with `noOverwriteDirNonDir=true` is 500 `file exists`.
   3 GiB went each way with equal SHA-256; the upload was a chunked request body, and the podman
   service stayed at about 20–40 MB besides page cache. bollard's client timeout covers a request
-  until its response head, which for `PUT` is the whole upload.
+  until its response head, which for `PUT` is the whole upload: a body that pauses for 3 s under
+  a 1 s client timeout fails with bollard's `RequestTimeoutError` (the gated test
+  `the_client_timeout_covers_the_whole_upload_on_real_podman`).
+- **Archive stat (podman 6.2.1).** `HEAD …/archive?path=` answers as §1.7 says: 200 with the
+  stat header for a file, a directory (`isDir`) and a symlink (its own `mode` with the symlink
+  bit, `linkTarget` resolved, `isDir` of the target), 404 for a missing path and, with the
+  header, for a dangling link. `/dev/null` reports `mode` 69206454 (`ModeDevice |
+  ModeCharDevice | 0666`); its `GET` is not a tar. On a stopped container `HEAD` answers 500.
 
 ## 2. Component overview
 
@@ -1533,15 +1540,23 @@ record is the event log (§11).
   takes the closing message's duration from its `terminal_opened` (0 s when that is gone). A
   session that ends before its exec starts (no size, a wrong first frame, the cap) writes
   neither event: `terminal_closed` always follows a `terminal_opened`.
-- **File transfer** (ADR-0076 §8). Download streams `GET /containers/{id}/archive?path=` as the
-  one regular file in the tar, a directory refused. Upload spools the multipart body (4 GiB cap
-  on that route only) to a temporary file in the state directory, deleted afterwards and at
-  startup, checks the target with the archive stat (§1.7) because podman's `PUT` replaces an
-  existing file whatever the flags, refuses an existing file unless overwrite is ticked, and
-  sends a one-entry tar (`copyUIDGID=true`, `noOverwriteDirNonDir=true`, mode `0644`) under a
-  timeout of its own instead of the bollard client's 120 s. The container's `Mounts` tell
-  whether the path is in a volume or in the layer. One transfer at a time per direction. Each
-  writes a `file_downloaded` or `file_uploaded` event. Neither needs `sh` or JavaScript.
+- **File transfer** (ADR-0076 §8, `src/runtime/transfer.rs` and `podman/transfer.rs`). Both
+  check first that the container is running (inspect), and use the archive stat (§1.7, `HEAD`,
+  confirmed on 6.2.1 in §1.10). Download refuses a missing path or dangling link, a directory and
+  a device, pipe or socket from the stat (a symlink's target is stat'ed once more, through its
+  resolved `linkTarget`), then streams `GET /containers/{id}/archive?path=` through a tar reader
+  that yields the one regular file's name, size and bytes as polled and fails if a second entry
+  follows. Upload spools the multipart body (4 GiB cap on that route only) to a temporary file in
+  the state directory, deleted afterwards and at startup. The runtime stats the directory (a file
+  there is refused; a missing one is created by podman for the container's user) and the target,
+  because podman's `PUT` replaces an existing file whatever the flags: an existing directory is
+  refused, an existing file unless overwrite is ticked. It then streams a one-entry tar from the
+  file (`copyUIDGID=true`, `noOverwriteDirNonDir=true`, mode `0644`, header owner `0:0`) through
+  a clone of the bollard client with a 1 h timeout instead of 120 s; content of another length
+  than the file had at open aborts the request. The container's inspect `Mounts` (type
+  `volume`, deepest destination at or above the path, compared as written) tell whether the path
+  is in a volume or in the layer. One transfer at a time per direction. Each writes a
+  `file_downloaded` or `file_uploaded` event. Neither needs `sh` or JavaScript.
 - **The page.** `/stacks/{stack}/services/{service}/terminal` loads the vendored xterm.js 6, its
   fit and WebGL addons and `assets/terminal.js` (ADR-0060's rules), and no other page loads them.
   The WebGL renderer is loaded before the terminal opens where WebGL2 exists; the DOM renderer is

@@ -1,14 +1,15 @@
 ---
 id: nqr.t3
 title: "Runtime: single-file download and upload through podman's archive API"
-status: open
+status: done
 priority: P2
 created: "2026-12-18T10:03:25.298400237Z"
-updated: "2026-12-18T18:21:53.611053573Z"
+updated: "2026-12-18T20:49:27.504742061Z"
 tags:
   - runtime
 depends_on:
   - nqr.nz
+attempts: 1
 ---
 
 ## Summary
@@ -22,8 +23,8 @@ Stream one regular file out of a running container, and put one file into it, th
 - Reuse what `src/runtime/files.rs` already does for config files where it fits; keep the API narrow.
 
 ## Acceptance
-- [ ] Unit tests for the tar handling; podman-gated tests: round trip of a file over 1 GiB (memory stays flat), into a volume and into the layer, ownership as the container user, refusal of a directory and of an existing file without overwrite, replacement with overwrite
-- [ ] clippy clean
+- [x] Unit tests for the tar handling; podman-gated tests: round trip of a file over 1 GiB (memory stays flat), into a volume and into the layer, ownership as the container user, refusal of a directory and of an existing file without overwrite, replacement with overwrite
+- [x] clippy clean
 
 ## References
 - ADR-0076 §8; ADR-0057 (archive uploads); `docs/architecture.md` §8 "Config files", §1.7, §1.10 "Archive", §14 "File transfer", and the spike's archive notes

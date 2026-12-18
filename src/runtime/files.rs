@@ -42,6 +42,9 @@ pub(super) enum PathStat {
         is_dir: bool,
         /// Whether the path itself is a symbolic link.
         is_symlink: bool,
+        /// Whether the path itself is a device, pipe or socket: neither a regular file, a
+        /// directory nor a link.
+        special: bool,
         /// The path with every symbolic link followed; `/` for the root.
         resolved: String,
     },
@@ -63,6 +66,10 @@ impl PathStat {
     pub const HEADER: &str = "x-docker-container-path-stat";
     /// Go's `os.ModeSymlink`, as podman reports a link's mode.
     const MODE_SYMLINK: u32 = 1 << 27;
+    /// Go's `os.ModeDevice`, `ModeNamedPipe`, `ModeSocket`, `ModeCharDevice` and
+    /// `ModeIrregular`: what is not a regular file, a directory or a link (`/dev/null` is
+    /// `ModeDevice | ModeCharDevice`, podman 6.2.1).
+    const MODE_SPECIAL: u32 = (1 << 26) | (1 << 25) | (1 << 24) | (1 << 21) | (1 << 19);
 
     /// Reads the answer to a stat of `path`: the HTTP status and the stat header, if any.
     /// A 404 without the header is a missing path, one with it a dangling link.
@@ -87,6 +94,7 @@ impl PathStat {
                     is_dir: stat.is_dir,
                     // Not `resolved != path`: that also holds below a linked directory.
                     is_symlink: stat.mode & Self::MODE_SYMLINK != 0,
+                    special: stat.mode & Self::MODE_SPECIAL != 0,
                     resolved,
                 })
             }

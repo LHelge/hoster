@@ -5,7 +5,8 @@
 //! with containers cannot be removed. Failures are injected per [`Operation`], and every call
 //! is recorded. Execs succeed unless scripted otherwise ([`FakeRuntime::script_exec`]), and so do
 //! `sh` probes ([`FakeRuntime::script_sh_probe`]). Terminals are [`FakeTerminal`]s the test
-//! drives ([`FakeRuntime::terminals`]).
+//! drives ([`FakeRuntime::terminals`]). Each container holds [`FakeFile`]s for file transfer
+//! ([`FakeRuntime::put_file`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -23,11 +24,14 @@ use super::{
     ObjectKind, Operation, RuntimeError, ShProbe, TerminalEnding, TerminalSession, TerminalSpec,
     VolumeSpec,
 };
+use super::{Download, MountedVolume, TransferPath, Upload, Uploaded};
 use crate::stack::PinnedImage;
 
 mod terminal;
+mod transfer;
 
 pub use terminal::FakeTerminal;
+pub use transfer::{FakeFile, FakeUpload};
 
 /// An in-memory container runtime with failure injection.
 #[derive(Debug, Default)]
@@ -77,6 +81,8 @@ struct State {
     ended_leftovers: Vec<String>,
     /// The last exec id handed out.
     next_exec: u64,
+    /// Every upload that reached a running container, in order.
+    uploads: Vec<FakeUpload>,
 }
 
 /// One scripted exec result.
@@ -132,6 +138,8 @@ struct FakeContainer {
     followers: Vec<mpsc::UnboundedSender<LogLine>>,
     /// Its terminals; they end when it stops running or is removed.
     terminals: Vec<FakeTerminal>,
+    /// What file transfer finds in it, by path.
+    files: BTreeMap<String, FakeFile>,
 }
 
 impl FakeContainer {
@@ -633,6 +641,7 @@ impl ContainerRuntime for FakeRuntime {
                 logs: Vec::new(),
                 followers: Vec::new(),
                 terminals: Vec::new(),
+                files: BTreeMap::new(),
             },
         );
         Ok(id)
@@ -851,6 +860,30 @@ impl ContainerRuntime for FakeRuntime {
         Ok(open.map_or(TerminalEnding::Ended, |open| open.end()))
     }
 
+    /// The file at `path` as [`FakeRuntime::put_file`] or an upload left it, refused as podman
+    /// would refuse it.
+    async fn download(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Download, RuntimeError> {
+        self.download_file(id, path)
+    }
+
+    /// Checks as podman's does, then reads the source into the container's table.
+    async fn upload(&self, id: &ContainerId, upload: &Upload) -> Result<Uploaded, RuntimeError> {
+        self.upload_file(id, upload).await
+    }
+
+    /// From the container spec's volumes.
+    async fn volume_at(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Option<MountedVolume>, RuntimeError> {
+        self.volume_of(id, path)
+    }
+
     fn version(&self) -> String {
         let version = self.lock().version.clone();
         version.unwrap_or_else(|| Self::DEFAULT_VERSION.to_owned())
@@ -945,7 +978,8 @@ mod tests {
     use futures_util::TryStreamExt;
 
     use super::super::{
-        Labels, LogStream, PortBinding, PublishedPort, RunningExec, TerminalExit, label,
+        Labels, LogStream, PortBinding, PublishedPort, RunningExec, TerminalExit, TransferRefusal,
+        label,
     };
     use super::*;
 
@@ -1631,5 +1665,179 @@ mod tests {
             },
         );
         assert!(runtime.leftover_terminals().await.is_err());
+    }
+
+    /// The fake's file transfer: a large generated download read in chunks, each refusal, an
+    /// upload with and without overwrite, a broken download, the volume hint and injection.
+    #[tokio::test]
+    async fn file_transfer() {
+        let runtime = ready().await;
+        let mut web = spec("notes-web-1");
+        let data =
+            super::super::VolumeMount::named(&"notes".parse().unwrap(), "data", "/data").unwrap();
+        runtime.ensure_volume(data.spec()).await.unwrap();
+        web.volumes = vec![data];
+        let web = runtime.create_container(&web).await.unwrap();
+        let path = |p: &str| p.parse::<TransferPath>().unwrap();
+
+        runtime.put_file(&web, "/data/big.bin", FakeFile::Generated { size: 3 << 20 });
+        assert!(matches!(
+            runtime.download(&web, &path("/data/big.bin")).await,
+            Err(RuntimeError::NotRunning { .. })
+        ));
+        runtime.start(&web).await.unwrap();
+        let download = runtime
+            .download(&web, &path("/data/big.bin"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (download.name.as_str(), download.size),
+            ("big.bin", 3 << 20)
+        );
+        let mut read = 0u64;
+        let mut body = download.body;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() <= FakeFile::CHUNK);
+            assert_eq!(chunk[0], FakeFile::generated_byte(read));
+            read += chunk.len() as u64;
+        }
+        assert_eq!(read, 3 << 20);
+
+        runtime.put_file(&web, "/dev/null", FakeFile::Special);
+        let refused = |path: &str| {
+            RuntimeError::Transfer(match path {
+                "/data" => TransferRefusal::Directory { path: path.into() },
+                "/dev/null" => TransferRefusal::NotRegular { path: path.into() },
+                _ => TransferRefusal::Missing { path: path.into() },
+            })
+        };
+        for p in ["/data", "/dev/null", "/nope"] {
+            assert_eq!(
+                runtime.download(&web, &path(p)).await.unwrap_err(),
+                refused(p)
+            );
+        }
+
+        runtime.put_file(
+            &web,
+            "/data/cut.bin",
+            FakeFile::Broken {
+                size: 1000,
+                after: 300,
+            },
+        );
+        let mut body = runtime
+            .download(&web, &path("/data/cut.bin"))
+            .await
+            .unwrap()
+            .body;
+        let mut read = 0;
+        let err = loop {
+            match body.next().await.expect("an error before the end") {
+                Ok(chunk) => read += chunk.len(),
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(read, 300);
+        assert!(matches!(
+            err,
+            RuntimeError::Api {
+                operation: Operation::Transfer,
+                ..
+            }
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("spool");
+        std::fs::write(&source, b"select 1;").unwrap();
+        let upload = |dir: &str, name: &str, overwrite| Upload {
+            source: source.clone(),
+            dir: path(dir),
+            name: name.parse().unwrap(),
+            overwrite,
+        };
+        let uploaded = runtime
+            .upload(&web, &upload("/data/new", "dump.sql", false))
+            .await;
+        assert_eq!(
+            uploaded.unwrap(),
+            Uploaded {
+                path: path("/data/new/dump.sql"),
+                size: 9,
+                replaced: false
+            }
+        );
+        assert_eq!(
+            runtime.file(&web, "/data/new/dump.sql"),
+            Some(FakeFile::Content("select 1;".into()))
+        );
+        assert_eq!(
+            runtime
+                .upload(&web, &upload("/data/new", "dump.sql", false))
+                .await
+                .unwrap_err(),
+            RuntimeError::Transfer(TransferRefusal::Exists {
+                path: "/data/new/dump.sql".into()
+            })
+        );
+        assert!(
+            runtime
+                .upload(&web, &upload("/data/new", "dump.sql", true))
+                .await
+                .unwrap()
+                .replaced
+        );
+        assert_eq!(
+            runtime
+                .upload(&web, &upload("/data/big.bin", "x", false))
+                .await
+                .unwrap_err(),
+            RuntimeError::Transfer(TransferRefusal::NotDirectory {
+                path: "/data/big.bin".into()
+            })
+        );
+        assert_eq!(
+            runtime
+                .upload(&web, &upload("/", "data", true))
+                .await
+                .unwrap_err(),
+            RuntimeError::Transfer(TransferRefusal::Directory {
+                path: "/data".into()
+            })
+        );
+        let uploads: Vec<_> = runtime
+            .uploads()
+            .iter()
+            .map(|u| (u.size, u.replaced))
+            .collect();
+        assert_eq!(
+            uploads,
+            [(9, false), (0, false), (9, true), (0, false), (0, false)]
+        );
+
+        let volume = runtime
+            .volume_at(&web, &path("/data/new/dump.sql"))
+            .await
+            .unwrap();
+        assert_eq!(volume.map(|v| v.name).as_deref(), Some("hoster-notes-data"));
+        assert_eq!(
+            runtime.volume_at(&web, &path("/tmp/x")).await.unwrap(),
+            None
+        );
+
+        runtime.fail_next(
+            Operation::Transfer,
+            RuntimeError::NotRunning {
+                name: "notes-web-1".into(),
+            },
+        );
+        assert!(
+            runtime
+                .download(&web, &path("/data/big.bin"))
+                .await
+                .is_err()
+        );
+        assert!(runtime.download(&web, &path("/data/big.bin")).await.is_ok());
     }
 }
