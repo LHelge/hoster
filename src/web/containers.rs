@@ -42,8 +42,9 @@ use super::auth::{Auth, Session};
 use super::pages::{Flash, FlashKind, Layout, Page, Section, Shell};
 use super::stacks::Stacks;
 use crate::runtime::{
-    ContainerId, ContainerInfo, ContainerRuntime, EngineInfo, LogLine, LogOptions, LogStream,
-    RuntimeError, label,
+    ContainerId, ContainerInfo, ContainerRuntime, EngineInfo, LeftoverTerminal, LogLine,
+    LogOptions, LogStream, RuntimeError, ShProbe, TerminalEnding, TerminalSession, TerminalSpec,
+    label,
 };
 
 /// What the container pages need from the runtime. Unlike [`ContainerRuntime`] it is
@@ -68,6 +69,27 @@ pub trait ContainerSource: Send + Sync + 'static {
 
     /// What the engine says about itself; see [`ContainerRuntime::engine`].
     async fn engine(&self) -> Result<EngineInfo, RuntimeError>;
+
+    /// The `sh` check before a terminal opens; see [`ContainerRuntime::probe_sh`].
+    async fn probe_sh(&self, id: &ContainerId, user: Option<&str>)
+    -> Result<ShProbe, RuntimeError>;
+
+    /// A terminal session; see [`ContainerRuntime::open_terminal`].
+    async fn open_terminal(
+        &self,
+        id: &ContainerId,
+        spec: &TerminalSpec,
+    ) -> Result<TerminalSession, RuntimeError>;
+
+    /// The sessions an earlier hoster left running; see
+    /// [`ContainerRuntime::leftover_terminals`].
+    async fn leftover_terminals(&self) -> Result<Vec<LeftoverTerminal>, RuntimeError>;
+
+    /// Ends one of them; see [`ContainerRuntime::end_leftover_terminal`].
+    async fn end_leftover_terminal(
+        &self,
+        terminal: &LeftoverTerminal,
+    ) -> Result<TerminalEnding, RuntimeError>;
 }
 
 #[async_trait::async_trait]
@@ -106,6 +128,33 @@ impl<R: ContainerRuntime> ContainerSource for R {
 
     async fn engine(&self) -> Result<EngineInfo, RuntimeError> {
         ContainerRuntime::engine(self).await
+    }
+
+    async fn probe_sh(
+        &self,
+        id: &ContainerId,
+        user: Option<&str>,
+    ) -> Result<ShProbe, RuntimeError> {
+        ContainerRuntime::probe_sh(self, id, user).await
+    }
+
+    async fn open_terminal(
+        &self,
+        id: &ContainerId,
+        spec: &TerminalSpec,
+    ) -> Result<TerminalSession, RuntimeError> {
+        ContainerRuntime::open_terminal(self, id, spec).await
+    }
+
+    async fn leftover_terminals(&self) -> Result<Vec<LeftoverTerminal>, RuntimeError> {
+        ContainerRuntime::leftover_terminals(self).await
+    }
+
+    async fn end_leftover_terminal(
+        &self,
+        terminal: &LeftoverTerminal,
+    ) -> Result<TerminalEnding, RuntimeError> {
+        ContainerRuntime::end_leftover_terminal(self, terminal).await
     }
 }
 

@@ -40,17 +40,18 @@ use tokio::sync::broadcast;
 
 use super::auth::Session;
 use super::pages::{FlashKind, Layout, Page, Section, Shell};
+use super::terminals::Terminals;
 use crate::orchestrator::{
     ApplyOutcome, ApplyPreview, CheckReport, DeployOutcome, Operator, Orchestrator,
     OrchestratorError, RemoveOutcome, RemoveStack, SecretChange, StackSecret, StackStatus,
     StackUpdates, UiEvent, UpdateChoice, UpdatePreview, WebhookDeploy, WebhookRead,
 };
 use crate::runtime::ContainerRuntime;
-use crate::secrets::{SecretError, SecretValue};
+use crate::secrets::{Redactor, SecretError, SecretValue};
 use crate::stack::{Counted, Diagnostic, StackError};
 use crate::store::{
     Deployment, DeploymentEvent, DeploymentId, DeploymentLogPage, DeploymentLogQuery,
-    DeploymentSource, DeploymentState, DigestSet, EventPage, EventQuery, Timestamp,
+    DeploymentSource, DeploymentState, DigestSet, EventPage, EventQuery, NewEvent, Timestamp,
     WebhookRejection,
 };
 
@@ -196,6 +197,12 @@ pub trait StackControl: Send + Sync + 'static {
         name: &str,
         by: &Operator,
     ) -> Result<SecretChange, OrchestratorError>;
+
+    /// See [`Orchestrator::secret_redactor`].
+    async fn secret_redactor(&self, stack: &str) -> Result<Redactor, OrchestratorError>;
+
+    /// Records `event` in the event log (ADR-0055); see [`crate::orchestrator::EventLog::record`].
+    async fn record_event(&self, event: NewEvent);
 }
 
 #[async_trait::async_trait]
@@ -365,6 +372,14 @@ impl<R: ContainerRuntime> StackControl for Arc<Orchestrator<R>> {
     ) -> Result<SecretChange, OrchestratorError> {
         self.by(by).delete_secret(stack, name).await
     }
+
+    async fn secret_redactor(&self, stack: &str) -> Result<Redactor, OrchestratorError> {
+        Orchestrator::secret_redactor(self, stack).await
+    }
+
+    async fn record_event(&self, event: NewEvent) {
+        self.event_log().record(event).await;
+    }
 }
 
 /// The stack pages' handlers, sharing the orchestrator as a request extension.
@@ -447,10 +462,12 @@ impl Stacks {
     /// A file edited from a revision says so when another one became active meanwhile.
     pub async fn preview(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         StackFile { toml, base }: StackFile,
     ) -> Response {
         match stacks.0.preview(&toml).await {
-            Ok(preview) => Page(PreviewView::new(preview, toml, base.as_ref())).into_response(),
+            Ok(preview) => Page(PreviewView::new(preview, toml, base.as_ref()).ending(&terminals))
+                .into_response(),
             Err(err) => {
                 ApplyFailed::new(Attempt::Check, Outcome::from(err).quoting(&toml)).into_response()
             }
@@ -496,6 +513,7 @@ impl Stacks {
     /// revision resolve to now, and what applying them would redeploy.
     pub async fn reresolve_preview(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Path(name): Path<String>,
     ) -> Response {
         let revision = match stacks.find(&name).await {
@@ -503,7 +521,9 @@ impl Stacks {
             Err(outcome) => return outcome.into_response(),
         };
         match stacks.0.reresolve_preview(&name).await {
-            Ok(preview) => Page(ReresolveView::new(preview, revision)).into_response(),
+            Ok(preview) => {
+                Page(ReresolveView::new(preview, revision).ending(&terminals)).into_response()
+            }
             Err(err) => Outcome::from(err).into_response(),
         }
     }

@@ -12,6 +12,11 @@
 //! - `/healthz`, `/assets/*`, `/schema/*` (the stack file JSON Schema, for editors) and
 //!   `/auth/*` are public; everything else needs a session, and a browser without one is sent to
 //!   `/auth/login`.
+//! - A terminal's WebSocket handshake (`/terminal/sessions/{ticket}/socket`, ADR-0076 §3) is a
+//!   GET, so the CSRF rules above do not cover it: it needs a session and an `Origin` header
+//!   that is present and equals the admin origin exactly. The guard decides that as a
+//!   [`SocketGrant`] and lets the handler answer, which uses up the ticket first and then
+//!   refuses with a 403, never a redirect. Nothing logs the path, which holds the ticket.
 //!
 //! Sessions live 12 h at most and end earlier after `web.session_idle_timeout` without a
 //! request. The sidebar host card's poll ([`HostCard::PATH`], ADR-0066 §9) needs a live session
@@ -39,7 +44,7 @@ use crate::store::{SessionRecord, Store, StoreError, Timestamp};
 
 use self::github::GithubError;
 pub use self::github::{GithubApp, GithubEndpoints, GithubOAuth, GithubUser};
-use self::token::RandomToken;
+pub(in crate::web) use self::token::RandomToken;
 use super::pages::{Flash, FlashKind, HostCard, Layout, Page};
 
 /// A signed-in admin session, available to handlers as an `Extension<Session>`.
@@ -52,6 +57,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The SHA-256 of the session's cookie token: what a terminal ticket is bound to.
+    pub(in crate::web) fn token_hash(&self) -> &str {
+        &self.token_hash
+    }
+
     /// The GitHub handle that logged in.
     pub fn login(&self) -> &str {
         &self.login
@@ -89,6 +99,20 @@ impl From<SessionRecord> for Session {
             expires_at: record.expires_at,
         }
     }
+}
+
+/// What the guard decided for a terminal's WebSocket handshake: the session, or why it is
+/// refused. The handler gets it as an extension.
+#[derive(Debug, Clone)]
+pub struct SocketGrant(pub Result<Session, SocketRefusal>);
+
+/// Why the guard refuses a WebSocket handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SocketRefusal {
+    #[error("no Origin header, or not the admin origin")]
+    Origin,
+    #[error("not signed in")]
+    SignedOut,
 }
 
 /// The settings [`Auth`] works with.
@@ -163,6 +187,10 @@ enum Access {
     /// Needs a session, but is a background poll, not activity: the idle timer is left as it is
     /// (the sidebar host card's [`HostCard::PATH`]).
     Poll,
+    /// A terminal's WebSocket handshake (ADR-0076 §3): needs a session and an exact `Origin`,
+    /// and is refused with a 403 by its handler (after it used up the ticket) rather than sent
+    /// to log in.
+    Socket,
 }
 
 impl Access {
@@ -184,6 +212,8 @@ impl From<&str> for Access {
             Access::Public
         } else if path == HostCard::PATH {
             Access::Poll
+        } else if path.starts_with("/terminal/sessions/") && path.ends_with("/socket") {
+            Access::Socket
         } else {
             Access::Admin
         }
@@ -354,6 +384,24 @@ impl Auth {
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
         );
+        if access == Access::Socket {
+            // The handler answers, so it can use up the ticket even when this refuses (ADR-0076
+            // §3). Nothing here logs the path: it holds the ticket.
+            let grant = if !auth.exact_origin(request.headers()) {
+                Err(SocketRefusal::Origin)
+            } else {
+                match auth.session(request.headers(), access).await {
+                    Ok(Some(session)) => Ok(session),
+                    Ok(None) => Err(SocketRefusal::SignedOut),
+                    Err(err) => {
+                        tracing::error!(error = %err, "looking up the session failed");
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
+            };
+            request.extensions_mut().insert(SocketGrant(grant));
+            return next.run(request).await;
+        }
         if changes_state && !auth.same_origin(request.headers()) {
             tracing::warn!(method = %request.method(), path = request.uri().path(), "cross-origin request refused");
             return (StatusCode::FORBIDDEN, "cross-origin request refused\n").into_response();
@@ -403,6 +451,14 @@ impl Auth {
         }
     }
 
+    /// Whether the request carries an `Origin` header equal to the admin origin. A WebSocket
+    /// handshake must: browsers always send one, and `Sec-Fetch-Site` alone is not enough there.
+    fn exact_origin(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::ORIGIN)
+            .is_some_and(|origin| origin.as_bytes() == self.settings.origin.as_bytes())
+    }
+
     /// The live session the request's cookie names, refreshing its idle timer unless `access`
     /// is a [`Access::Poll`].
     async fn session(
@@ -439,6 +495,14 @@ impl Auth {
             self.store.touch_session(hash, now).await?;
         }
         Ok(Some(Session::from(record)))
+    }
+
+    /// Keeps the session with `token_hash` alive while an open terminal uses it, as an open
+    /// followed log does ([`Self::session_ended`]): refreshes its idle timer, and answers whether
+    /// it is still live (not logged out, revoked or past its 12 h expiry). An open terminal
+    /// calls this every minute (ADR-0076 §3); its own idle timer ends it when it is unused.
+    pub(in crate::web) async fn keep_alive(&self, token_hash: &str) -> Result<bool, StoreError> {
+        Ok(self.active(token_hash).await?.is_some())
     }
 
     /// Resolves once `session` has ended (logged out, revoked everywhere, or expired), checking

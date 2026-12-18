@@ -16,6 +16,7 @@ use crate::orchestrator::{StackUpdates, UpdateChoice, UpdateOffer};
 use crate::store::{ShortDigest, UpdateKind};
 use crate::web::auth::Session;
 use crate::web::pages::Page;
+use crate::web::terminals::Terminals;
 use crate::web::ui::{Pill, Tone};
 
 /// The overview's Updates card: what the update checker found for the stack, and why it
@@ -146,6 +147,7 @@ impl Stacks {
     /// `POST /stacks/{name}/updates/preview`: what applying the chosen updates would do.
     pub async fn update_preview(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Path(name): Path<String>,
         Form(form): Form<UpdatePreviewForm>,
     ) -> Response {
@@ -154,7 +156,9 @@ impl Stacks {
             Err(outcome) => return outcome.into_response(),
         };
         match stacks.0.update_preview(&name, &choices).await {
-            Ok(update) => Page(UpdateView::new(update, form.updates)).into_response(),
+            Ok(update) => {
+                Page(UpdateView::new(update, form.updates).ending(&terminals)).into_response()
+            }
             Err(err) => Outcome::from(err).into_response(),
         }
     }

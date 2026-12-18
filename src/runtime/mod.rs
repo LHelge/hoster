@@ -10,10 +10,6 @@ mod exec;
 pub mod fake;
 mod files;
 mod podman;
-#[allow(
-    dead_code,
-    reason = "the terminal manager (Bears nqr.sa) is the first caller"
-)]
 mod terminal;
 
 use std::collections::BTreeMap;
@@ -48,11 +44,12 @@ pub use files::ContainerFile;
 pub use podman::{PodmanRuntime, PodmanSocket};
 #[allow(
     unused_imports,
-    reason = "the terminal manager (Bears nqr.sa) is the first to name these"
+    reason = "the fake runtime names it; the terminal manager reaches it through TerminalSession"
 )]
+pub use terminal::TerminalInput;
 pub use terminal::{
-    LeftoverTerminal, ShProbe, TerminalEnding, TerminalExit, TerminalHandle, TerminalInput,
-    TerminalOutput, TerminalSession, TerminalSize, TerminalSpec,
+    LeftoverTerminal, ShProbe, TerminalEnding, TerminalExit, TerminalHandle, TerminalOutput,
+    TerminalSession, TerminalSize, TerminalSpec,
 };
 
 /// Podman object labels (docs/architecture.md §8).

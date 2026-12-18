@@ -1,10 +1,10 @@
 ---
 id: nqr.sa
 title: "Web: terminal session manager and WebSocket endpoint"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:03:37.082289602Z"
-updated: "2026-12-18T18:24:52.937559386Z"
+updated: "2026-12-18T20:11:00.695778168Z"
 tags:
   - web
   - security
@@ -12,6 +12,7 @@ depends_on:
   - nqr.b5
   - nqr.8w
   - nqr.6y
+attempts: 1
 ---
 
 ## Summary
@@ -27,9 +28,9 @@ The server side of a terminal: opening a session behind a CSRF-checked POST, the
 - The open-session list on the System page with an End button (POST). The count of open terminals for the services a deploy will replace, for the apply preview and the deploy confirmation.
 
 ## Acceptance
-- [ ] Tests with the fake runtime: ticket reuse, expiry, another session's ticket and a foreign or missing `Origin` are refused; the refusal without `sh`; a first frame that is not a `resize`, and none within 10 s; a session opened while the sweep still ends leftovers is not ended by it; the cap; idle timeout and warning; sign-out ends a session; container stop and replacement messages; app shutdown closes with 1001; events written with the right fields and no content
-- [ ] No input or output bytes reach tracing, the log store or the event log (assert on a test subscriber)
-- [ ] clippy clean
+- [x] Tests with the fake runtime: ticket reuse, expiry, another session's ticket and a foreign or missing `Origin` are refused; the refusal without `sh`; a first frame that is not a `resize`, and none within 10 s; a session opened while the sweep still ends leftovers is not ended by it; the cap; idle timeout and warning; sign-out ends a session; container stop and replacement messages; app shutdown closes with 1001; events written with the right fields and no content
+- [x] No input or output bytes reach tracing, the log store or the event log (assert on a test subscriber)
+- [x] clippy clean
 
 ## References
 - ADR-0076 §1–§7; ADR-0031; `docs/architecture.md` §14, §11

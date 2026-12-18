@@ -810,6 +810,28 @@ impl StackControl for FakeStacks {
             services,
         })
     }
+
+    /// Redacts [`SECRET_VALUE`], as the stack's one secret value.
+    async fn secret_redactor(&self, stack: &str) -> Result<Redactor, OrchestratorError> {
+        self.current(stack)
+            .ok_or_else(|| OrchestratorError::UnknownStack(stack.into()))?;
+        Ok(Redactor::default().redacting(&[SecretValue::from(SECRET_VALUE)]))
+    }
+
+    async fn record_event(&self, event: crate::store::NewEvent) {
+        let mut log = self.log.lock().unwrap();
+        let id = i64::try_from(log.len()).unwrap() + 1;
+        log.push(crate::store::Event {
+            id: crate::store::EventId::from(id),
+            at: Timestamp::now(),
+            kind: event.kind,
+            severity: event.severity,
+            stack: event.stack,
+            subject: event.subject,
+            message: event.message,
+            meta: event.meta,
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -5,14 +5,14 @@
 //! redeploys exactly the services whose config hash moves with it, in one `source = apply`
 //! deployment. A secret no service references is stored or deleted without a deployment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::engine::Target;
 use super::{DeployOutcome, Operator, OperatorEvents, Orchestrator, OrchestratorError, Result};
 use crate::runtime::ContainerRuntime;
-use crate::secrets::{SecretError, SecretName, SecretValue};
-use crate::stack::Stack;
+use crate::secrets::{Redactor, SecretError, SecretName, SecretValue};
+use crate::stack::{SecretUse, Stack};
 use crate::store::{DeploymentSource, DigestSet, StackRevision, Timestamp};
 
 /// One secret of a stack, as its environment tab lists it.
@@ -167,6 +167,44 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             services,
             deployment,
         })
+    }
+
+    /// What takes `stack`'s secret values out of text about it (architecture §5.5): every
+    /// secret stored under `<stack>/`, and every one its active revision references, a config
+    /// file's also line by line (ADR-0057 §6). The terminal manager redacts a session's command
+    /// and its error reasons with it (ADR-0076 §7).
+    pub async fn secret_redactor(&self, stack: &str) -> Result<Redactor> {
+        let definition = self.active_definition(stack).await?;
+        let mut whole: BTreeSet<String> = BTreeSet::new();
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        for spec in definition.services.values() {
+            for reference in spec.secret_refs() {
+                match reference.usage {
+                    SecretUse::Env(_) => whole.insert(reference.secret.to_owned()),
+                    SecretUse::File(_) => files.insert(reference.secret.to_owned()),
+                };
+            }
+        }
+        let prefix = format!("{stack}/");
+        for entry in self.secrets.list().await? {
+            if entry.name.starts_with(&prefix) && !files.contains(&entry.name) {
+                whole.insert(entry.name);
+            }
+        }
+        let reveal = async |names: &BTreeSet<String>| -> Result<Vec<SecretValue>> {
+            let mut values = Vec::new();
+            for name in names {
+                if let Some((value, _)) = self.secrets.reveal(name).await? {
+                    values.push(value);
+                }
+            }
+            Ok(values)
+        };
+        let whole = reveal(&whole).await?;
+        let files = reveal(&files).await?;
+        Ok(Redactor::default()
+            .redacting(&whole)
+            .redacting_lines(&files))
     }
 
     /// The parsed active revision of `stack`, which must exist and not be removed.

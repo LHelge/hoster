@@ -49,10 +49,6 @@ use super::{LeftoverTerminal, ShProbe, TerminalEnding, TerminalSession, Terminal
 use crate::registry::{Anonymous, RegistryCredential, RegistryCredentials};
 use crate::stack::PinnedImage;
 
-#[allow(
-    dead_code,
-    reason = "the terminal manager (Bears nqr.sa) is the first caller"
-)]
 mod terminal;
 
 /// Where the rootless podman API socket is looked for: the configured path, or else the hoster

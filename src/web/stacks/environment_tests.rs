@@ -468,6 +468,7 @@ fn templates_render_without_any_value() {
         name: "db".into(),
         exists: true,
         services: vec!["api".into(), "worker".into()],
+        terminals: None,
     }
     .render()
     .unwrap();
@@ -641,6 +642,7 @@ fn the_delete_confirmation_carries_no_value() {
         secret: "notes/db".into(),
         name: "db".into(),
         services: vec!["api".into(), "worker".into()],
+        terminals: None,
         error: None,
     }
     .render()

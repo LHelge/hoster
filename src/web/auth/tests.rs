@@ -80,7 +80,7 @@ impl TestApp {
         Self::with_idle_timeout(Duration::from_secs(3600)).await
     }
 
-    async fn with_idle_timeout(idle_timeout: Duration) -> Self {
+    pub async fn with_idle_timeout(idle_timeout: Duration) -> Self {
         let dir = TempDir::new().unwrap();
         let store = Store::open(&dir.path().join("state")).await.unwrap();
         let logs = crate::store::LogStore::open(&dir.path().join("state"))

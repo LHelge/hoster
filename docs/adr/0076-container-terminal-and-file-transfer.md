@@ -103,8 +103,9 @@ such a page. So:
    can construct.
 3. **While it runs**, the session's login must stay valid. hoster checks every 60 s that the
    session is live (not logged out, revoked or past its 12 h expiry) and ends the terminal with
-   "signed out" if it is not. Input counts as activity: it refreshes the session's idle timer,
-   throttled as other requests are.
+   "signed out" if it is not. The open terminal counts as activity, as a followed log does: each
+   check refreshes the session's idle timer, so a terminal that only prints outlives the login's
+   idle timeout, and its own idle timeout (§6) ends one nobody uses.
 
 Only the one admin can log in (ADR-0021), so there are no roles. The audit events still name the
 GitHub login, so they keep working if more people are ever allowed in.

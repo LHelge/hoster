@@ -34,6 +34,7 @@ mod settings;
 mod stacks;
 mod system;
 mod telemetry;
+mod terminals;
 mod ui;
 mod webhook;
 
@@ -46,6 +47,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::extract::DefaultBodyLimit;
@@ -57,6 +59,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::acme::{CertMap, DnsCheck};
 use crate::config::Config;
@@ -87,6 +90,7 @@ use self::settings::{
 use self::stacks::{StackControl, StackFile, Stacks};
 use self::system::{LocalHost, System};
 use self::telemetry::Telemetry;
+use self::terminals::Terminals;
 pub(crate) use self::ui::Tone;
 use self::webhook::{OidcVerifier, Webhook};
 
@@ -175,6 +179,8 @@ pub struct WebApp {
     shell: ShellSource,
     /// The log store the logs views read (ADR-0067).
     logs: LogReader,
+    /// The open terminals (ADR-0076).
+    terminals: Terminals,
 }
 
 impl WebApp {
@@ -285,7 +291,14 @@ impl WebApp {
         instance: Instance,
         notifications: Notifications,
     ) -> Self {
+        let auth = Arc::new(auth);
+        let terminals = Terminals::new(
+            Arc::clone(&containers),
+            Arc::clone(&stacks),
+            Arc::clone(&auth),
+        );
         WebApp {
+            terminals,
             shell: ShellSource::new(
                 Arc::clone(&stacks),
                 Arc::clone(&certificates),
@@ -294,7 +307,7 @@ impl WebApp {
             ),
             stats,
             system,
-            auth: Arc::new(auth),
+            auth,
             containers: Containers::from(containers),
             certificates: Certificates::from(Arc::clone(&certificates)),
             webhook: Webhook::new(verifier, store, Arc::clone(&stacks), config.admin_origin()),
@@ -438,7 +451,13 @@ impl WebApp {
             .route("/system/check", post(System::check))
             .route("/system/update", post(System::update))
             .route("/system/version", get(System::version))
+            .route("/system/terminals/{id}/end", post(Terminals::end))
             .layer(Extension(self.system.clone()))
+            .route(
+                "/stacks/{name}/services/{service}/terminal",
+                post(Terminals::open),
+            )
+            .route("/terminal/sessions/{ticket}/socket", get(Terminals::socket))
             .route("/hooks/deploy", post(Webhook::deploy))
             .route(
                 "/hooks/deploy/{stack}/deployments/{id}",
@@ -451,6 +470,7 @@ impl WebApp {
             .route(HostCard::PATH, get(HostCard::fragment))
             .merge(Auth::routes())
             .layer(Extension(self.shell.clone()))
+            .layer(Extension(self.terminals.clone()))
             .fallback(WebApp::not_found)
             .layer(axum::middleware::from_fn_with_state(
                 self.auth.clone(),
@@ -482,7 +502,9 @@ impl WebApp {
     }
 
     /// Binds `listen` and serves [`WebApp::router`] in a background task until `token` is
-    /// cancelled, then finishes in-flight requests (see [`WebServer::stop`]).
+    /// cancelled, then finishes in-flight requests and ends the open terminals (see
+    /// [`WebServer::stop`]). Before it binds, it lists the terminals an earlier hoster left
+    /// running, which it then ends in the background (architecture §4 step 8).
     pub async fn start(
         self,
         listen: Listen,
@@ -491,8 +513,12 @@ impl WebApp {
         let mut app = self;
         // Follow streams end when the app stops, so a graceful stop does not wait for them.
         app.logs = app.logs.closing_with(token.clone());
+        // Terminals end when it stops too, and the stop waits for them to.
+        app.terminals = app.terminals.closing_with(token.clone());
+        drop(app.terminals.sweep().await);
+        let terminals = app.terminals.tasks();
         let router = app.router();
-        let server = match &listen {
+        let mut server = match &listen {
             Listen::Unix(path) => WebServer::unix(router, path, "admin app", token).await?,
             Listen::Tcp(addr) => {
                 let listener = TcpListener::bind(addr)
@@ -510,9 +536,11 @@ impl WebApp {
                     task: Some(task),
                     socket: None,
                     token,
+                    sessions: None,
                 }
             }
         };
+        server.sessions = Some(terminals);
         tracing::info!(%listen, "admin app listening");
         Ok(server)
     }
@@ -583,9 +611,16 @@ pub struct WebServer {
     /// The Unix socket to remove after stopping.
     socket: Option<PathBuf>,
     token: CancellationToken,
+    /// Tasks that outlive their requests (the admin app's terminals), which a graceful stop
+    /// waits for, at most [`Self::SESSIONS_WAIT`].
+    sessions: Option<TaskTracker>,
 }
 
 impl WebServer {
+    /// How long a graceful stop waits for the terminals to end their execs and write their
+    /// events; one still running then is left to the next start's sweep.
+    const SESSIONS_WAIT: Duration = Duration::from_secs(15);
+
     /// Serves `router` as `what` on a 0600 Unix socket at `path`, replacing a stale socket
     /// (never a live one), in a background task until `token` is cancelled.
     pub async fn unix(
@@ -608,6 +643,7 @@ impl WebServer {
             task: Some(task),
             socket: Some(path.to_owned()),
             token,
+            sessions: None,
         })
     }
 
@@ -627,6 +663,16 @@ impl WebServer {
         }
         let result = task.await;
         self.task = None;
+        if let Some(sessions) = self.sessions.take() {
+            sessions.close();
+            if graceful
+                && tokio::time::timeout(Self::SESSIONS_WAIT, sessions.wait())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(what = self.what, "open sessions did not end in time");
+            }
+        }
         if let Some(path) = self.socket.take() {
             AppSocket::remove(&path);
         }

@@ -185,6 +185,9 @@
       {%- endfor %}
     </div>
     <p class="muted">Services left empty keep the digest they run.</p>
+    {%- if let Some(note) = deploy_terminals %}
+    <p class="muted deploy-terminals" role="note">Deploying a service ends its open terminals: {{ note }}</p>
+    {%- endif %}
     <button type="submit" class="primary">{{ crate::web::Icon::Deploy }}Deploy</button>
   </form>
   <div id="deploy-result" class="card-result" aria-live="polite"></div>

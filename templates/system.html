@@ -48,6 +48,36 @@
   </section>
 </div>
 
+<section class="card" id="terminals" aria-labelledby="terminals-title">
+  <header class="card-head">
+    <h2 id="terminals-title">Terminals <span class="card-count">· {{ terminals.len() }} of {{ max_terminals }}</span></h2>
+    <span class="card-note">open sessions in containers, across every stack</span>
+  </header>
+  {%- if terminals.is_empty() %}
+  <p class="card-body">No terminal is open.</p>
+  {%- else %}
+  <div class="table-scroll"><table class="list terminals">
+    <thead>
+      <tr><th scope="col">Container</th><th scope="col">User</th><th scope="col">Command</th><th scope="col">By</th><th scope="col">Open for</th><th scope="col"><span class="visually-hidden">End</span></th></tr>
+    </thead>
+    <tbody>
+      {%- for terminal in terminals %}
+      <tr>
+        <td><span class="mono">{{ terminal.place }}</span>{% if let Some(session) = terminal.session %} <code class="muted">{{ session }}</code>{% else %} <span class="muted">starting</span>{% endif %}</td>
+        <td class="mono nowrap">{% if let Some(user) = terminal.user %}{{ user }}{% else %}<span class="muted">default</span>{% endif %}</td>
+        <td><code class="wrap">{{ terminal.command }}</code></td>
+        <td class="nowrap">{{ terminal.by }}</td>
+        <td class="nowrap">{{ terminal.open_for }}</td>
+        <td><form class="inline-form" hx-post="/system/terminals/{{ terminal.id }}/end" hx-target="#terminals-result"><button type="submit" class="ghost">End</button></form></td>
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table></div>
+  {%- endif %}
+  <div id="terminals-result" class="card-result" aria-live="polite"></div>
+  <p class="card-foot">Ending one sends its processes <code>SIGHUP</code> from inside the container. At most {{ max_terminals }} are open at once; nothing typed or shown is recorded.</p>
+</section>
+
 <section class="card host-card" aria-labelledby="host-title">
   <div class="card-head"><h2 id="host-title">Host</h2></div>
   <dl class="host-facts">

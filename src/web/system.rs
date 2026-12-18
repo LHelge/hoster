@@ -31,6 +31,7 @@ use self::host::Fact;
 use super::auth::Session;
 use super::pages::{Layout, Page, Section, Shell};
 use super::stacks::Outcome;
+use super::terminals::{OpenTerminal, Terminals};
 use super::ui::Uptime;
 use crate::installation::Version;
 use crate::orchestrator::Operator;
@@ -163,7 +164,11 @@ impl System {
     }
 
     /// `GET /system`.
-    pub async fn page(Extension(system): Extension<System>, shell: Shell) -> Response {
+    pub async fn page(
+        Extension(system): Extension<System>,
+        Extension(terminals): Extension<Terminals>,
+        shell: Shell,
+    ) -> Response {
         let info = system.updater().running();
         let (installed, problem) = match system.updater().installed() {
             Ok(installed) => (installed, None),
@@ -192,6 +197,8 @@ impl System {
                 Some(logs) => Some(LogCard::new(logs.read().await, SystemTime::now())),
                 None => None,
             },
+            terminals: terminals.open_sessions(),
+            max_terminals: Terminals::MAX_SESSIONS,
         })
         .into_response()
     }
@@ -365,6 +372,9 @@ pub struct SystemPage {
     problem: Option<String>,
     host: Vec<Fact>,
     logs: Option<LogCard>,
+    /// The open terminals (ADR-0076 §6), each with an End button.
+    terminals: Vec<OpenTerminal>,
+    max_terminals: usize,
 }
 
 impl SystemPage {

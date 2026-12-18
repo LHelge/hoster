@@ -43,6 +43,7 @@ use crate::stats::Elapsed;
 use crate::store::{Deployment, DeploymentEvent, DeploymentId, DeploymentState};
 use crate::web::auth::{Auth, Session};
 use crate::web::pages::{Layout, Page, Section, Shell};
+use crate::web::terminals::Terminals;
 use crate::web::ui::{Pill, Tone};
 
 impl Stacks {
@@ -52,6 +53,7 @@ impl Stacks {
     /// `GET /stacks/{name}/deployments`: the stack's newest deployments.
     pub async fn history(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         shell: Shell,
         Path(name): Path<String>,
     ) -> Response {
@@ -70,13 +72,14 @@ impl Stacks {
             .iter()
             .find(|d| d.state.is_redeployable())
             .map(|d| d.id);
+        let ending = terminals.redeploy_note(&name);
         Page(HistoryPage {
             layout,
-            header: stacks.header(&status, Tab::Deployments).await,
+            header: stacks.header(&status, Tab::Deployments, &terminals).await,
             limit: Self::HISTORY,
             deployments: deployments
                 .iter()
-                .map(|d| HistoryRow::new(d, latest_live, now))
+                .map(|d| HistoryRow::new(d, latest_live, ending.as_deref(), now))
                 .collect(),
         })
         .into_response()
@@ -85,11 +88,12 @@ impl Stacks {
     /// `GET /stacks/{name}/deployments/{id}`: one deployment, followed until it ends.
     pub async fn deployment_page(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         shell: Shell,
         Path((name, id)): Path<(String, String)>,
     ) -> Response {
         let layout = shell.layout(Section::Stacks);
-        let deployment = match stacks.lookup(&name, &id).await {
+        let deployment = match stacks.lookup(&name, &id, &terminals).await {
             Ok(deployment) => deployment,
             Err(outcome) => return outcome.page(layout),
         };
@@ -104,7 +108,7 @@ impl Stacks {
         let header = match status {
             Some(status) => Some(
                 stacks
-                    .header(&status, Tab::Deployments)
+                    .header(&status, Tab::Deployments, &terminals)
                     .await
                     .at_deployment(&deployment.id),
             ),
@@ -122,9 +126,10 @@ impl Stacks {
     /// one the page's live stream sends.
     pub async fn deployment_status(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Path((name, id)): Path<(String, String)>,
     ) -> Response {
-        match stacks.lookup(&name, &id).await {
+        match stacks.lookup(&name, &id, &terminals).await {
             Ok(deployment) => Page(DeploymentStatus { deployment }).into_response(),
             Err(outcome) => outcome.into_response(),
         }
@@ -177,6 +182,7 @@ impl Stacks {
     pub async fn deployment_events(
         State(auth): State<Arc<Auth>>,
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Extension(session): Extension<Session>,
         Path((name, id)): Path<(String, String)>,
     ) -> Response {
@@ -199,6 +205,7 @@ impl Stacks {
         };
         let progress = DeploymentEvents {
             stacks,
+            terminals,
             stack: name,
             id,
         };
@@ -209,17 +216,24 @@ impl Stacks {
 
     /// Deployment `id` of `stack` (as the URL spells it) as its page shows it; an id that is
     /// not a number is a 404.
-    async fn lookup(&self, stack: &str, id: &str) -> Result<DeploymentView, Outcome> {
+    async fn lookup(
+        &self,
+        stack: &str,
+        id: &str,
+        terminals: &Terminals,
+    ) -> Result<DeploymentView, Outcome> {
         let id = DeploymentView::parse_id(id)?;
-        Ok(self.view(stack, id).await?)
+        Ok(self.view(stack, id, terminals).await?)
     }
 
     /// Deployment `id` of `stack` as its page shows it, with the stack's latest deployment that
-    /// went live looked up, so its redeploy button says whether it rolls back.
+    /// went live looked up, so its redeploy button says whether it rolls back, and its confirm
+    /// what the redeploy may do to the open `terminals` (ADR-0076 §5).
     async fn view(
         &self,
         stack: &str,
         id: DeploymentId,
+        terminals: &Terminals,
     ) -> Result<DeploymentView, OrchestratorError> {
         let (deployment, events) = self.0.deployment(stack, id).await?;
         let latest_live = if deployment.state.is_redeployable() {
@@ -239,6 +253,7 @@ impl Stacks {
             &deployment,
             &events,
             latest_live,
+            terminals.redeploy_note(stack).as_deref(),
             SystemTime::now(),
         ))
     }
@@ -247,6 +262,7 @@ impl Stacks {
 /// One deployment's progress as SSE events.
 struct DeploymentEvents {
     stacks: Stacks,
+    terminals: Terminals,
     stack: String,
     id: DeploymentId,
 }
@@ -314,7 +330,11 @@ impl DeploymentEvents {
 
     /// The status partial as it is now, and whether to keep following.
     async fn update(self, events: broadcast::Receiver<UiEvent>, open: bool) -> (Event, Next) {
-        let (html, finished) = match self.stacks.view(&self.stack, self.id).await {
+        let (html, finished) = match self
+            .stacks
+            .view(&self.stack, self.id, &self.terminals)
+            .await
+        {
             Ok(deployment) => {
                 let finished = deployment.finished;
                 (DeploymentStatus { deployment }.render(), finished)
@@ -464,14 +484,19 @@ pub(super) struct Redeploy {
 
 impl Redeploy {
     /// The button of `deployment`, if it went live; `latest_live` is the stack's newest
-    /// deployment that did.
-    fn of(deployment: &Deployment, latest_live: Option<DeploymentId>) -> Option<Self> {
+    /// deployment that did, and `ending` what redeploying may do to open terminals
+    /// (ADR-0076 §5), added to the confirm.
+    fn of(
+        deployment: &Deployment,
+        latest_live: Option<DeploymentId>,
+        ending: Option<&str>,
+    ) -> Option<Self> {
         if !deployment.state.is_redeployable() {
             return None;
         }
         let id = deployment.id;
         let rollback = latest_live.is_some_and(|latest| latest != id);
-        let confirm = if rollback {
+        let mut confirm = if rollback {
             format!(
                 "Roll back to deployment {id}? Its digests and stack revision become the running ones again."
             )
@@ -480,6 +505,9 @@ impl Redeploy {
                 "Redeploy deployment {id}? Its digests and stack revision become the running ones again."
             )
         };
+        if let Some(ending) = ending {
+            confirm = format!("{confirm} {ending}");
+        }
         Some(Redeploy {
             url: format!(
                 "{}/redeploy",
@@ -546,7 +574,12 @@ struct HistoryRow {
 }
 
 impl HistoryRow {
-    fn new(deployment: &Deployment, latest_live: Option<DeploymentId>, now: SystemTime) -> Self {
+    fn new(
+        deployment: &Deployment,
+        latest_live: Option<DeploymentId>,
+        ending: Option<&str>,
+        now: SystemTime,
+    ) -> Self {
         let status = Status::from(deployment);
         Self {
             id: deployment.id.to_string(),
@@ -573,7 +606,7 @@ impl HistoryRow {
                 .error
                 .clone()
                 .filter(|_| status != Status::Cancelled),
-            redeploy: Redeploy::of(deployment, latest_live),
+            redeploy: Redeploy::of(deployment, latest_live, ending),
         }
     }
 }
@@ -622,6 +655,7 @@ impl DeploymentView {
         deployment: &Deployment,
         events: &[DeploymentEvent],
         latest_live: Option<DeploymentId>,
+        ending: Option<&str>,
         now: SystemTime,
     ) -> Self {
         let status = Status::from(deployment);
@@ -663,7 +697,7 @@ impl DeploymentView {
             finished_at: deployment.finished_at.map(|t| When(t).to_string()),
             finished: deployment.state.is_terminal(),
             cancellable: deployment.state.is_cancellable(),
-            redeploy: Redeploy::of(deployment, latest_live),
+            redeploy: Redeploy::of(deployment, latest_live, ending),
             duration: Elapsed(deployment.duration()).to_string(),
             url,
         }

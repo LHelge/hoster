@@ -817,7 +817,6 @@ impl fmt::Display for TerminalCloseReason {
 /// the service's stack and link to its page. They record who, where, the command (redacted)
 /// and how it ended, never anything typed or shown, and the notifier mails none of them.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code, reason = "written by the terminal manager (nqr.sa)")]
 pub struct TerminalEvents<'a> {
     generation: &'a ServiceGeneration,
     /// The session's short id, which ties its two events together.
@@ -825,7 +824,6 @@ pub struct TerminalEvents<'a> {
     by: Option<&'a Operator>,
 }
 
-#[allow(dead_code, reason = "written by the terminal manager (nqr.sa)")]
 impl<'a> TerminalEvents<'a> {
     /// The events of the session `session` (its short id) in a container of `generation`,
     /// opened by `by`. The startup sweep's sessions have no `by`: only the lost session knew it.

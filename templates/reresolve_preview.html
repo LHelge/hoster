@@ -16,6 +16,9 @@
   <form class="plan-confirm" hx-post="{{ confirm_url }}" hx-target="#reresolve-result">
     <input type="hidden" name="revision" value="{{ revision }}">
     <p class="plan-hint">Applies the stack file of revision {{ revision }} again, pinned to the new digests, as a new revision. Tags are resolved again when you confirm.</p>
+    {%- if let Some(note) = terminals %}
+    <p class="plan-hint plan-terminals" role="note">{{ note }}</p>
+    {%- endif %}
     <button class="primary" type="submit">{{ crate::web::Icon::Apply }}{% if changed.is_empty() %}Apply{% else %}Apply and redeploy {{ changed.len() }} service{% if changed.len() != 1 %}s{% endif %}{% endif %}</button>
   </form>
   {%- else %}
