@@ -25,6 +25,7 @@ mod logs;
 mod notifications;
 mod secrets;
 mod sessions;
+mod stopped;
 mod traffic;
 mod types;
 mod updates;
@@ -60,6 +61,7 @@ pub use logs::{
 pub use notifications::{
     DeliveryOutcome, LastDelivery, NotificationSettings, NotifiedProblem, NotifierStep, ProblemKey,
 };
+pub use stopped::StoppedService;
 pub use traffic::{Resolution, TrafficBucket, TrafficCounts, TrafficSeries};
 #[allow(
     unused_imports,
@@ -127,6 +129,8 @@ pub enum StoreError {
     },
     #[error("stack {0:?} does not exist")]
     UnknownStack(String),
+    #[error("service {service:?} of stack {stack:?} has not been deployed")]
+    NotDeployed { stack: String, service: String },
     #[error("deployment {0} does not exist")]
     UnknownDeployment(DeploymentId),
     #[error("port {0} is already allocated")]

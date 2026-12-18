@@ -36,8 +36,8 @@ pub(in crate::web) enum EventGroup {
     Deploys,
     Containers,
     Certificates,
-    /// Operator actions (terminals and file transfers included) and hoster's own (started,
-    /// updated, rolled back, a mail not delivered).
+    /// Operator actions (terminals, file transfers and service controls included) and hoster's own
+    /// (started, updated, rolled back, a mail not delivered).
     Operator,
 }
 
@@ -97,7 +97,13 @@ impl From<EventKind> for EventGroup {
             | K::TerminalOpened
             | K::TerminalClosed
             | K::FileDownloaded
-            | K::FileUploaded => Self::Operator,
+            | K::FileUploaded
+            | K::ServiceStopped
+            | K::ServiceStarted
+            | K::ServiceRestarted
+            | K::VolumeDeleted
+            // The reminder is in the group of the stop it reminds of (ADR-0077 §6).
+            | K::ServiceStillStopped => Self::Operator,
         }
     }
 }
@@ -444,6 +450,11 @@ mod tests {
             EventKind::TerminalClosed,
             EventKind::FileDownloaded,
             EventKind::FileUploaded,
+            EventKind::ServiceStopped,
+            EventKind::ServiceStarted,
+            EventKind::ServiceRestarted,
+            EventKind::ServiceStillStopped,
+            EventKind::VolumeDeleted,
         ] {
             assert_eq!(EventGroup::from(kind), EventGroup::Operator, "{kind}");
         }

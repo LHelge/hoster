@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE stopped_services SET reminded_at = ?\n             WHERE stopped_at < ? AND reminded_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0ba97a69afd4faa611caf7bf5ebe2baf9d5ad24de096ca8a0236d42110fb0a36"
+}

@@ -966,11 +966,21 @@ place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhoo
 `Orchestrator` and on `Acting` (`orchestrator.by(&operator)`) so the event names the operator.
 
 - **The stopped mark.** One row per stopped (stack, service) in its own `STRICT` table of
-  `hoster.db`, cascading from `stacks`: `stopped_at` (ms since the epoch), the operator's login,
-  and a nullable `reminded_at` for the 24 h reminder (§11). It is not a column of `services`,
-  because the commit point rewrites the pointer rows (§5.1) and must leave the mark and its
-  `stopped_at` alone. Start deletes the row. A commit that removes the service from the stack
-  drops its row in the same transaction, and removing the stack drops all of them.
+  `hoster.db`, `stopped_services`: `stopped_at` (ms since the epoch), the operator's login
+  (`NULL` for an action without one), and a nullable `reminded_at` for the 24 h reminder (§11).
+  It is not a column of `services`, because the commit point rewrites the pointer rows (§5.1) and
+  must leave the mark and its `stopped_at` alone. Its foreign key is the service's pointer row
+  (`ON DELETE CASCADE`, and the pointer cascades from `stacks`): only a deployed service can be
+  marked (`StoreError::NotDeployed`), the commit's upsert of the pointer keeps the mark, and a
+  commit that removes the service from the stack drops it in the same transaction, as does
+  removing the stack. Start deletes the row. The store's API (`src/store/stopped.rs`):
+  `mark_stopped_recorded` (a set of services with one `stopped_at` and the `service_stopped`
+  event, in one transaction; an already marked service keeps its mark), `clear_stopped_recorded`
+  (one mark and the `service_started` event), `stopped_services(stack)`, and for the reminder
+  `stopped_reminders_due(before)`, `remind_stopped_recorded(mark, event)` and
+  `skip_stopped_reminders(before)`. The down migration drops the table, so after a downgrade the
+  older release starts the stopped services again, and deletes the events of the new kinds,
+  which it cannot read.
 - **The slot.** Each action holds the stack's slot as a reconcile pass does (`Slot::reconciling`),
   so a deployment and the reconciler never touch the same containers at once (ADR-0077 §5). It is
   refused with the stack-busy error while a deployment of the stack is active, and with the
@@ -1454,12 +1464,15 @@ same card on each stack's overview, and the Events page at `/activity`.
   the stop marked, the dependents included, in a form the notifier reads without parsing the
   message), `service_started` and `service_restarted` (info, `warning` when the check did not
   pass; each with the outcome), and `volume_deleted` (warning; the volume's podman name). They are
-  in the Events page's `operator` group. The **notifier** writes `service_still_stopped`
-  (warning), the 24 h reminder below, in the same group as the stop it reminds of.
+  in the Events page's `operator` group. The `service_stopped` meta line starts
+  `stopped db, api, worker`, the service the operator stopped first, and `EventTopic::stopped`
+  reads it back. The **notifier** writes `service_still_stopped` (warning, built by
+  `StoppedEvents::still_stopped` from the mark), the 24 h reminder below, in the same group as
+  the stop it reminds of.
 - **The stopped reminder (ADR-0077 §6).** On its usual wake-ups (the `ui_events` nudge and the
   one-minute timer, ADR-0058 §6) the notifier asks the store for marks stopped more than 24 hours
   ago with no `reminded_at`. For each, one transaction writes a `service_still_stopped` event
-  ("shop: api has been stopped for 24 hours (stopped by `lhelge`)") and sets `reminded_at`; the
+  ("shop: api has been stopped for 24 hours (stopped by @lhelge)") and sets `reminded_at`; the
   notifier then mails that event as any other, so the 20-mails-an-hour cap and §9's retry and
   `NotificationFailed` apply, and a delivery that fails for good, or falls beyond the cap, is
   not tried again. A reminded mark is never due again; Start deletes the mark, which cancels a

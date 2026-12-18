@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT stack, service, stopped_at AS \"stopped_at: Timestamp\", stopped_by,\n                      reminded_at AS \"reminded_at: Timestamp\"\n               FROM stopped_services WHERE stack = ? ORDER BY service",
+  "describe": {
+    "columns": [
+      {
+        "name": "stack",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "stopped_services",
+            "name": "stack"
+          }
+        }
+      },
+      {
+        "name": "service",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "stopped_services",
+            "name": "service"
+          }
+        }
+      },
+      {
+        "name": "stopped_at: Timestamp",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "stopped_services",
+            "name": "stopped_at"
+          }
+        }
+      },
+      {
+        "name": "stopped_by",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "stopped_services",
+            "name": "stopped_by"
+          }
+        }
+      },
+      {
+        "name": "reminded_at: Timestamp",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "stopped_services",
+            "name": "reminded_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "ac88807e3393b4b9cf8c549c9af44950261ca2b29060ad6d002b568a0f229427"
+}

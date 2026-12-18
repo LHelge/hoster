@@ -2120,6 +2120,10 @@ mod migrations {
         INSERT INTO traffic_minutes VALUES (60000, 'notes.example.com', '/', 'notes', 'api',
             0, 0, 5, 0, 0, 1, 1, x'01');
         INSERT INTO traffic_hours VALUES (0, '', '', '', '', 1, 0, 0, 0, 0, 0, 0, x'01');
+        INSERT INTO stopped_services VALUES ('notes', 'api', 1, 'me', NULL);
+        INSERT INTO events (at, kind, severity, stack, subject, message, meta)
+            VALUES (3, 'service_stopped', 'info', 'notes', '/stacks/notes', 'stopped', NULL),
+                   (4, 'volume_deleted', 'warning', 'notes', '/stacks/notes', 'gone', NULL);
     ";
 
     #[tokio::test]
@@ -2163,6 +2167,18 @@ mod migrations {
                     .await
                     .unwrap();
                 assert_eq!((stacks, deployments), (2, 2), "after undo to {previous}");
+            }
+            if (10..14).contains(&previous) {
+                // The kinds of the stopped services (ADR-0077) go with their migration.
+                let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM events ORDER BY id")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    kinds,
+                    ["deploy_succeeded", "notification_failed"],
+                    "after undo to {previous}"
+                );
             }
             if (8..10).contains(&previous) {
                 // The older release cannot decode a kind added after it; only those rows go.
@@ -2480,4 +2496,468 @@ async fn the_deploy_log_lists_a_stacks_events_in_time_order_across_deployments()
             .entries
             .is_empty()
     );
+}
+
+/// The stopped marks (ADR-0077 §1, §6).
+mod stopped {
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    fn stop_event(stack: &str) -> NewEvent {
+        event(EventKind::ServiceStopped, Severity::Info, Some(stack))
+    }
+
+    fn names(services: &[&str]) -> Vec<String> {
+        services.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `shop` with `db`, `api` and `worker` deployed.
+    async fn shop() -> (TempDir, Store) {
+        let (dir, store) = open().await;
+        store.add_revision("shop", "x").await.unwrap();
+        let d = deployment(&store, "shop").await;
+        store
+            .commit(
+                d.id,
+                &[
+                    pointer("db", 1, None),
+                    pointer("api", 1, Some(20000)),
+                    pointer("worker", 1, None),
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
+        (dir, store)
+    }
+
+    /// The kinds of the recorded events, in the order they were recorded.
+    async fn kinds(store: &Store) -> Vec<EventKind> {
+        let events = store.events_after(EventId::from(0), 100).await.unwrap();
+        events.iter().map(|e| e.kind).collect()
+    }
+
+    #[tokio::test]
+    async fn marks_are_set_read_kept_on_a_second_stop_and_cleared() {
+        let (_dir, store) = shop().await;
+        let t0 = Timestamp::from_millis(1_000);
+        let recorded = store
+            .mark_stopped_at(
+                "shop",
+                &names(&["db", "api"]),
+                Some("octocat"),
+                &stop_event("shop"),
+                t0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded.kind, EventKind::ServiceStopped);
+        assert_eq!(recorded.at, t0);
+        let marks = store.stopped_services("shop").await.unwrap();
+        assert_eq!(
+            marks,
+            [
+                StoppedService {
+                    stack: "shop".into(),
+                    service: "api".into(),
+                    stopped_at: t0,
+                    stopped_by: Some("octocat".into()),
+                    reminded_at: None,
+                },
+                StoppedService {
+                    stack: "shop".into(),
+                    service: "db".into(),
+                    stopped_at: t0,
+                    stopped_by: Some("octocat".into()),
+                    reminded_at: None,
+                },
+            ]
+        );
+
+        // Marking again keeps the first stop, its operator and its reminder state.
+        store
+            .remind_stopped_recorded(
+                &marks[0],
+                &event(
+                    EventKind::ServiceStillStopped,
+                    Severity::Warning,
+                    Some("shop"),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let reminded = store.stopped_services("shop").await.unwrap()[0].reminded_at;
+        assert!(reminded.is_some());
+        store
+            .mark_stopped_at(
+                "shop",
+                &names(&["api", "worker"]),
+                None,
+                &stop_event("shop"),
+                t0 + DAY,
+            )
+            .await
+            .unwrap();
+        let marks = store.stopped_services("shop").await.unwrap();
+        assert_eq!(marks.len(), 3);
+        assert_eq!(
+            (marks[0].stopped_at, marks[0].stopped_by.as_deref()),
+            (t0, Some("octocat"))
+        );
+        assert_eq!(marks[0].reminded_at, reminded);
+        assert_eq!(
+            (marks[2].service.as_str(), marks[2].stopped_at),
+            ("worker", t0 + DAY)
+        );
+        assert_eq!(marks[2].stopped_by, None);
+
+        // Clearing deletes one mark with its event; clearing it again records nothing.
+        let started = event(EventKind::ServiceStarted, Severity::Info, Some("shop"));
+        let cleared = store
+            .clear_stopped_recorded("shop", "api", &started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.kind, EventKind::ServiceStarted);
+        assert!(
+            store
+                .clear_stopped_recorded("shop", "api", &started)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let left: Vec<_> = store
+            .stopped_services("shop")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.service)
+            .collect();
+        assert_eq!(left, ["db", "worker"]);
+        assert!(store.stopped_services("other").await.unwrap().is_empty());
+        assert_eq!(
+            kinds(&store).await,
+            [
+                EventKind::ServiceStopped,
+                EventKind::ServiceStillStopped,
+                EventKind::ServiceStopped,
+                EventKind::ServiceStarted,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn marks_survive_reopening_the_store() {
+        let (dir, store) = shop().await;
+        store
+            .mark_stopped_recorded(
+                "shop",
+                &names(&["db"]),
+                Some("octocat"),
+                &stop_event("shop"),
+            )
+            .await
+            .unwrap();
+        let before = store.stopped_services("shop").await.unwrap();
+        store.close().await;
+        let store = Store::open(&dir.path().join("state")).await.unwrap();
+        assert_eq!(store.stopped_services("shop").await.unwrap(), before);
+        assert_eq!(before.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_never_deployed_service_is_not_marked_and_nothing_is_recorded() {
+        let (_dir, store) = shop().await;
+        let err = store
+            .mark_stopped_recorded("shop", &names(&["db", "cache"]), None, &stop_event("shop"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::NotDeployed { stack, service } if stack == "shop" && service == "cache"
+        ));
+        // The mark of `db`, written before `cache` failed, went with the transaction.
+        assert!(store.stopped_services("shop").await.unwrap().is_empty());
+        assert!(kinds(&store).await.is_empty());
+        assert!(matches!(
+            store
+                .mark_stopped_recorded("ghost", &names(&["db"]), None, &stop_event("ghost"))
+                .await
+                .unwrap_err(),
+            StoreError::NotDeployed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_commit_keeps_the_marks_and_drops_those_of_removed_services() {
+        let (_dir, store) = shop().await;
+        let t0 = Timestamp::from_millis(1_000);
+        store
+            .mark_stopped_at(
+                "shop",
+                &names(&["db", "api", "worker"]),
+                Some("octocat"),
+                &stop_event("shop"),
+                t0,
+            )
+            .await
+            .unwrap();
+        // A deployment while stopped replaces `db`'s and `api`'s pointers and removes `worker`.
+        let d = deployment(&store, "shop").await;
+        store
+            .commit_recorded(
+                d.id,
+                &[pointer("db", 2, None), pointer("api", 2, Some(20001))],
+                &names(&["worker"]),
+                &event(EventKind::DeploySucceeded, Severity::Success, Some("shop")),
+            )
+            .await
+            .unwrap();
+        let marks = store.stopped_services("shop").await.unwrap();
+        let kept: Vec<_> = marks
+            .iter()
+            .map(|m| (m.service.as_str(), m.stopped_at, m.stopped_by.as_deref()))
+            .collect();
+        assert_eq!(
+            kept,
+            [("api", t0, Some("octocat")), ("db", t0, Some("octocat"))]
+        );
+        // The pointers moved on underneath.
+        let generations: Vec<_> = store
+            .services("shop")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.service, p.generation))
+            .collect();
+        assert_eq!(generations, [("api".into(), 2), ("db".into(), 2)]);
+        // A service added again later starts as new.
+        let again = deployment(&store, "shop").await;
+        store
+            .commit(again.id, &[pointer("worker", 3, None)], &[])
+            .await
+            .unwrap();
+        assert_eq!(store.stopped_services("shop").await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn removing_the_stack_drops_every_mark() {
+        let (_dir, store) = shop().await;
+        store
+            .mark_stopped_recorded("shop", &names(&["db", "api"]), None, &stop_event("shop"))
+            .await
+            .unwrap();
+        assert!(store.remove_stack("shop").await.unwrap());
+        assert!(store.stopped_services("shop").await.unwrap().is_empty());
+        assert!(
+            store
+                .stopped_reminders_due(Timestamp::now() + DAY)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn reminders_are_due_once_24_hours_after_each_stop() {
+        let (_dir, store) = shop().await;
+        let t0 = Timestamp::now() - 3 * DAY;
+        store
+            .mark_stopped_at(
+                "shop",
+                &names(&["db"]),
+                Some("octocat"),
+                &stop_event("shop"),
+                t0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_stopped_at(
+                "shop",
+                &names(&["api"]),
+                None,
+                &stop_event("shop"),
+                t0 + Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        // The cut-off is exclusive: only marks stopped before it are due, oldest first.
+        assert!(store.stopped_reminders_due(t0).await.unwrap().is_empty());
+        let due = store
+            .stopped_reminders_due(t0 + Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        let due = store.stopped_reminders_due(t0 + DAY).await.unwrap();
+        let services: Vec<_> = due.iter().map(|m| m.service.as_str()).collect();
+        assert_eq!(services, ["db", "api"]);
+
+        // Reminding sets `reminded_at` and records the event together, once.
+        let reminder = event(
+            EventKind::ServiceStillStopped,
+            Severity::Warning,
+            Some("shop"),
+        );
+        let recorded = store
+            .remind_stopped_recorded(&due[0], &reminder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.kind, EventKind::ServiceStillStopped);
+        let reminded_at = store.stopped_services("shop").await.unwrap()[1].reminded_at;
+        assert_eq!(reminded_at, Some(recorded.at));
+        assert!(
+            store
+                .remind_stopped_recorded(&due[0], &reminder)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let due_now = store.stopped_reminders_due(Timestamp::now()).await.unwrap();
+        assert_eq!(due_now.len(), 1);
+        assert_eq!(due_now[0].service, "api");
+
+        // Start, then a new stop: due again only 24 hours after the new stop, and the stale
+        // mark the notifier still holds is not reminded.
+        let started = event(EventKind::ServiceStarted, Severity::Info, Some("shop"));
+        store
+            .clear_stopped_recorded("shop", "db", &started)
+            .await
+            .unwrap()
+            .unwrap();
+        let t1 = Timestamp::now() - Duration::from_secs(60);
+        store
+            .mark_stopped_at("shop", &names(&["db"]), None, &stop_event("shop"), t1)
+            .await
+            .unwrap();
+        let stale = StoppedService {
+            reminded_at: None,
+            ..due[0].clone()
+        };
+        assert!(
+            store
+                .remind_stopped_recorded(&stale, &reminder)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // The notifier asks at `now` for the marks stopped before `now - 24 h`: at exactly
+        // 24 hours after the new stop it is not due yet, a moment later it is.
+        let at = |now: Timestamp| now - DAY;
+        assert!(
+            !store
+                .stopped_reminders_due(at(t1 + DAY))
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.service == "db")
+        );
+        let due_later = store
+            .stopped_reminders_due(at(t1 + DAY + Duration::from_millis(1)))
+            .await
+            .unwrap();
+        assert!(
+            due_later
+                .iter()
+                .any(|m| m.service == "db" && m.stopped_at == t1)
+        );
+        assert_eq!(
+            kinds(&store).await,
+            [
+                EventKind::ServiceStopped,
+                EventKind::ServiceStopped,
+                EventKind::ServiceStillStopped,
+                EventKind::ServiceStarted,
+                EventKind::ServiceStopped,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reminder_whose_event_fails_is_not_marked() {
+        let (_dir, store) = shop().await;
+        let t0 = Timestamp::now() - 2 * DAY;
+        store
+            .mark_stopped_at("shop", &names(&["db"]), None, &stop_event("shop"), t0)
+            .await
+            .unwrap();
+        let due = store.stopped_reminders_due(t0 + DAY).await.unwrap();
+        // An event the table refuses fails the whole step.
+        sqlx::query(
+            "CREATE TRIGGER no_reminders BEFORE INSERT ON events
+             WHEN NEW.kind = 'service_still_stopped'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let reminder = event(
+            EventKind::ServiceStillStopped,
+            Severity::Warning,
+            Some("shop"),
+        );
+        assert!(
+            store
+                .remind_stopped_recorded(&due[0], &reminder)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.stopped_reminders_due(t0 + DAY).await.unwrap(), due);
+        // Likewise a stop whose event fails marks nothing.
+        sqlx::query(
+            "CREATE TRIGGER no_stops BEFORE INSERT ON events
+             WHEN NEW.kind = 'service_stopped'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert!(
+            store
+                .mark_stopped_recorded("shop", &names(&["api"]), None, &stop_event("shop"))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.stopped_services("shop").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn skipping_marks_old_reminders_without_an_event() {
+        let (_dir, store) = shop().await;
+        let now = Timestamp::now();
+        store
+            .mark_stopped_at(
+                "shop",
+                &names(&["db"]),
+                None,
+                &stop_event("shop"),
+                now - 2 * DAY,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_stopped_at("shop", &names(&["api"]), None, &stop_event("shop"), now)
+            .await
+            .unwrap();
+        assert_eq!(store.skip_stopped_reminders(now - DAY).await.unwrap(), 1);
+        assert_eq!(store.skip_stopped_reminders(now - DAY).await.unwrap(), 0);
+        assert!(
+            store
+                .stopped_reminders_due(now - DAY)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The recent one is still due in its own time.
+        let later = store.stopped_reminders_due(now + DAY).await.unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].service, "api");
+        assert_eq!(
+            kinds(&store).await,
+            [EventKind::ServiceStopped, EventKind::ServiceStopped]
+        );
+    }
 }

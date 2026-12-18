@@ -19,7 +19,7 @@ use crate::stack::Name;
 use crate::store::{
     Candidate, Deployment, DeploymentId, DeploymentSource, DeploymentState, Event, EventKind,
     EventPage, EventQuery, ImageCheck, NewEvent, Severity, ShortDigest, ShortSha, StackRevision,
-    Store, StoreError, Timestamp, UpdateKind,
+    StoppedService, Store, StoreError, Timestamp, UpdateKind,
 };
 
 /// Records events in the store and announces them on `ui_events`. Cheap to clone; every
@@ -541,6 +541,84 @@ impl<'a> OperatorEvents<'a> {
         })
     }
 
+    /// `service` was stopped until Start, and with it `dependents`, the services that depend
+    /// on it and were not stopped yet (ADR-0077 §1, §2). The meta line lists every service the
+    /// stop marked, `service` first, in the form [`EventTopic::stopped`] reads back.
+    #[allow(dead_code, reason = "written by the Stop of xfj.9v")]
+    pub(super) fn service_stopped(&self, service: &str, dependents: &[String]) -> NewEvent {
+        let message = match dependents {
+            [] => format!("Stopped {service} of {}", self.stack),
+            dependents => format!(
+                "Stopped {service} of {} and its dependents {}",
+                self.stack,
+                dependents.join(", ")
+            ),
+        };
+        let stopped = [service]
+            .into_iter()
+            .chain(dependents.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.event(EventKind::ServiceStopped, Severity::Info, message)
+            .subject(self.page())
+            .meta(self.meta([format!("{STOPPED_PREFIX}{stopped}")]))
+    }
+
+    /// The stopped `service` was started (ADR-0077 §3); `failed` is why its check did not pass
+    /// within `start_period`, `None` when it passed. A failed check is a warning.
+    #[allow(dead_code, reason = "written by the Start of xfj.9v")]
+    pub(super) fn service_started(&self, service: &str, failed: Option<&str>) -> NewEvent {
+        self.checked(EventKind::ServiceStarted, "Started", service, failed)
+    }
+
+    /// `service` was restarted in place (ADR-0077 §4); `failed` is why its check did not pass
+    /// within `start_period`, `None` when it passed. A failed check is a warning.
+    #[allow(dead_code, reason = "written by the Restart of xfj.yr")]
+    pub(super) fn service_restarted(&self, service: &str, failed: Option<&str>) -> NewEvent {
+        self.checked(EventKind::ServiceRestarted, "Restarted", service, failed)
+    }
+
+    fn checked(
+        &self,
+        kind: EventKind,
+        verb: &str,
+        service: &str,
+        failed: Option<&str>,
+    ) -> NewEvent {
+        let (severity, message, outcome) = match failed {
+            None => (
+                Severity::Info,
+                format!("{verb} {service} of {}; its check passed", self.stack),
+                "check passed",
+            ),
+            Some(reason) => (
+                Severity::Warning,
+                format!(
+                    "{verb} {service} of {}, but its check did not pass: {reason}",
+                    self.stack
+                ),
+                "check failed",
+            ),
+        };
+        self.event(kind, severity, message)
+            .subject(self.page())
+            .meta(self.meta([outcome.to_owned()]))
+    }
+
+    /// The kept volume `volume` (its podman name) of the stack was deleted on its own
+    /// (ADR-0077 §7). Deleting the kept volumes of a removed stack is
+    /// [`volumes_deleted`](Self::volumes_deleted).
+    #[allow(dead_code, reason = "written by the volume delete of xfj.ss")]
+    pub(super) fn volume_deleted(&self, volume: &str) -> NewEvent {
+        self.event(
+            EventKind::VolumeDeleted,
+            Severity::Warning,
+            format!("Deleted the volume {volume} of {}", self.stack),
+        )
+        .subject(self.page())
+        .meta(self.meta([format!("volume {volume}")]))
+    }
+
     /// The stack's secret `name` was set; `replaced` when it existed before. Never the value.
     pub(super) fn secret_set(&self, name: &str, replaced: bool) -> NewEvent {
         let verb = if replaced { "Replaced" } else { "Set" };
@@ -563,6 +641,11 @@ impl<'a> OperatorEvents<'a> {
 
     fn event(&self, kind: EventKind, severity: Severity, message: String) -> NewEvent {
         NewEvent::new(kind, severity, message).stack(self.stack)
+    }
+
+    /// The stack's page.
+    fn page(&self) -> String {
+        format!("/stacks/{}", self.stack)
     }
 
     /// The Events page filtered to the stack (the web layer's `EventsPage::url`): the one
@@ -718,6 +801,40 @@ impl NotificationEvents {
         NewEvent::new(kind, Severity::Info, message)
             .subject(Self::SUBJECT)
             .meta(format!("scope notifications{by}"))
+    }
+}
+
+/// How a `service_stopped` event's meta line starts: the services the stop marked follow.
+const STOPPED_PREFIX: &str = "stopped ";
+
+/// The reminder of a service still stopped 24 hours after its stop (ADR-0077 §6), which the
+/// notifier records with the mark's `reminded_at` and mails. A warning in the stack, linking to
+/// its page.
+#[derive(Debug, Clone, Copy)]
+pub struct StoppedEvents;
+
+impl StoppedEvents {
+    /// `mark` has been stopped for 24 hours: `shop: api has been stopped for 24 hours (stopped
+    /// by @lhelge)`.
+    #[allow(dead_code, reason = "recorded by the notifier's reminder of xfj.vv")]
+    pub fn still_stopped(mark: &StoppedService) -> NewEvent {
+        let by = mark.stopped_by.as_deref().map(Operator::from);
+        let message = format!(
+            "{}: {} has been stopped for 24 hours",
+            mark.stack, mark.service
+        );
+        let event = match &by {
+            Some(by) => NewEvent::new(
+                EventKind::ServiceStillStopped,
+                Severity::Warning,
+                format!("{message} (stopped by {by})"),
+            )
+            .meta(format!("by {by}")),
+            None => NewEvent::new(EventKind::ServiceStillStopped, Severity::Warning, message),
+        };
+        event
+            .stack(&mark.stack)
+            .subject(format!("/stacks/{}", mark.stack))
     }
 }
 
@@ -1067,6 +1184,23 @@ impl EventTopic {
         };
         word.filter(|word| !word.is_empty())
     }
+
+    /// The services a `service_stopped` event says the stop marked, the one the operator
+    /// stopped first and then its dependents, read from its meta line; empty for any other
+    /// event. Service names hold no `,`, space or `·`.
+    #[allow(dead_code, reason = "read by the notifier's silent close of xfj.vv")]
+    pub fn stopped(event: &Event) -> Vec<&str> {
+        if event.kind != EventKind::ServiceStopped {
+            return Vec::new();
+        }
+        event
+            .meta
+            .as_deref()
+            .and_then(|meta| meta.split(" · ").next())
+            .and_then(|first| first.strip_prefix(STOPPED_PREFIX))
+            .map(|services| services.split(", ").filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
 }
 
 /// Addresses as a comma-separated list, or "none".
@@ -1107,7 +1241,7 @@ mod tests {
 
     use super::*;
     use crate::secrets::SecretValue;
-    use crate::store::{EventKind, Severity};
+    use crate::store::{EventId, EventKind, Severity};
 
     async fn log() -> (TempDir, EventLog, broadcast::Receiver<UiEvent>) {
         let dir = TempDir::new().unwrap();
@@ -1659,5 +1793,117 @@ mod tests {
         ] {
             assert_eq!(FileSize(bytes).to_string(), text);
         }
+    }
+
+    fn recorded(event: NewEvent) -> Event {
+        Event {
+            id: EventId::from(1),
+            at: Timestamp::from_millis(0),
+            kind: event.kind,
+            severity: event.severity,
+            stack: event.stack,
+            subject: event.subject,
+            message: event.message,
+            meta: event.meta,
+        }
+    }
+
+    #[test]
+    fn a_stop_names_the_operator_and_lists_every_service_it_marked() {
+        let by = Operator::from("octocat");
+        let events = OperatorEvents::new("shop", Some(&by));
+        let stopped = events.service_stopped("db", &["api".into(), "worker".into()]);
+        assert_eq!(stopped.kind, EventKind::ServiceStopped);
+        assert_eq!(stopped.severity, Severity::Info);
+        assert_eq!(stopped.stack.as_deref(), Some("shop"));
+        assert_eq!(stopped.subject.as_deref(), Some("/stacks/shop"));
+        assert_eq!(
+            stopped.message,
+            "Stopped db of shop and its dependents api, worker"
+        );
+        assert_eq!(
+            stopped.meta.as_deref(),
+            Some("stopped db, api, worker · by @octocat")
+        );
+        assert_eq!(
+            EventTopic::stopped(&recorded(stopped)),
+            ["db", "api", "worker"]
+        );
+
+        let alone = OperatorEvents::new("shop", None).service_stopped("db", &[]);
+        assert_eq!(alone.message, "Stopped db of shop");
+        assert_eq!(alone.meta.as_deref(), Some("stopped db"));
+        assert_eq!(EventTopic::stopped(&recorded(alone)), ["db"]);
+        // Only a stop event lists stopped services.
+        let applied = NewEvent::new(EventKind::StackApplied, Severity::Info, "x")
+            .meta("stopped db · by @octocat");
+        assert!(EventTopic::stopped(&recorded(applied)).is_empty());
+    }
+
+    #[test]
+    fn start_and_restart_report_their_check_and_warn_when_it_did_not_pass() {
+        let by = Operator::from("octocat");
+        let events = OperatorEvents::new("shop", Some(&by));
+        let started = events.service_started("api", None);
+        assert_eq!(started.kind, EventKind::ServiceStarted);
+        assert_eq!(started.severity, Severity::Info);
+        assert_eq!(started.message, "Started api of shop; its check passed");
+        assert_eq!(started.meta.as_deref(), Some("check passed · by @octocat"));
+        assert_eq!(started.subject.as_deref(), Some("/stacks/shop"));
+        let restarted = events.service_restarted("api", Some("exit 1 from pg_isready"));
+        assert_eq!(restarted.kind, EventKind::ServiceRestarted);
+        assert_eq!(restarted.severity, Severity::Warning);
+        assert_eq!(
+            restarted.message,
+            "Restarted api of shop, but its check did not pass: exit 1 from pg_isready"
+        );
+        assert_eq!(
+            restarted.meta.as_deref(),
+            Some("check failed · by @octocat")
+        );
+        // Neither is a crash-loop or health topic.
+        assert_eq!(EventTopic::of(&recorded(restarted)), None);
+    }
+
+    #[test]
+    fn a_deleted_volume_is_a_warning_naming_it() {
+        let by = Operator::from("octocat");
+        let deleted = OperatorEvents::new("shop", Some(&by)).volume_deleted("hoster-shop-pgdata");
+        assert_eq!(deleted.kind, EventKind::VolumeDeleted);
+        assert_eq!(deleted.severity, Severity::Warning);
+        assert_eq!(
+            deleted.message,
+            "Deleted the volume hoster-shop-pgdata of shop"
+        );
+        assert_eq!(
+            deleted.meta.as_deref(),
+            Some("volume hoster-shop-pgdata · by @octocat")
+        );
+        assert_eq!(deleted.subject.as_deref(), Some("/stacks/shop"));
+    }
+
+    #[test]
+    fn the_stopped_reminder_is_a_warning_naming_who_stopped_it() {
+        let mut mark = StoppedService {
+            stack: "shop".into(),
+            service: "api".into(),
+            stopped_at: Timestamp::from_millis(0),
+            stopped_by: Some("octocat".into()),
+            reminded_at: None,
+        };
+        let reminder = StoppedEvents::still_stopped(&mark);
+        assert_eq!(reminder.kind, EventKind::ServiceStillStopped);
+        assert_eq!(reminder.severity, Severity::Warning);
+        assert_eq!(reminder.stack.as_deref(), Some("shop"));
+        assert_eq!(reminder.subject.as_deref(), Some("/stacks/shop"));
+        assert_eq!(
+            reminder.message,
+            "shop: api has been stopped for 24 hours (stopped by @octocat)"
+        );
+        assert_eq!(reminder.meta.as_deref(), Some("by @octocat"));
+        mark.stopped_by = None;
+        let reminder = StoppedEvents::still_stopped(&mark);
+        assert_eq!(reminder.message, "shop: api has been stopped for 24 hours");
+        assert_eq!(reminder.meta, None);
     }
 }

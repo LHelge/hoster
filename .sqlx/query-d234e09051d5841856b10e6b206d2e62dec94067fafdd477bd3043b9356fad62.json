@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO stopped_services (stack, service, stopped_at, stopped_by)\n             SELECT stack, name, ?, ? FROM services WHERE stack = ? AND name = ?\n             ON CONFLICT (stack, service) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "d234e09051d5841856b10e6b206d2e62dec94067fafdd477bd3043b9356fad62"
+}
