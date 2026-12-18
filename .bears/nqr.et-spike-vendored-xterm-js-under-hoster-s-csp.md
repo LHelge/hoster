@@ -1,13 +1,14 @@
 ---
 id: nqr.et
 title: "Spike: vendored xterm.js under hoster's CSP"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:02:50.570085014Z"
-updated: "2026-12-18T10:02:50.570085014Z"
+updated: "2026-12-18T14:25:24.868894011Z"
 tags:
   - spike
   - web
+attempts: 1
 ---
 
 ## Summary
@@ -20,8 +21,8 @@ Check whether the current `@xterm/xterm` release and `@xterm/addon-fit` run unde
 - Note the file sizes, raw and gzip.
 
 ## Acceptance
-- [ ] `docs/spikes/xterm-csp.md`: the version tried, violations found, the renderer that works, sizes
-- [ ] If none works without `'unsafe-inline'`, the two options (per-page relaxation vs patched vendored file) are written up in OQ-48 for the owner
+- [x] `docs/spikes/xterm-csp.md`: the version tried, violations found, the renderer that works, sizes
+- [x] If none works without `'unsafe-inline'`, the two options (per-page relaxation vs patched vendored file) are written up in OQ-48 for the owner (a renderer works without it, but the remaining scrollbar `<style>` leaves the owner a choice: the three options are in OQ-48 and the spike's "For the decision")
 
 ## References
 - Draft ADR-0076 §9; ADR-0054 (CSP), ADR-0060 (own scripts), `assets/VENDORED.md`
