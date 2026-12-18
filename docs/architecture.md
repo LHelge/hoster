@@ -1432,10 +1432,19 @@ record is the event log (§11).
   Only then does the POST return a **ticket**: 256 random bits, kept in an in-memory map with the
   login session's token hash, the container, argv and user, usable once and for 30 s. The map
   forgets expired tickets. Nothing in podman runs yet.
+  In code (`src/web/terminals.rs`, the `Terminals` manager): the form fields are `generation`
+  (`7` or `g7`; empty picks the current generation, or the newest running one), `command`
+  (empty runs `Terminals::DEFAULT_COMMAND`) and `user` (empty: the container's). The answer is
+  JSON, `{"ticket": …, "socket": "/terminal/sessions/<ticket>/socket"}`, or `{"error": …}` with
+  404 (unknown stack or service), 409 (not running, or the cap, which adds `"sessions":
+  "/system#terminals"`), 422 (no `sh`, unknown user, a command line that does not split) or 502
+  (podman failed).
 - **Handshake.** `GET /terminal/sessions/{ticket}/socket` needs a live login session, a ticket
   that belongs to it (taken out of the map whether or not the rest passes), and an `Origin` header
   that equals the admin origin exactly; otherwise it is a 403. The check is a WebSocket access
-  kind of the auth guard, not a special case in the handler.
+  kind of the auth guard, not a special case in the handler: the guard decides (a `SocketGrant`)
+  and the handler answers, so it uses the ticket up even on a refusal. Nothing logs the path,
+  which holds the ticket.
 - **Frames** (ADR-0076 §2):
 
   | Direction | Frame | Meaning |
@@ -1451,7 +1460,9 @@ record is the event log (§11).
   peer that has not answered for 90 s as gone (`disconnected`).
 - **The bridge.** Output goes from the exec to the socket through a bounded channel, read only as
   fast as the socket accepts it, so nothing large is buffered in hoster. Input goes to the exec's
-  input sink. Input refreshes the login session's idle timer, throttled as requests are.
+  input sink. Input goes to it through a bounded channel too; while input waits for the exec
+  the socket is not read, and the peer's ping deadline does not run. A frame over 64 KiB, also
+  one too big for the socket to read at all (1 MiB), ends the session with the same `error: …`.
   `terminal_opened` is written once the exec has started.
 - **How it ends.** The reasons and messages are ADR-0076 §5's table. When the attached stream
   ends, exec inspect decides: an exit code with the container still running is `exited n`; exit
@@ -1493,21 +1504,35 @@ record is the event log (§11).
   by hand on the host is.
 - **Limits.** At most 4 sessions open across hoster, counted from the handshake (before the exec
   exists); a fifth open is refused with a link to the
-  open sessions on the System page, where each can be ended (`ended from the System page`). The
+  open sessions on the System page, where each can be ended (`ended from the System page`,
+  `POST /system/terminals/{id}/end`). The handshake checks the cap again, so two tickets issued
+  while three sessions are open start only one; the other's socket gets `{"closed":"error: 4
+  terminals are already open"}`. The
   idle timer runs while there is neither input nor output: a `warning` frame at 28 min, the end
-  (`idle`) at 30. A 60 s timer checks that the login session is still live (`signed out`). There
+  (`idle`) at 30. A 60 s timer checks that the login session is still live (`signed out`), and
+  refreshes its idle timer as a followed log does, so a terminal that only prints outlives the
+  login's idle timeout while logout, revocation and the 12 h expiry still end it. There
   is no absolute cap beyond the login's 12 h.
 - **Shutdown.** The app's cancellation token ends every session with the end above
-  (`hoster stopping`) and closes the sockets with 1001. A session whose exec has not ended by the
-  time the app stops is left to the next start's sweep.
-- **Deploys.** A deploy never waits for a terminal. The apply preview and the deploy button count
-  the open terminals in the services the deploy will replace.
+  (`hoster stopping`) and closes the sockets with 1001. A graceful stop of the app waits up to
+  15 s for the sessions to end their execs and write their events; a session whose exec has not
+  ended by then is left to the next start's sweep.
+- **Deploys.** A deploy never waits for a terminal. The apply, Re-resolve tags and update
+  previews, the overview's Deploy card and the Environment tab's save and delete confirmations
+  count the open terminals in the services the deploy will replace ("1 terminal open in db will
+  end."). The confirms of Redeploy in the header, and of redeploy and roll back in the
+  history and on a deployment's page, cannot know which services that replaces, so they count
+  every open terminal of the stack ("… ends if the redeploy replaces its service.").
 - **Events.** `terminal_opened` and `terminal_closed` (ADR-0076 §7) go through `EventLog` with the
   stack, the stack's page as subject, the GitHub login, the service, the generation, the user and
   the command, redacted for the stack's secret values with `secrets::Redactor` as §5.5 redacts
   exec output. The session's short id is in both events' meta and ties them together. Nothing typed or shown
   reaches the event log, the log store or tracing, which logs session ids and lifecycle only.
-  The notifier mails none of these kinds.
+  The notifier mails none of these kinds. The short id is the exec id's first 12 characters
+  (the whole id when it is not a podman one), so the sweep names a leftover the same way and
+  takes the closing message's duration from its `terminal_opened` (0 s when that is gone). A
+  session that ends before its exec starts (no size, a wrong first frame, the cap) writes
+  neither event: `terminal_closed` always follows a `terminal_opened`.
 - **File transfer** (ADR-0076 §8). Download streams `GET /containers/{id}/archive?path=` as the
   one regular file in the tar, a directory refused. Upload spools the multipart body (4 GiB cap
   on that route only) to a temporary file in the state directory, deleted afterwards and at

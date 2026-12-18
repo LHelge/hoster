@@ -32,6 +32,9 @@
 </section>
 <form class="plan-confirm" hx-post="/apply" hx-target="#apply-result">
   <input type="hidden" name="toml" value="{{ toml }}">
+  {%- if let Some(note) = terminals %}
+  <p class="plan-hint plan-terminals" role="note">{{ note }}</p>
+  {%- endif %}
   <button class="primary" type="submit">{{ crate::web::Icon::Apply }}{% if changed.is_empty() %}Apply{% else %}Apply and redeploy {{ changed.len() }} service{% if changed.len() != 1 %}s{% endif %}{% endif %}</button>
   <p class="plan-hint">Tags are resolved again when you confirm.</p>
   <a class="plan-cancel" href="/stacks">cancel</a>

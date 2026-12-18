@@ -32,6 +32,7 @@ use crate::orchestrator::{ApplyPreview, CheckReport, PinChange, UpdatePreview, W
 use crate::stack::{Counted, FileSource, Stack};
 use crate::store::StackRevision;
 use crate::web::pages::{Layout, Page};
+use crate::web::terminals::Terminals;
 
 /// `GET /apply`: "New stack", or with `?stack=<name>` "Edit <name>", which starts from the
 /// active revision's file as it was applied.
@@ -462,9 +463,17 @@ pub(super) struct PreviewView {
     against: String,
     diff: FileDiff,
     toml: String,
+    /// The open terminals the redeploy ends (ADR-0076 §5).
+    terminals: Option<String>,
 }
 
 impl PreviewView {
+    /// The same preview, naming the open `terminals` in the services it redeploys.
+    pub(super) fn ending(mut self, terminals: &Terminals) -> Self {
+        self.terminals = terminals.note(&self.stack, &self.changed);
+        self
+    }
+
     /// The preview of applying `toml`, edited from `base` if it was.
     pub(super) fn new(preview: ApplyPreview, toml: String, base: Option<&BaseRevision>) -> Self {
         let current = preview.current.as_ref();
@@ -555,6 +564,7 @@ impl PreviewView {
             diff: FileDiff::between(old, &toml),
             stack: preview.stack,
             toml,
+            terminals: None,
         }
     }
 }
@@ -650,9 +660,17 @@ pub(super) struct ReresolveView {
     changed: Vec<String>,
     /// Whether any digest differs from the active revision's.
     moves: bool,
+    /// The open terminals the redeploy ends (ADR-0076 §5).
+    terminals: Option<String>,
 }
 
 impl ReresolveView {
+    /// The same preview, naming the open `terminals` in the services it redeploys.
+    pub(super) fn ending(mut self, terminals: &Terminals) -> Self {
+        self.terminals = terminals.note(&self.stack, &self.changed);
+        self
+    }
+
     pub(super) fn new(preview: ApplyPreview, revision: u32) -> Self {
         let pins: Vec<PinView> = preview.pins.iter().map(PinView::from).collect();
         Self {
@@ -663,6 +681,7 @@ impl ReresolveView {
             changed: preview.changed,
             stack: preview.stack,
             revision,
+            terminals: None,
         }
     }
 }
@@ -682,9 +701,17 @@ pub(super) struct UpdateView {
     steps: Vec<Step>,
     changed: Vec<String>,
     diff: FileDiff,
+    /// The open terminals the redeploy ends (ADR-0076 §5).
+    terminals: Option<String>,
 }
 
 impl UpdateView {
+    /// The same preview, naming the open `terminals` in the services it redeploys.
+    pub(super) fn ending(mut self, terminals: &Terminals) -> Self {
+        self.terminals = terminals.note(&self.stack, &self.changed);
+        self
+    }
+
     pub(super) fn new(update: UpdatePreview, choices: String) -> Self {
         let preview = update.preview;
         Self {
@@ -696,6 +723,7 @@ impl UpdateView {
             stack: preview.stack,
             revision: update.revision.revision,
             choices,
+            terminals: None,
         }
     }
 }

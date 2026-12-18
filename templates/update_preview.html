@@ -21,6 +21,9 @@
     <input type="hidden" name="revision" value="{{ revision }}">
     <input type="hidden" name="updates" value="{{ choices }}">
     <p class="plan-hint">Applies revision {{ revision }} with the new tags as a new revision. Tags are resolved again when you confirm.</p>
+    {%- if let Some(note) = terminals %}
+    <p class="plan-hint plan-terminals" role="note">{{ note }}</p>
+    {%- endif %}
     <button class="primary" type="submit">{{ crate::web::Icon::Apply }}{% if changed.is_empty() %}Apply{% else %}Apply and redeploy {{ changed.len() }} service{% if changed.len() != 1 %}s{% endif %}{% endif %}</button>
   </form>
 </section>

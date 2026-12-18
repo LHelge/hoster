@@ -295,3 +295,23 @@ async fn reresolve_applies_and_redeploys_only_when_a_digest_moved() {
         Err(OrchestratorError::UnknownStack(_))
     ));
 }
+
+/// ADR-0076 §7: a terminal's command and error reasons lose every secret value of its stack,
+/// referenced or only stored, a config file's also line by line, and nothing of other stacks.
+#[tokio::test]
+async fn the_secret_redactor_knows_every_secret_of_the_stack() {
+    let h = harness().await;
+    h.set_secret("notes/creds", "user=admin\npassword=hunter22\n")
+        .await;
+    h.set_secret("notes/shared", "shared-value").await;
+    h.set_secret("notes/stored", "only-stored").await;
+    h.set_secret("other/key", "other-stack-value").await;
+    h.apply(WITH_FILE_SECRETS).await;
+
+    let redactor = h.orchestrator.secret_redactor("notes").await.unwrap();
+    assert_eq!(
+        redactor.redact("psql password=hunter22 shared-value only-stored other-stack-value"),
+        "psql <redacted> <redacted> <redacted> other-stack-value"
+    );
+    assert!(h.orchestrator.secret_redactor("nope").await.is_err());
+}

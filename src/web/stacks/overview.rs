@@ -24,6 +24,7 @@ mod figures;
 mod services;
 mod usage;
 
+use crate::web::terminals::Terminals;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -58,6 +59,7 @@ impl Stacks {
         Extension(stacks): Extension<Stacks>,
         Extension(stats): Extension<Stats>,
         Extension(containers): Extension<Containers>,
+        Extension(terminals): Extension<Terminals>,
         shell: Shell,
         Path(name): Path<String>,
     ) -> Response {
@@ -95,10 +97,17 @@ impl Stacks {
                 tracing::error!(stack = %name, error = %err, "listing the stack's containers failed");
                 err.to_string()
             });
+        let ci_built: Vec<String> = status
+            .services
+            .iter()
+            .filter(|service| service.ci_built)
+            .map(|service| service.name.clone())
+            .collect();
         Page(StackPage {
             layout,
             updates,
-            header: stacks.header(&status, Tab::Overview).await,
+            deploy_terminals: terminals.note(&name, &ci_built),
+            header: stacks.header(&status, Tab::Overview, &terminals).await,
             stack: StackView::new(
                 &status,
                 volumes,
@@ -143,6 +152,8 @@ pub struct StackPage {
     stack: StackView,
     /// The Updates card (ADR-0061 §9), when there is something on it.
     updates: Option<UpdatesCard>,
+    /// The open terminals a deploy of the CI-built services ends (ADR-0076 §5).
+    deploy_terminals: Option<String>,
 }
 
 /// A stack's overview.

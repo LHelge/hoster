@@ -54,6 +54,7 @@ use crate::web::logs::{
     LogReader, LogScope, LogSource, LogsView, Refused, SourceFollow,
 };
 use crate::web::pages::{Flash, FlashKind, Layout, Page, Section, Shell};
+use crate::web::terminals::Terminals;
 use deploy::DeployLog;
 
 impl Stacks {
@@ -61,6 +62,7 @@ impl Stacks {
     /// unknown stack is a 404.
     pub async fn logs(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Extension(containers): Extension<Containers>,
         Extension(reader): Extension<LogReader>,
         shell: Shell,
@@ -89,7 +91,7 @@ impl Stacks {
             }
             return Page(StackLogsPage {
                 layout,
-                header: stacks.header(&status, Tab::Logs).await,
+                header: stacks.header(&status, Tab::Logs, &terminals).await,
                 view,
             })
             .into_response();
@@ -107,7 +109,7 @@ impl Stacks {
             }
             return Page(StackLogsPage {
                 layout,
-                header: stacks.header(&status, Tab::Logs).await,
+                header: stacks.header(&status, Tab::Logs, &terminals).await,
                 view,
             })
             .into_response();
@@ -138,7 +140,7 @@ impl Stacks {
         }
         Page(StackLogsPage {
             layout,
-            header: stacks.header(&status, Tab::Logs).await,
+            header: stacks.header(&status, Tab::Logs, &terminals).await,
             view,
         })
         .into_response()

@@ -43,6 +43,7 @@ use crate::secrets::SecretValue;
 use crate::stack::{Name, SecretUse, Stack};
 use crate::web::auth::Session;
 use crate::web::pages::{Layout, Page, Section, Shell};
+use crate::web::terminals::Terminals;
 
 /// The set form: a name within the stack, the value, and the name confirmed after review.
 #[derive(Deserialize)]
@@ -89,6 +90,7 @@ impl Stacks {
     /// to set a secret; an unknown stack is a 404.
     pub async fn environment(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         shell: Shell,
         Path(name): Path<String>,
         Query(query): Query<EnvironmentQuery>,
@@ -109,7 +111,7 @@ impl Stacks {
             .unwrap_or_default();
         Page(EnvironmentPage {
             layout,
-            header: stacks.header(&status, Tab::Environment).await,
+            header: stacks.header(&status, Tab::Environment, &terminals).await,
             env: EnvTable::new(&status, &secrets, SystemTime::now()),
             action: EnvironmentPage::url(&name),
             names: secrets.into_iter().map(|s| s.name).collect(),
@@ -127,6 +129,7 @@ impl Stacks {
     /// redeployed, or, once confirmed, stores the secret and redeploys them (ADR-0049).
     pub async fn save_secret(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Extension(session): Extension<Session>,
         Path(stack): Path<String>,
         Form(form): Form<SecretForm>,
@@ -153,11 +156,13 @@ impl Stacks {
                 Err(err) => return Outcome::from(err).into_response(),
             };
             let current = secrets.iter().find(|s| s.name == name);
+            let services = current.map(|s| s.services.clone()).unwrap_or_default();
             return Page(SecretConfirm {
                 secret: format!("{stack}/{name}"),
                 name: name.to_owned(),
                 exists: current.is_some_and(|s| s.updated_at.is_some()),
-                services: current.map(|s| s.services.clone()).unwrap_or_default(),
+                terminals: terminals.note(&stack, &services),
+                services,
             })
             .into_response();
         }
@@ -176,6 +181,7 @@ impl Stacks {
     /// with the form to type it in.
     pub async fn delete_secret(
         Extension(stacks): Extension<Stacks>,
+        Extension(terminals): Extension<Terminals>,
         Extension(session): Extension<Session>,
         Path(stack): Path<String>,
         Form(form): Form<DeleteSecretForm>,
@@ -201,6 +207,7 @@ impl Stacks {
                 secret: format!("{stack}/{name}"),
                 name: name.to_owned(),
                 services: current.services.clone(),
+                terminals: terminals.note(&stack, &current.services),
                 error,
             };
             match form.confirm.as_deref().map(str::trim) {
@@ -560,6 +567,8 @@ pub struct SecretConfirm {
     name: String,
     exists: bool,
     services: Vec<String>,
+    /// The open terminals the redeploy ends (ADR-0076 §5).
+    terminals: Option<String>,
 }
 
 /// The confirmation of deleting a referenced secret: the services it redeploys, and the name
@@ -571,6 +580,8 @@ pub struct DeleteConfirm {
     secret: String,
     name: String,
     services: Vec<String>,
+    /// The open terminals the redeploy ends (ADR-0076 §5).
+    terminals: Option<String>,
     /// Why the name typed was refused, shown above the field to type it again.
     error: Option<String>,
 }

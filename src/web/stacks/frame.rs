@@ -20,11 +20,18 @@ use super::overview::StackView;
 use super::{DeploymentView, Stacks, When};
 use crate::orchestrator::{ServiceState, ServiceStatus, StackStatus};
 use crate::store::{Deployment, DeploymentState};
+use crate::web::terminals::Terminals;
 use crate::web::ui::{Pill, Tone};
 
 impl Stacks {
-    /// The header of `status`'s `tab`, with the deployment "Redeploy" redeploys looked up.
-    pub(super) async fn header(&self, status: &StackStatus, tab: Tab) -> StackHeader {
+    /// The header of `status`'s `tab`, with the deployment "Redeploy" redeploys looked up and
+    /// its confirm naming the open `terminals` it may end (ADR-0076 §5).
+    pub(super) async fn header(
+        &self,
+        status: &StackStatus,
+        tab: Tab,
+        terminals: &Terminals,
+    ) -> StackHeader {
         let live = match status.last.as_ref() {
             Some(last) if last.state.is_redeployable() => Some(last.clone()),
             _ => match self.0.latest_live(&status.name).await {
@@ -36,6 +43,7 @@ impl Stacks {
             },
         };
         StackHeader::new(status, tab, live.as_ref(), SystemTime::now())
+            .ending(terminals.redeploy_note(&status.name).as_deref())
     }
 }
 
@@ -150,6 +158,15 @@ impl StackHeader {
             third_party: status.services.iter().any(|s| !s.ci_built),
             deployment: None,
         }
+    }
+
+    /// The header with `terminals`, what the Redeploy button may do to open terminals, added
+    /// to its confirm.
+    fn ending(mut self, terminals: Option<&str>) -> Self {
+        if let (Some(redeploy), Some(terminals)) = (self.redeploy.as_mut(), terminals) {
+            redeploy.confirm = format!("{} {terminals}", redeploy.confirm);
+        }
+        self
     }
 
     /// The header of deployment `id`'s page: the deployments tab, its breadcrumb ending in
