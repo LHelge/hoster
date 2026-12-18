@@ -1403,6 +1403,17 @@ record is the event log (§11).
   details stay inside `src/runtime/`. Finished sessions go through §5.5's libpod remover. The
   runtime also offers the `sh` probe and the startup sweep below. The fake runtime scripts
   sessions (echo, exit, container stop) for the web tests.
+  In code: `ContainerRuntime::open_terminal(id, &TerminalSpec { argv, user, size })` returns a
+  `TerminalSession { output, input, handle }` (`src/runtime/terminal.rs`): `output` is a
+  stream of raw chunks read only as fast as it is polled, `input` writes keys, and the
+  cloneable `TerminalHandle` has `resize`, `end` (a `TerminalEnding`: ended, container gone,
+  or abandoned) and `exit` (a `TerminalExit`: exited with a code, cannot run, or container
+  stopped; read once the output has ended, it also removes the session). A handle whose last
+  clone goes without its exit read ends the session in the background. `probe_sh(id, user)`
+  answers a `ShProbe` (ready, no `sh`, unknown user, other failure), `leftover_terminals` and
+  `end_leftover_terminal` are the sweep's two steps. An exit 137 counts as `container stopped`
+  only once inspect shows the container not running, which it may take up to 2 s to say
+  while compat inspect still reports a stopping container as running (§5.5).
 - **Opening.** `POST /stacks/{stack}/services/{service}/terminal` (CSRF and the guard's origin
   check) resolves the container by its labels, from the page's generation picker (the current
   generation preselected); the argv, either the default shell probe of ADR-0076 §1 or the

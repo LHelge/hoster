@@ -45,8 +45,15 @@ use super::{
     ObjectKind, Operation, PortBinding, PublishedPort, RunningExec, RuntimeError, VolumeSpec,
     label,
 };
+use super::{LeftoverTerminal, ShProbe, TerminalEnding, TerminalSession, TerminalSpec};
 use crate::registry::{Anonymous, RegistryCredential, RegistryCredentials};
 use crate::stack::PinnedImage;
+
+#[allow(
+    dead_code,
+    reason = "the terminal manager (Bears nqr.sa) is the first caller"
+)]
+mod terminal;
 
 /// Where the rootless podman API socket is looked for: the configured path, or else the hoster
 /// user's own `podman.socket` (ADR-0002, ADR-0023). `hoster doctor` checks the same paths.
@@ -279,8 +286,10 @@ impl<'a> Call<'a> {
                     RuntimeError::InUse { kind, name }
                 }
                 // Docker answers 409 "is not running", podman 500 "container state improper".
-                (Operation::Exec, 409) => RuntimeError::NotRunning { name },
-                (Operation::Exec, _) if Self::mentions(&message, &Self::NOT_RUNNING) => {
+                (Operation::Exec | Operation::Terminal, 409) => RuntimeError::NotRunning { name },
+                (Operation::Exec | Operation::Terminal, _)
+                    if Self::mentions(&message, &Self::NOT_RUNNING) =>
+                {
                     RuntimeError::NotRunning { name }
                 }
                 // Podman 6.1 answers a stopped container's stats with HTTP 200 and an error
@@ -1129,68 +1138,34 @@ impl ContainerRuntime for PodmanRuntime {
         argv: &[String],
         timeout: Duration,
     ) -> Result<ExecOutcome, RuntimeError> {
-        let argv = Argv::try_from(argv)?;
-        let deadline = Instant::now() + timeout;
-        let call = Call::new(Operation::Exec, ObjectKind::Container, id.as_ref());
-        // Neither request is ever cut off: podman runs the command even when the start's
-        // connection drops, and then reports the session as exited 125 without a PID (§1.6).
-        // One still in flight at the deadline finishes in the background.
-        let mut create = self.spawn_create(id, argv);
-        let Ok(created) = tokio::time::timeout_at(deadline, &mut create).await else {
-            // Nothing has started; a session created late is removed unstarted.
-            let runtime = self.clone();
-            tokio::spawn(async move {
-                if let Ok(session) = joined(create.await) {
-                    runtime.sessions.remove(&runtime.socket, session).await;
-                }
-            });
-            let (exec, _ended) = RunningExec::new();
-            return Ok(ExecOutcome::TimedOut {
-                output: ExecOutput::default(),
-                exec,
-            });
-        };
-        let session = joined(created)?;
-        let mut start = self.spawn_start(id, &session);
-        let Ok(started) = tokio::time::timeout_at(deadline, &mut start).await else {
-            tracing::debug!(container = %id, %session, "exec start timed out");
-            return Ok(self.timed_out(session, ExecStart::Pending(start), ExecOutput::default()));
-        };
-        let (mut reader, tail) = match joined(started) {
-            Ok(attached) => attached,
-            Err(err) => {
-                self.remove_later(session);
-                return Err(err);
-            }
-        };
-        let code = match tokio::time::timeout_at(deadline, &mut reader).await {
-            Ok(_) => self.exit_code(&call, &session, deadline).await,
-            Err(_) => Ok(None),
-        };
-        let output = tail.lock().expect("never poisoned").snapshot();
-        let code = match code {
-            Ok(Some(code)) => code,
-            Ok(None) => {
-                tracing::debug!(container = %id, %session, "exec timed out");
-                return Ok(self.timed_out(session, ExecStart::Started(reader), output));
-            }
-            Err(err) => {
-                self.remove_later(session);
-                return Err(err);
-            }
-        };
-        self.remove_later(session);
-        if code != 0 {
-            // The deadline bounds this too; without an answer the exit stands as it is.
-            if let Ok(info) = tokio::time::timeout_at(deadline, self.inspect(id)).await
-                && !info?.state.is_running()
-            {
-                return Err(RuntimeError::NotRunning {
-                    name: id.to_string(),
-                });
-            }
-        }
-        Ok(ExecOutcome::finished(code, output))
+        self.exec_as(id, argv, None, timeout).await
+    }
+
+    async fn probe_sh(
+        &self,
+        id: &ContainerId,
+        user: Option<&str>,
+    ) -> Result<ShProbe, RuntimeError> {
+        self.probe_terminal_shell(id, user).await
+    }
+
+    async fn open_terminal(
+        &self,
+        id: &ContainerId,
+        spec: &TerminalSpec,
+    ) -> Result<TerminalSession, RuntimeError> {
+        self.start_terminal(id, spec).await
+    }
+
+    async fn leftover_terminals(&self) -> Result<Vec<LeftoverTerminal>, RuntimeError> {
+        self.list_leftover_terminals().await
+    }
+
+    async fn end_leftover_terminal(
+        &self,
+        terminal: &LeftoverTerminal,
+    ) -> Result<TerminalEnding, RuntimeError> {
+        self.end_leftover(terminal).await
     }
 
     /// Reads the log through the compat `logs` endpoint, with timestamps, and joins podman's
@@ -1248,18 +1223,96 @@ impl PodmanRuntime {
     /// How often a timed-out exec is inspected while it still runs.
     const EXEC_ENDED_POLL: Duration = Duration::from_secs(1);
 
+    /// [`ContainerRuntime::exec`] as `user` (the container's user when `None`).
+    async fn exec_as(
+        &self,
+        id: &ContainerId,
+        argv: &[String],
+        user: Option<&str>,
+        timeout: Duration,
+    ) -> Result<ExecOutcome, RuntimeError> {
+        let argv = Argv::try_from(argv)?;
+        let deadline = Instant::now() + timeout;
+        let call = Call::new(Operation::Exec, ObjectKind::Container, id.as_ref());
+        // Neither request is ever cut off: podman runs the command even when the start's
+        // connection drops, and then reports the session as exited 125 without a PID (§1.6).
+        // One still in flight at the deadline finishes in the background.
+        let mut create = self.spawn_create(id, argv, user);
+        let Ok(created) = tokio::time::timeout_at(deadline, &mut create).await else {
+            // Nothing has started; a session created late is removed unstarted.
+            let runtime = self.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = joined(create.await) {
+                    runtime.sessions.remove(&runtime.socket, session).await;
+                }
+            });
+            let (exec, _ended) = RunningExec::new();
+            return Ok(ExecOutcome::TimedOut {
+                output: ExecOutput::default(),
+                exec,
+            });
+        };
+        let session = joined(created)?;
+        let mut start = self.spawn_start(id, &session);
+        let Ok(started) = tokio::time::timeout_at(deadline, &mut start).await else {
+            tracing::debug!(container = %id, %session, "exec start timed out");
+            return Ok(self.timed_out(session, ExecStart::Pending(start), ExecOutput::default()));
+        };
+        let (mut reader, tail) = match joined(started) {
+            Ok(attached) => attached,
+            Err(err) => {
+                self.remove_later(session);
+                return Err(err);
+            }
+        };
+        let code = match tokio::time::timeout_at(deadline, &mut reader).await {
+            Ok(_) => self.exit_code(&call, &session, deadline).await,
+            Err(_) => Ok(None),
+        };
+        let output = tail.lock().expect("never poisoned").snapshot();
+        let code = match code {
+            Ok(Some(code)) => code,
+            Ok(None) => {
+                tracing::debug!(container = %id, %session, "exec timed out");
+                return Ok(self.timed_out(session, ExecStart::Started(reader), output));
+            }
+            Err(err) => {
+                self.remove_later(session);
+                return Err(err);
+            }
+        };
+        self.remove_later(session);
+        if code != 0 {
+            // The deadline bounds this too; without an answer the exit stands as it is.
+            if let Ok(info) = tokio::time::timeout_at(deadline, self.inspect(id)).await
+                && !info?.state.is_running()
+            {
+                return Err(RuntimeError::NotRunning {
+                    name: id.to_string(),
+                });
+            }
+        }
+        Ok(ExecOutcome::finished(code, output))
+    }
+
     /// [`Self::create_exec`] as a task of its own, so the deadline never cuts it off.
     fn spawn_create(
         &self,
         id: &ContainerId,
         argv: Argv<'_>,
+        user: Option<&str>,
     ) -> JoinHandle<Result<String, RuntimeError>> {
         let runtime = self.clone();
         let container = id.to_string();
         let argv = argv.as_ref().to_vec();
+        let user = user.map(str::to_owned);
         tokio::spawn(async move {
             let call = Call::new(Operation::Exec, ObjectKind::Container, &container);
-            runtime.create_exec(&call, Argv::try_from(&argv[..])?).await
+            let request = ExecRequest {
+                argv: Argv::try_from(&argv[..])?,
+                user: user.as_deref(),
+            };
+            runtime.create_exec(&call, request).await
         })
     }
 
@@ -1278,11 +1331,15 @@ impl PodmanRuntime {
         })
     }
 
-    /// Creates an exec session running `argv` and returns its id.
-    async fn create_exec(&self, call: &Call<'_>, argv: Argv<'_>) -> Result<String, RuntimeError> {
+    /// Creates an exec session for `request` and returns its id.
+    async fn create_exec(
+        &self,
+        call: &Call<'_>,
+        request: ExecRequest<'_>,
+    ) -> Result<String, RuntimeError> {
         let created = self
             .docker
-            .create_exec(call.name, ExecRequest(argv))
+            .create_exec(call.name, request)
             .await
             .map_err(|err| call.error(err))?;
         Ok(created.id)
@@ -1538,18 +1595,22 @@ impl<'a> ExitPoll<'a> {
 }
 
 /// The compat exec create body: `argv` without a shell, with stdout and stderr attached and no
-/// stdin or TTY. `Env`, `User`, `WorkingDir` and `Privileged` are left out, so the command runs
-/// as the container's user, with its environment, in its working directory.
-struct ExecRequest<'a>(Argv<'a>);
+/// stdin or TTY. `Env`, `WorkingDir` and `Privileged` are left out, so the command runs with the
+/// container's environment in its working directory, and as its user unless `user` is set.
+struct ExecRequest<'a> {
+    argv: Argv<'a>,
+    user: Option<&'a str>,
+}
 
 impl From<ExecRequest<'_>> for ExecConfig {
-    fn from(ExecRequest(argv): ExecRequest<'_>) -> Self {
+    fn from(ExecRequest { argv, user }: ExecRequest<'_>) -> Self {
         Self {
             attach_stdin: Some(false),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             tty: Some(false),
             cmd: Some(argv.as_ref().to_vec()),
+            user: user.map(str::to_owned),
             ..Self::default()
         }
     }
@@ -2165,7 +2226,7 @@ mod tests {
         RUN_IMAGE.parse().unwrap()
     }
 
-    fn spec_for(stack: &str, service: &str) -> ContainerSpec {
+    pub(super) fn spec_for(stack: &str, service: &str) -> ContainerSpec {
         let generation = ServiceGeneration {
             stack: stack.parse().unwrap(),
             service: service.parse().unwrap(),
@@ -2378,8 +2439,11 @@ mod tests {
     #[test]
     fn exec_request_runs_argv_without_shell_stdin_or_tty() {
         let argv = vec!["pg_isready".to_owned(), "-U".to_owned(), "app".to_owned()];
-        let config = ExecConfig::from(ExecRequest(Argv::try_from(&argv[..]).unwrap()));
-        assert_eq!(config.cmd, Some(argv));
+        let config = ExecConfig::from(ExecRequest {
+            argv: Argv::try_from(&argv[..]).unwrap(),
+            user: None,
+        });
+        assert_eq!(config.cmd.as_ref(), Some(&argv));
         assert_eq!(config.attach_stdin, Some(false));
         assert_eq!(config.attach_stdout, Some(true));
         assert_eq!(config.attach_stderr, Some(true));
@@ -2389,6 +2453,13 @@ mod tests {
         assert_eq!(config.env, None);
         assert_eq!(config.working_dir, None);
         assert_eq!(config.privileged, None);
+
+        let config = ExecConfig::from(ExecRequest {
+            argv: Argv::try_from(&argv[..]).unwrap(),
+            user: Some("postgres"),
+        });
+        assert_eq!(config.user.as_deref(), Some("postgres"));
+        assert_eq!(config.tty, Some(false));
     }
 
     #[test]
@@ -3319,7 +3390,11 @@ mod tests {
     }
 
     /// The combined output of `sh -c script` in the container, and its exit code.
-    async fn sh(runtime: &PodmanRuntime, id: &ContainerId, script: &str) -> (i64, String) {
+    pub(super) async fn sh(
+        runtime: &PodmanRuntime,
+        id: &ContainerId,
+        script: &str,
+    ) -> (i64, String) {
         let outcome = runtime
             .exec(id, &argv(&["sh", "-c", script]), Duration::from_secs(20))
             .await
@@ -3548,7 +3623,7 @@ mod tests {
     }
 
     /// A running busybox container of a fresh stack, for the exec tests.
-    async fn running_sleeper(runtime: &PodmanRuntime, stack: &Name) -> ContainerId {
+    pub(super) async fn running_sleeper(runtime: &PodmanRuntime, stack: &Name) -> ContainerId {
         runtime
             .ensure_network(&NetworkSpec::for_stack(stack))
             .await
@@ -3565,13 +3640,13 @@ mod tests {
         id
     }
 
-    fn argv(args: &[&str]) -> Vec<String> {
+    pub(super) fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|&a| a.to_owned()).collect()
     }
 
     /// The exec sessions podman still keeps for a container, once the background removals
     /// have had a few seconds.
-    async fn exec_sessions(runtime: &PodmanRuntime, id: &ContainerId) -> Vec<String> {
+    pub(super) async fn exec_sessions(runtime: &PodmanRuntime, id: &ContainerId) -> Vec<String> {
         let settled = Instant::now() + Duration::from_secs(5);
         loop {
             let sessions = runtime
@@ -3590,7 +3665,7 @@ mod tests {
 
     /// Runs `body` against a fresh stack on real podman and cleans the stack up afterwards,
     /// also when `body` panics.
-    async fn with_stack<F, Fut>(body: F)
+    pub(super) async fn with_stack<F, Fut>(body: F)
     where
         F: FnOnce(PodmanRuntime, Name) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
