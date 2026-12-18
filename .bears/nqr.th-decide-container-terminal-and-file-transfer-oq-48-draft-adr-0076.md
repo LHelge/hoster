@@ -1,10 +1,10 @@
 ---
 id: nqr.th
 title: "Decide: container terminal and file transfer (OQ-48, draft ADR-0076)"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:02:56.302305276Z"
-updated: "2026-12-18T14:40:32.128061748Z"
+updated: "2026-12-18T18:14:47.115798083Z"
 tags:
   - decision
   - web
@@ -32,9 +32,18 @@ The owner reviews draft ADR-0076 with the two spikes' results and accepts or cha
   - §8: `PUT …/archive` silently replaces an existing file whatever the flags, so "overwrite only when ticked" needs hoster's own existence check (`HEAD` stat). The upload's podman leg sits under bollard's 120 s client timeout (read in bollard's source, not run).
   - §2/§5: `resize_exec` before start fails; the first size must come from `ConsoleSize` at create.
 
+## Outcome (owner, 2026-12-18)
+Draft ADR-0076 is accepted with these amendments, recorded in OQ-48; `nqr.nz` writes them into the ADR.
+- Ending a session: one in-container `sh -c "kill -HUP -<pgid>"` exec as the session's user, for root and non-root; no host kill for terminals; no hang-up step.
+- PID-1 hazard: both. Signal the foreground group first, then the shell's group 0.5 s later; the guide recommends `init = true` for database services.
+- Images without `sh`: refuse every terminal (root and non-root), checked before a session opens. File transfer stays available.
+- xterm.js: `style-src 'self' 'unsafe-inline'` on the terminal page only; vendored files unmodified.
+- Renderer: WebGL (addon vendored) with the DOM renderer as fallback without WebGL2 and on context loss; `nqr.5v` verifies the DOM renderer under the relaxed policy.
+- Accepted as drafted: transport and auth (§2, §3), exec user and limits (§1, §6), file transfer (§8), out of scope (§10).
+
 ## Acceptance
-- [ ] The owner has accepted or amended each point
-- [ ] OQ-48 records the outcome and points to ADR-0076
+- [x] The owner has accepted or amended each point
+- [x] OQ-48 records the outcome and points to ADR-0076
 
 ## References
 - `docs/adr/0076-container-terminal-and-file-transfer.md`, `docs/open-questions.md` OQ-48
