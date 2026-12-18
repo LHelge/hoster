@@ -1,6 +1,6 @@
 # ADR-0060: The stack editor is hoster's own dependency-free script over a plain textarea; validation stays on the server
 
-- Status: Accepted (amends ADR-0021 and ADR-0054); amended 2026-11-18: own scripts may be added under the same rules, and `copy.js` is the second
+- Status: Accepted (amends ADR-0021 and ADR-0054); amended 2026-11-18: own scripts may be added under the same rules, and `copy.js` is the second; amended by ADR-0076: `terminal.js` is the third, beside vendored xterm.js, on a page that allows inline styles
 - Date: 2026-11-10
 
 ## Context
