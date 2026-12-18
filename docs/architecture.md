@@ -1225,7 +1225,11 @@ Notes:
   a stream the route allows (the admin UI's event streams, a WebSocket on a route with long
   timeouts) is not cut from the client's side first. Before this, Pingora's fixed 60 s client
   read timeout closed a quiet WebSocket whatever the route said. Requests hoster answers itself
-  use the proxy-wide defaults.
+  use the proxy-wide defaults. A container terminal (§14) rides on the admin route's
+  `RouteEntry::RESERVED_TIMEOUTS` with no setting of its own:
+  `admin_websockets_outlive_the_default_read_timeout` pins a WebSocket over the Unix socket
+  staying open across a silence longer than the default read timeout, and the admin app's close
+  reaching the client.
 - **A timeout is per read or write, not per request.** Pingora offers no total time for a header
   or a body, which is why the slow-but-moving rows are unbounded.
 - **File descriptors.** hoster raises its soft `RLIMIT_NOFILE` to 16384 at startup (or to
