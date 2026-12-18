@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{#- The terminal page (src/web/terminals/page.rs, ADR-0076 §9). The form is disabled in the markup
+    and assets/terminal.js enables it: a terminal has no form equivalent, so without JavaScript
+    the page only says that it needs it. The data-terminal-* attributes are the script's hooks. -#}
+{% block title %}Terminal in {{ service }} · {{ stack }}{% endblock %}
+{% block scripts %}
+  <link rel="stylesheet" href="{{ self.xterm_css() }}">
+  <script src="{{ self.xterm() }}" defer></script>
+  <script src="{{ self.xterm_fit() }}" defer></script>
+  <script src="{{ self.xterm_webgl() }}" defer></script>
+  <script type="module" src="{{ self.script() }}"></script>
+{%- endblock %}
+{% block crumb %}<a href="/stacks">~/stacks</a>/<a href="{{ self.stack_url() }}">{{ stack }}</a>/{{ service }}/terminal{% endblock %}
+{% block heading %}Terminal in <span class="mono">{{ service }}</span>{% endblock %}
+{% block content %}
+<noscript><p class="card terminal-noscript">The terminal needs JavaScript, which this browser does not run for this page.</p></noscript>
+<section class="card terminal" data-terminal aria-labelledby="terminal-title">
+  <header class="card-head">
+    <h2 id="terminal-title">Session</h2>
+    <span class="card-note">an exec in the running container, ended when you close this page</span>
+  </header>
+  <form class="card-body terminal-form" method="post" action="{{ self.action() }}" data-terminal-form>
+    <fieldset class="terminal-fields" disabled>
+      <label>Generation <select name="generation">
+        {%- for option in generations %}
+        <option value="{{ option.generation }}"{% if option.selected %} selected{% endif %}>g{{ option.generation }} · {{ option.container }}{% if option.current %} (current){% endif %}</option>
+        {%- endfor %}
+      </select></label>
+      <label>User <input type="text" name="user" placeholder="the container's" autocomplete="off" spellcheck="false"></label>
+      <label class="terminal-command">Command <input type="text" name="command" placeholder="bash, or sh without it" autocomplete="off" spellcheck="false"></label>
+      <div class="terminal-buttons">
+        <button type="submit" class="primary" data-terminal-open>{{ crate::web::Icon::Terminal }}Open</button>
+        <button type="button" class="danger" data-terminal-end hidden>End session</button>
+      </div>
+    </fieldset>
+  </form>
+  <p class="card-body terminal-message" data-terminal-message role="status" aria-live="polite">{% if let Some(problem) = self.problem() %}{{ problem }}{% endif %}</p>
+  <div class="terminal-screen"><div class="terminal-host" data-terminal-screen></div></div>
+  <p class="card-foot terminal-status" data-terminal-status hidden>
+    <span data-terminal-field="container"></span> · <span data-terminal-field="generation"></span> · <span data-terminal-field="user"></span> · <code data-terminal-field="command"></code> · <span data-terminal-field="elapsed"></span>
+  </p>
+</section>
+{#- File transfer (ADR-0076 §8) goes here, in its own card beside the terminal: it is a plain form
+    and a link, so it works without JavaScript. #}
+{% endblock %}

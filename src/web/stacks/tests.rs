@@ -1143,6 +1143,18 @@ async fn the_services_table_lists_the_containers_with_ports_and_uptime() {
         html.contains(r#"href="/containers/hoster-notes-api-g1/logs""#),
         "{html}"
     );
+    // A Terminal action on each running container's row (ADR-0076), the generation picked
+    // for the draining one.
+    let icon = crate::web::Icon::Terminal;
+    assert!(
+        html.contains(&format!(r#"<a class="mono" href="/stacks/notes/services/api/terminal">{icon}terminal<span class="visually-hidden"> in api</span></a>"#)),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(r#"<a class="mono" href="/stacks/notes/services/api/terminal?generation=1">{icon}terminal<span class="visually-hidden"> in hoster-notes-api-g1</span></a>"#)),
+        "{html}"
+    );
+    assert!(!html.contains("/services/storage/terminal"), "{html}");
     // storage is not routed and not deployed.
     assert!(
         html.contains(r#"<td class="mono nowrap">internal</td>"#),

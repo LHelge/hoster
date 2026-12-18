@@ -81,6 +81,46 @@ async fn every_response_carries_the_security_headers() {
     }
 }
 
+/// ADR-0076 §9: the terminal page alone allows inline styles, for xterm.js; every other
+/// directive is the same, and every other page keeps ADR-0054's policy.
+#[tokio::test]
+async fn only_the_terminal_page_allows_inline_styles() {
+    assert_eq!(
+        SecurityHeaders::CSP_INLINE_STYLES,
+        SecurityHeaders::CSP.replace("style-src 'self';", "style-src 'self' 'unsafe-inline';")
+    );
+    let app = TestApp::new().await;
+    let browser = app.sign_in().await;
+    let response = app
+        .get("/stacks/notes/services/api/terminal", Some(&browser.cookie))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header(&response, "content-security-policy"),
+        SecurityHeaders::CSP_INLINE_STYLES
+    );
+    assert!(body(response).await.contains("data-terminal"));
+    for path in [
+        "/",
+        "/stacks",
+        "/stacks/notes",
+        "/system",
+        // Its refusals are ordinary pages.
+        "/stacks/notes/services/nope/terminal",
+        "/stacks/nope/services/api/terminal",
+        "/no-such-page",
+        &Assets::get().terminal.url(),
+        &Assets::get().xterm.url(),
+    ] {
+        let response = app.get(path, Some(&browser.cookie)).await;
+        assert_eq!(
+            header(&response, "content-security-policy"),
+            SecurityHeaders::CSP,
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn dashboard_renders_the_layout() {
     let app = TestApp::new().await;

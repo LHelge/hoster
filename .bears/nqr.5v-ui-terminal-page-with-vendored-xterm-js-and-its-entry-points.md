@@ -1,15 +1,16 @@
 ---
 id: nqr.5v
 title: "UI: terminal page with vendored xterm.js and its entry points"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:03:56.775469567Z"
-updated: "2026-12-18T18:21:53.660418841Z"
+updated: "2026-12-18T21:15:34.050069925Z"
 tags:
   - web
   - ui
 depends_on:
   - nqr.sa
+attempts: 1
 ---
 
 ## Summary
@@ -24,9 +25,9 @@ The browser half: vendor xterm.js with its fit and WebGL addons, write `assets/t
 - Askama tests for the hooks; a manual check with psql, less and vi, and resize.
 
 ## Acceptance
-- [ ] `node --test` passes; the CSP test in `src/web/tests.rs` still passes for every other page, and a test pins the terminal page's relaxed `style-src`
-- [ ] Manual run against a real stack (the `run` skill): psql works full screen, Ctrl-C interrupts, resizing reflows, closing the tab ends the exec; with WebGL and with the DOM renderer (e.g. Chromium `--disable-3d-apis`), each rendering colours, cursor and spacing correctly under the relaxed policy (the spike ran the DOM renderer only under the strict one), with no CSP violation in the console and the socket allowed by `connect-src 'self'`
-- [ ] clippy clean
+- [x] `node --test` passes; the CSP test in `src/web/tests.rs` still passes for every other page, and a test pins the terminal page's relaxed `style-src`
+- [x] Manual run against a real stack (the `run` skill): psql works full screen, Ctrl-C interrupts, resizing reflows, closing the tab ends the exec; with WebGL and with the DOM renderer (e.g. Chromium `--disable-3d-apis`), each rendering colours, cursor and spacing correctly under the relaxed policy (the spike ran the DOM renderer only under the strict one), with no CSP violation in the console and the socket allowed by `connect-src 'self'`
+- [x] clippy clean
 
 ## References
 - ADR-0076 §1, §2, §9; ADR-0053 (icons), ADR-0054 (design, CSP), ADR-0060

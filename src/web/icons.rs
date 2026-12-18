@@ -41,6 +41,8 @@ pub enum Icon {
     CheckUpdates,
     Update,
     LogOut,
+    /// Open a terminal in a running container (ADR-0076).
+    Terminal,
     /// Close what is open in place: a trace's span details.
     Close,
     /// Show or hide what is under something: a waterfall span's subtree. It points right while
@@ -50,7 +52,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, in sprite order.
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 23] = [
         Icon::Brand,
         Icon::Dashboard,
         Icon::Stacks,
@@ -71,6 +73,7 @@ impl Icon {
         Icon::CheckUpdates,
         Icon::Update,
         Icon::LogOut,
+        Icon::Terminal,
         Icon::Close,
         Icon::Disclosure,
     ];
@@ -103,6 +106,7 @@ impl Icon {
             Icon::CheckUpdates => icondata::LuRefreshCw,
             Icon::Update => icondata::LuDownload,
             Icon::LogOut => icondata::LuLogOut,
+            Icon::Terminal => icondata::LuSquareTerminal,
             Icon::Close => icondata::LuX,
             Icon::Disclosure => icondata::LuChevronRight,
         }
@@ -131,6 +135,7 @@ impl Icon {
             Icon::CheckUpdates => "check-updates",
             Icon::Update => "update",
             Icon::LogOut => "log-out",
+            Icon::Terminal => "terminal",
             Icon::Close => "close",
             Icon::Disclosure => "disclosure",
         }
