@@ -1,6 +1,6 @@
 # ADR-0030: Named podman volumes kept on stack removal; backups documented, not built in (v1)
 
-- Status: Accepted (resolves OQ-03); cross-stack volume name collisions rejected at apply since ADR-0063
+- Status: Accepted (resolves OQ-03); cross-stack volume name collisions rejected at apply since ADR-0063; a single kept volume that no revision in force declares is deleted from the danger zone behind its typed podman name since ADR-0077
 - Date: 2026-11-07
 
 ## Context

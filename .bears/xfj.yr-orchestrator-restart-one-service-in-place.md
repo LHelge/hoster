@@ -4,7 +4,7 @@ title: "Orchestrator: restart one service in place"
 status: open
 priority: P1
 created: "2026-12-18T23:07:06.638714516Z"
-updated: "2026-12-18T23:09:07.640750064Z"
+updated: "2026-12-18T23:24:38.267769145Z"
 tags:
   - orchestrator
   - reconciler
@@ -31,5 +31,5 @@ Restart stops and starts the same container of the same generation: a short gap,
 
 ## References
 - ADR-0077 §4, §5; ADR-0028; ADR-0048 (the gap); ADR-0056 Decision 3; ADR-0038
-- `docs/architecture.md` §5 (the subsection ADR-0077's task adds), §5.5 (grep the headings)
+- `docs/architecture.md` §5.6 (Stopped services, Start and Restart), §5.5 (grep the headings)
 - `src/orchestrator/reconcile.rs` (`Restarts`, `keep_running`, `seen_running`), `src/orchestrator/engine.rs` (`probe_one`, `replace_stop_first` as the model of stop, start, probe under a gap), `src/orchestrator/routes.rs` (`gaps`), `src/orchestrator/monitor.rs`, `src/orchestrator/mod.rs` (the stop and start of `xfj.9v`)

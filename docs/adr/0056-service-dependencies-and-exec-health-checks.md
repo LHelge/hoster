@@ -1,6 +1,6 @@
 # ADR-0056: Services declare `depends_on`; `health.exec` runs a check inside the container
 
-- Status: Accepted (amends ADR-0028, ADR-0038 and ADR-0048)
+- Status: Accepted (amends ADR-0028, ADR-0038 and ADR-0048); a stop also stops the dependents, Start is refused while a dependency is stopped, and a revision making a running or new service depend on a stopped one is rejected, since ADR-0077
 - Date: 2026-11-09
 
 ## Context

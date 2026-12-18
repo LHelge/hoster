@@ -807,11 +807,11 @@ WebGL2 a requirement of the terminal page.
 
 ## OQ-49: Stopping, starting and restarting one service; deleting a single kept volume
 
-**Resolved → ADR-0077** (2026-12-19): decided by the owner in conversation, the first five points
-on 2026-12-18/19 and the ten after them on 2026-12-19, as answers to the open points the plan of
-epic `xfj` raised (OP-1 to OP-10 in its body). The ADR does not exist yet: Bears `xfj.92` writes
-`docs/adr/0077-…` from this list as Accepted and turns this pointer into a link. The paragraphs
-after the list are the question as raised and the options that were not chosen, kept as history.
+**Resolved → [ADR-0077](adr/0077-stopped-services-in-place-restart-and-single-volume-delete.md)**
+(2026-12-19): decided by the owner in conversation, the first five points on 2026-12-18/19 and the
+ten after them on 2026-12-19, as answers to the open points the plan of epic `xfj` raised (OP-1 to
+OP-10 in its body). The ADR states this list as Accepted. The paragraphs after the list are the
+question as raised and the options that were not chosen, kept as history.
 
 1. **Stop is persistent until Start.** A stopped mark per service in the database. The
    reconciler (ADR-0028) leaves a stopped service alone; it survives a hoster restart and a
@@ -863,6 +863,11 @@ defaults into the ADR unless the owner objects: the reminder is a `service_still
 that the notifier records and mails (ADR-0058 mails from events), counted toward its hourly cap;
 there is one reminder per stopped service, so a stop that took dependents along reminds for each;
 and a failed check after Restart ends the gap all the same, so its `Retry-After` 503 cannot last.
+
+**Note (2026-12-19).** Point 4's "The zero-downtime replacement exists as Redeploy" is not true of
+hoster: a redeploy of an unchanged service replaces nothing. See the
+[correction in ADR-0077](adr/0077-stopped-services-in-place-restart-and-single-volume-delete.md#correction-2026-12-19).
+The decision (Restart in place) stands.
 
 **Problem.** hoster could not stop one service of a stack: the reconciler restarts any exited
 container of the current generation within about 15 s (ADR-0028). During a dump-and-restore

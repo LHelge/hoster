@@ -4,7 +4,7 @@ title: "Store: the stopped mark per service, and the service-control event kinds
 status: open
 priority: P1
 created: "2026-12-18T23:06:09.750367648Z"
-updated: "2026-12-18T23:16:32.600833944Z"
+updated: "2026-12-18T23:24:38.319230441Z"
 tags:
   - store
 depends_on:
@@ -31,5 +31,5 @@ The durable half of a stop: which services of a stack the operator stopped, sinc
 
 ## References
 - ADR-0077 §1, §3, §6; ADR-0022; ADR-0052 (reversible migrations); ADR-0055; ADR-0058 §6–§8
-- `docs/architecture.md` §5.1 (the `services` pointer and the commit point), §11
+- `docs/architecture.md` §5.1 (the `services` pointer and the commit point), §5.6 (the stopped mark), §11
 - `migrations/0001_initial.up.sql` (`services`, `deployment_targets`), `migrations/0010_notifications.up.sql`, `src/store/mod.rs` (`services`, `commit_recorded`, `remove_stack_recorded`), `src/store/types.rs` (`ServicePointer`, `EventKind`), `src/store/events.rs`, `src/store/notifications.rs`, `src/store/tests.rs`

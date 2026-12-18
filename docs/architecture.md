@@ -616,8 +616,9 @@ stacks can never overwrite each other's routes (ADR-0035 #1, ADR-0050).
    remove orphans from interrupted deploys (§5.4). A container whose `depends_on` services are not
    yet running and passing is deferred to the periodic reconcile loop, so this step never waits on
    a probe. The loop starts it as a startup start, with no restart record or backoff, even once its
-   hold runs out; in that case it writes the past-hold event (§5.5, ADR-0056).
-6. Build and store the initial `RouteTable`.
+   hold runs out; in that case it writes the past-hold event (§5.5, ADR-0056). A service the
+   operator stopped is left stopped, from its mark in the store (§5.6, ADR-0077).
+6. Build and store the initial `RouteTable`, with the stopped services' overlay (§6.4).
 7. Spawn the Pingora thread and wait for `ExecutionPhase::Running`. If it fails to bind :80/:443,
    exit non-zero so systemd shows the failure.
 8. Start the ACME task (renewals plus any missing certs, the admin host included), the poller, the
@@ -690,15 +691,15 @@ stateDiagram-v2
 | State | Work | Side effects | On failure |
 |---|---|---|---|
 | **Received** | Compare target digests with running ones per service. | none | — |
-| **Validating** | Parse the stack, check route collisions against other stacks' routes, allocate new ports for routed services that change, assign generation *n+1*. Reject a limit whose cgroup controller `user@<uid>.service`'s `cgroup.controllers` does not list (or that file cannot be read); apply runs the same check before resolving images (ADR-0059). | Port allocations reserved (persisted). | → `Rejected`, reservations released. |
+| **Validating** | Parse the stack, check route collisions against other stacks' routes, allocate new ports for routed services that change, assign generation *n+1*. Reject a limit whose cgroup controller `user@<uid>.service`'s `cgroup.controllers` does not list (or that file cannot be read); apply runs the same check before resolving images (ADR-0059). Reject a target revision in which a service that is not stopped (running, or new to the stack) depends on a stopped one (§5.6, ADR-0077 §2), naming both; apply and its preview run the same check, and this one also covers a rollback or redeploy of an older revision. | Port allocations reserved (persisted). | → `Rejected`, reservations released. |
 | **Pulling** | Pull every changed image `repo@digest`, with credentials if configured. Fail if a config file is equal to, under or an ancestor of an image `VOLUME` (ADR-0057). | Images in local storage. | → `Aborting`. |
-| **Starting** | Ensure network `hoster-<stack>`. For each changed **start-phase** service (see below) that is not held back and has no `depends_on` service left to start in this phase, create and start `hoster-<stack>-<svc>-g<n+1>` with labels, the network alias `<svc>`, and `127.0.0.1:<port>` publishing for routed services. | New containers running next to the old ones. | → `Aborting`. |
-| **HealthChecking** | Probe the started start-phase containers concurrently, each by its check (§5.5), until it passes, it times out, or the container exits (the abort names an OOM kill, ADR-0059). As soon as every in-phase dependency of a waiting service has passed, create and start it and probe it too (a start wave). Services held back for the replace phase (below) are not started here. Done when every other start-phase container has passed. | Dependents' containers created and started. | → `Aborting`; dependents not yet started are never created. |
-| **Replacing** | For each changed **replace-phase** service, one at a time in dependency order, name as tie-break (ADR-0048, ADR-0056): publish a `RouteTable` with its routes `Unavailable`, stop the old container (keep it), start the new one, probe it (an exit aborts, naming an OOM kill, ADR-0059). Start each held-back start-phase service, and probe it, once its dependencies have passed, after re-checking that its unchanged dependencies run; a replacement that depends on one waits for it. After a replacement passes, start again, in dependency order, every unchanged service depending on it that was running when the deployment began and has exited since (no restart record), and probe each within its `start_period` before any changed service depending on it starts. Empty when no replace-phase service and no held-back service exists. | Old stop-first containers stopped; new ones running. 503 for their routes meanwhile. | → `Aborting`. |
-| **Switching** | The deploy task calls `transition(id, Healthy)`. The orchestrator rebuilds `RouteTable` with every changed service's new upstream and `store`s it, then writes all per-service pointers in one transaction. | Traffic moves atomically for the whole stack. | Cannot fail once in memory. A persist failure is fatal and logged; the reconciler fixes it at next start. |
-| **Draining** | Wait for `old_upstream.inflight == 0`, polled every 100 ms, or for the per-stack drain timeout. Keep-alive connections that are idle at Pingora's upstream pool are fine. New requests already go to the new upstream, and the old container is only stopped after this state. | none | Timeout → proceed; long-lived requests (SSE, WebSockets) get cut. |
-| **CleaningUp** | Stop old containers (SIGTERM, then the stop timeout), remove them, release their ports. | Old generation gone. | → `LiveWithWarnings`. The reconciler garbage-collects later. |
-| **Aborting** | Stop and remove the new generation's containers in reverse creation order, start any stop-first containers that `Replacing` stopped, in the dependency order of the last committed deployment's revision (order only: edges to services without a current pointer are ignored, and nothing waits for running or health; whatever does not come up is left to the reconciler), restore their routes, release reserved ports. | Back to the previous state. | Leftovers labelled with the aborted generation are GC'd by the reconciler. |
+| **Starting** | Ensure network `hoster-<stack>`. For each changed **start-phase** service (see below) that is not held back and has no `depends_on` service left to start in this phase, create and start `hoster-<stack>-<svc>-g<n+1>` with labels, the network alias `<svc>`, and `127.0.0.1:<port>` publishing for routed services. A **stopped** changed service (§5.6) is created here with the rest (ports allocated, config files uploaded, volumes ensured) but **not started**, whatever its phase and dependencies. | New containers running next to the old ones; a stopped service's new container `Created`, never started. | → `Aborting`. |
+| **HealthChecking** | Probe the started start-phase containers concurrently, each by its check (§5.5), until it passes, it times out, or the container exits (the abort names an OOM kill, ADR-0059). As soon as every in-phase dependency of a waiting service has passed, create and start it and probe it too (a start wave). Services held back for the replace phase (below) are not started here. Done when every other start-phase container has passed. A stopped service is never probed, and no service waits on it: its dependents are stopped too (§5.6). | Dependents' containers created and started. | → `Aborting`; dependents not yet started are never created. |
+| **Replacing** | For each changed **replace-phase** service, one at a time in dependency order, name as tie-break (ADR-0048, ADR-0056): publish a `RouteTable` with its routes `Unavailable`, stop the old container (keep it), start the new one, probe it (an exit aborts, naming an OOM kill, ADR-0059). Start each held-back start-phase service, and probe it, once its dependencies have passed, after re-checking that its unchanged dependencies run; a replacement that depends on one waits for it. After a replacement passes, start again, in dependency order, every unchanged service depending on it that was running when the deployment began and has exited since (no restart record), and probe each within its `start_period` before any changed service depending on it starts. Empty when no replace-phase service and no held-back service exists. A stopped stop-first service with a previous generation is not in the replace phase: its old container is already exited and its new one was created in `Starting`, so it opens no gap. An unchanged stopped service was not running when the deployment began, so it is never started here. | Old stop-first containers stopped; new ones running. 503 for their routes meanwhile. | → `Aborting`. |
+| **Switching** | The deploy task calls `transition(id, Healthy)`. The orchestrator rebuilds `RouteTable` with every changed service's new upstream and `store`s it, then writes all per-service pointers in one transaction, a stopped service's never-started container included; its stopped mark and `stopped_at` are untouched, and a service the target removes from the stack loses its mark in the same transaction. A stopped service's routes stay on the stopped overlay (§6.1). | Traffic moves atomically for the whole stack. | Cannot fail once in memory. A persist failure is fatal and logged; the reconciler fixes it at next start. |
+| **Draining** | Wait for `old_upstream.inflight == 0`, polled every 100 ms, or for the per-stack drain timeout. Keep-alive connections that are idle at Pingora's upstream pool are fine. New requests already go to the new upstream, and the old container is only stopped after this state. A stopped service has no old upstream in service, so nothing is waited for it. | none | Timeout → proceed; long-lived requests (SSE, WebSockets) get cut. |
+| **CleaningUp** | Stop old containers (SIGTERM, then the stop timeout), remove them, release their ports. A stopped service's old container is already exited and is removed the same way. The deployment's events name each stopped service as skipped (`db: deployed, kept stopped`), and it ends `Live` (ADR-0077 §3). | Old generation gone. | → `LiveWithWarnings`. The reconciler garbage-collects later. |
+| **Aborting** | Stop and remove the new generation's containers in reverse creation order, start any stop-first containers that `Replacing` stopped, in the dependency order of the last committed deployment's revision (order only: edges to services without a current pointer are ignored, and nothing waits for running or health; whatever does not come up is left to the reconciler), restore their routes, release reserved ports. A stopped service's new container is removed like any other, and its old one is never started: `Replacing` never stopped it, and it stays stopped at its old pointer. | Back to the previous state. | Leftovers labelled with the aborted generation are GC'd by the reconciler. |
 
 Non-routed services (no ports, e.g. a worker) follow the same sequence. They have no upstream to
 swap, so "Switching" only records the new generation and draining is skipped. Services that must
@@ -731,7 +732,7 @@ exactly as before: everything starts in `Starting` and `HealthChecking` only pro
   running then and has exited since: no restart record, backoff or event. Each is probed with its
   own check within its `start_period` before any held-back or replace-phase service depending on
   it starts, so `app` never starts against a `cache` still starting up; a failed probe aborts the
-  deploy (ADR-0056 2.4). An unchanged service that was already stopped (in reconciler
+  deploy (ADR-0056 2.4). An unchanged service that had already exited (in reconciler
   backoff or crash looping) is left to the reconciler and its crash-loop accounting.
 - A dependency that has never run (awaiting its first digest, `ServiceState::AwaitingFirstDigest`)
   and is not part of the deployment is ignored, as the reconciler ignores a dependency without a
@@ -746,6 +747,12 @@ exactly as before: everything starts in `Starting` and `HealthChecking` only pro
   in this deployment, not only its dependency's. A replace-phase service's start-phase dependencies
   have all passed already, except held-back ones, which `Replacing` starts before it.
 - There is no deploy-wide timeout: a dependency chain takes the sum of its probe times.
+- A service the operator **stopped** (§5.6, ADR-0077 §3) stays in the plan as a changed service
+  when its target differs, but takes part in no start wave, hold or replacement: it is created in
+  `Starting` and committed without a start or a probe. Its unchanged dependencies are not checked
+  for running, since it does not start. No non-stopped service can depend on it (`Validating`
+  rejects such a revision), so nothing waits on it, and nothing is held back for it. A target equal
+  to what a stopped service's pointer already has is no change, as for any service (§5.2).
 - Inside a deployment, dependencies and checks come from its target revision. Everywhere else (the
   reconciler and its gate, the monitor, and `Aborting`'s restart order) they come from the
   revision of the last committed deployment, the source `committed_definition` already uses for
@@ -821,6 +828,18 @@ Each persisted state tells the reconciler what to do at startup:
 
 The per-service current pointers are the one durable fact that decides which containers are
 routed. Writing them in one transaction is the commit point of a deploy (§5.1).
+
+**Stopped services (ADR-0077).** The stopped mark is in the store, written before a Stop touches
+a container (§5.6), so recovery needs no deployment state for it: `recover()` and every later
+pass skip a marked service's current container (no start, no restart record, no "waiting for"),
+and the routes are rebuilt with its stopped overlay (§6.4). In the rows above, "start any stopped
+stop-first containers of the previous generation" never starts a marked service's container, which
+the deployment did not stop. A current container in state `Created`, never started, is normal for
+a stopped service whose pointer a deployment moved, and is not a leftover. A crash in the middle
+of a Stop leaves the services marked and some containers still running; the first pass stops
+them (a marked service's running current container is stopped, dependents first), so a Stop is
+finished, never undone. A crash in the middle of a Start or Restart leaves the mark cleared (or
+never set) and the container to the reconciler as usual.
 
 ### 5.5 Health checks and exec probes
 
@@ -940,6 +959,100 @@ the monitor's current status, so a later flap or a stuck check does not hold dep
 Containers are created with `Healthcheck {Test: ["NONE"]}`, so podman never runs a check of its
 own.
 
+### 5.6 Stopped services, Start and Restart (ADR-0077)
+
+The operator can stop one service of a stack until Start, start it again, and restart it in
+place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhook), methods on
+`Orchestrator` and on `Acting` (`orchestrator.by(&operator)`) so the event names the operator.
+
+- **The stopped mark.** One row per stopped (stack, service) in its own `STRICT` table of
+  `hoster.db`, cascading from `stacks`: `stopped_at` (ms since the epoch), the operator's login,
+  and a nullable `reminded_at` for the 24 h reminder (§11). It is not a column of `services`,
+  because the commit point rewrites the pointer rows (§5.1) and must leave the mark and its
+  `stopped_at` alone. Start deletes the row. A commit that removes the service from the stack
+  drops its row in the same transaction, and removing the stack drops all of them.
+- **The slot.** Each action holds the stack's slot as a reconcile pass does (`Slot::reconciling`),
+  so a deployment and the reconciler never touch the same containers at once (ADR-0077 §5). It is
+  refused with the stack-busy error while a deployment of the stack is active, and with the
+  removal error while the stack is being removed. It waits for a reconcile pass, or another
+  service action of the same stack, that holds the slot. A deployment submitted meanwhile waits as
+  the pending one (§5.2) and runs when the action ends. The volume delete of §8 holds the slot the
+  same way.
+- **Which services.** Only a service with a current pointer (it has been deployed) can be
+  stopped, started or restarted; an unknown stack or service and a never-deployed one get their
+  own errors. Dependencies, `stop_timeout` and checks come from the last committed deployment's
+  revision, as for the reconciler (§5.1).
+
+**Stop**, for a service `db`:
+
+1. Work out `db` and every service that depends on it, transitively. Services already marked are
+   left out; when none is left, the call succeeds with nothing to do.
+2. In one transaction, mark them all with the same `stopped_at` and login, and write one
+   `service_stopped` event that lists them (§11). This comes **before** any container is touched,
+   so a crash from here on is finished by the reconciler, never undone (§5.4).
+3. Publish a `RouteTable` with the stopped overlay for each of them: their routes answer a plain
+   503 without `Retry-After` (§6.1).
+4. Stop their current containers, dependents first in reverse dependency order (name as
+   tie-break), each with its service's `stop_timeout`. The containers are kept, exited. An
+   already exited one is left as it is.
+5. Reset each one's reconciler restart state and monitor status without an event of its own: an
+   open crash loop or unhealthy state just ends, and the notifier closes its problem silently from
+   the `service_stopped` event (§11). Open terminals in the containers end with
+   `container stopped` (§14).
+6. Return the services stopped, for the UI.
+
+**Start**, for one stopped service:
+
+1. Refused while one of its own dependencies is stopped, naming it ("db is stopped; start it
+   first"); nothing changes. Start of a service that is not stopped does nothing. A current
+   pointer without a container is refused, naming it.
+2. Delete its mark. Its dependents keep theirs: Start never starts them.
+3. Start its **current** container. After a deployment that ran while it was stopped, that is the
+   newest target's container, created and never started (§5.1).
+4. Probe it with its check within `start_period`, as a deployment's probe does (`probe_one`,
+   §5.5's exec slots). The routes keep the stopped 503 while the probe runs.
+5. Replace the stopped overlay with the container's upstream, whether the probe passed or not,
+   and reset the monitor status to `Unknown` as any (re)start does (§5.5).
+6. Write one `service_started` event with the outcome, and return it: passed, or did not pass
+   with the probe's reason. A failed check is reported and nothing rolls back: the mark stays
+   deleted and the service is left to the monitor and the reconciler (ADR-0077 §3).
+
+**Restart**, for one service that is not stopped:
+
+1. Refused for a stopped service (Start is the action for it), and like Start for a pointer
+   without a container.
+2. Publish a `RouteTable` with the service in its gap: 503 with `Retry-After`, the stop-first
+   gap's overlay (§6.1).
+3. Stop the container with its `stop_timeout` (an exited one, in reconciler backoff, is left as
+   it is), then start **the same container**: same id, same generation.
+4. Probe it within `start_period`, as Start does.
+5. End the gap whether the probe passed or not: the routes point at the container again, which
+   may then answer 502 (ADR-0077 §4, a default).
+6. Write no restart record and count nothing toward the crash-loop budget. Reset the service's
+   backoff and its monitor status to `Unknown`, as a (re)start resets them (ADR-0056). A crash
+   loop that was open ends by the reconciler's ordinary rule.
+7. Write one `service_restarted` event with the outcome, and return it. Dependents are not
+   touched.
+
+**What skips a stopped service.**
+
+- The **reconciler** (`recover()` and every pass): no start, no restart record, no backoff, no
+  "waiting for", and no warning about a never-started `Created` current container. It still
+  retires the service's old generations. A marked service whose current container runs (a crash
+  during a Stop, §5.4, or a `podman start` by hand) is stopped by the pass, dependents first,
+  without a restart record (ADR-0077 §1, a default). The gate never meets a running
+  service with a stopped dependency (ADR-0077 §2); if it does all the same (a mark edited by
+  hand), it holds the dependent as for a dependency that is not running, and logs why.
+- The **health monitor** does not probe it and writes no health change for it. The **resource
+  sampler** has no sample for it, shown as `—` (§13).
+- **Deployments** create and commit its new container without starting or probing it (§5.1).
+- **Terminals** cannot be opened in it: its container does not run (§14).
+
+**Status.** `Orchestrator::status` reports a stopped service as
+`orchestrator::ServiceState::Stopped` with its generation, digest, since when and by whom, and the
+stack as "N stopped". It is a neutral state: not a problem, not counted among the dashboard's
+problems, and never hiding a real problem of another service of the stack. Each action sends `UiEvent` nudges so open pages update.
+
 ## 6. Routing
 
 ### 6.1 RouteTable structure
@@ -964,9 +1077,18 @@ struct RouteEntry {
 enum Target {
     Loopback(Arc<Upstream>),                   // a routed service: 127.0.0.1:<port>, inflight counter (§3.2)
     Unix(Arc<UnixUpstream>),                   // the admin app on its Unix socket (ADR-0031); HttpPeer::new_uds
-    Unavailable { retry_after: Duration },     // a stop-first service in its gap: 503 + Retry-After (ADR-0039, ADR-0032)
+    Unavailable { retry_after: Option<Duration> }, // 503: Some = a gap, with Retry-After; None = a stopped service (ADR-0077)
 }
 ```
+
+`Target::Unavailable` covers two states with one error path. A stop-first service in its gap
+(ADR-0039, ADR-0032), and a service in a Restart's gap (§5.6), answer 503 with `Retry-After`: the
+gap ends within seconds. A service the operator **stopped** answers a plain 503 without
+`Retry-After`, since a stop has no known end (ADR-0077 §1). Both use the same 503 page, carry the
+route's HSTS as hoster's other error pages for a route do (ADR-0075), are counted and logged as
+any 503 hoster answers itself, and answer WebSocket upgrades the same way. A stopped service keeps
+its (host, prefix) in the collision check. In the orchestrator's desired state these are
+`routing::ServiceState::Gap` and `routing::ServiceState::Stopped`, next to `Live`.
 
 The three target kinds exist from the first version of the table. The admin host entry is
 injected by `RouteTable::build` from config, not declared by any stack, and takes part in the
@@ -1040,11 +1162,15 @@ its own header (§9).
    - a deploy reaches `Switching`
    - a stop-first service enters its gap in `Replacing` (its routes become `Unavailable`), and
      when an abort restores it
+   - a Stop puts services on the stopped overlay, a Start replaces it with the upstream after
+     the probe, and a Restart opens and ends its gap (§5.6)
    - a stack is removed
    - reconciliation at startup
    - a rollback
 2. **Input.** The build reads the orchestrator's in-memory desired state: for each stack, the
-   current generation's upstreams and its routes.
+   current generation's upstreams and its routes, with two overlays: the gaps, and the stopped
+   services. The stopped overlay is restored at startup from the marks in the store
+   (`restore_routes`) and kept across a commit of the stack; the gaps are in memory only.
 3. **Build.** `RouteTable::build(&desired) -> Result<RouteTable, CollisionError>` is a pure
    function, unit-testable without Pingora.
    - It runs the same collision check as validation as a last line of defense.
@@ -1150,6 +1276,22 @@ certs/<host>/meta.json     # not_after, issued_at, CA directory, ARI cert id
   whose container or volume part equals another stack's, counting the labelled volumes kept from
   removed stacks. A deploy also refuses to mount a volume labelled for another stack. Containers
   are only ever found by labels, never by name.
+- **Deleting volumes.** Volumes are created on first use and kept when a stack is removed
+  (ADR-0030). There are two ways to delete them, both from the stack's danger zone:
+  - **With the stack.** Removing a stack can also delete every volume its revisions declared,
+    behind typing the stack name; once removed, its kept volumes can be deleted the same way
+    (`remove_leftover_volumes`).
+  - **One kept volume of a live stack** (ADR-0077 §7), behind typing its podman name
+    (`hoster-shop-pgdata`). Deletable is a volume that some revision of the stack declared
+    (`Orchestrator::volumes`) and that neither the active revision nor the last committed
+    deployment's revision declares; the danger zone lists the others without a button and says
+    why. The name must be this stack's by both that list and the volume's `hoster.stack` label,
+    so a crafted name cannot reach another stack's or an unmanaged volume. The delete holds the
+    stack's slot (§5.6), so it is refused while a deployment is active and no deployment can start
+    mounting the volume meanwhile. It is never forced: podman's "in use" (an old generation's
+    leftover, or a stopped service's kept container, §5.6) is refused, naming the volume and the
+    container. A volume already gone is reported as such, not as an error. It writes one
+    `volume_deleted` event (§11).
 - **Service discovery.** Each container joins its stack network with the alias `<service>`, so
   `http://storage:9000` works inside the stack through netavark/aardvark-dns. During a deploy's
   overlap window, the alias resolves to both generations.
@@ -1306,6 +1448,30 @@ same card on each stack's overview, and the Events page at `/activity`.
   `terminal_opened`, `terminal_closed`, `file_downloaded` and `file_uploaded` (ADR-0076 §7)
   through `TerminalEvents` and `FileEvents`, with a typed `TerminalCloseReason`; the command and
   an `error: …` reason go through `secrets::Redactor`, the redactor §5.5 uses for exec output.
+- **Service controls (ADR-0077).** The orchestrator writes the operator kinds of §5.6 and §8
+  through `OperatorEvents`, each with the operator's login and the stack's page as subject:
+  `service_stopped` (info; written with the marks in one transaction, and listing every service
+  the stop marked, the dependents included, in a form the notifier reads without parsing the
+  message), `service_started` and `service_restarted` (info, `warning` when the check did not
+  pass; each with the outcome), and `volume_deleted` (warning; the volume's podman name). They are
+  in the Events page's `operator` group. The **notifier** writes `service_still_stopped`
+  (warning), the 24 h reminder below, in the same group as the stop it reminds of.
+- **The stopped reminder (ADR-0077 §6).** On its usual wake-ups (the `ui_events` nudge and the
+  one-minute timer, ADR-0058 §6) the notifier asks the store for marks stopped more than 24 hours
+  ago with no `reminded_at`. For each, one transaction writes a `service_still_stopped` event
+  ("shop: api has been stopped for 24 hours (stopped by `lhelge`)") and sets `reminded_at`; the
+  notifier then mails that event as any other, so the 20-mails-an-hour cap and §9's retry and
+  `NotificationFailed` apply, and a delivery that fails for good, or falls beyond the cap, is
+  not tried again. A reminded mark is never due again; Start deletes the mark, which cancels a
+  pending reminder, and a later stop is a new row and a new 24 hours. A stop that took
+  dependents along reminds for each of them. With notifications off nothing is written or marked;
+  when they are switched on, marks already older than 24 hours get `reminded_at` without an
+  event. ADR-0058's one-hour staleness rule does not swallow a reminder that became due while
+  hoster was down: the event is written when the notifier next runs, so it is fresh. Triage puts
+  `service_still_stopped` in a mailed set of its own, not a problem key: it has no recovery and
+  no 24 h repeat. `service_stopped`, `service_started`, `service_restarted` and `volume_deleted`
+  are never mailed; a `service_stopped` past the cursor closes the open crash-loop and unhealthy
+  problem keys of each service it lists, in the cursor's transaction, without a mail.
 - **Retention.** `EventLog::run_retention` deletes rows older than 30 days once at startup and
   then daily, except the newest row, so event ids (no AUTOINCREMENT) are never reused below the
   notifier's cursor. It is not configurable. Down-migrating drops the table and the history.

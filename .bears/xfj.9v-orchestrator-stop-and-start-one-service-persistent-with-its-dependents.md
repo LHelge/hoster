@@ -4,7 +4,7 @@ title: "Orchestrator: stop and start one service (persistent, with its dependent
 status: open
 priority: P1
 created: "2026-12-18T22:27:20.367096248Z"
-updated: "2026-12-18T23:06:33.393031281Z"
+updated: "2026-12-18T23:24:38.213390922Z"
 tags:
   - orchestrator
   - reconciler
@@ -37,5 +37,5 @@ The operator can stop one service of a stack and start it again. A stop lasts un
 
 ## References
 - ADR-0077 §1, §2, §3 (Start), §5, §6; ADR-0028; ADR-0056 Decision 3; ADR-0050; ADR-0076 §5
-- `docs/architecture.md` §5 (the stopped-services subsection ADR-0077's task adds), §5.4, §6.4 (grep the headings)
+- `docs/architecture.md` §5.6 (Stopped services, Start and Restart), §5.4, §6.1, §6.4 (grep the headings)
 - `src/orchestrator/mod.rs` (`Slot`, `ReconcileClaim`, `Acting`, `status`, `ServiceState`, `remove_by` as the model of an operator action), `src/orchestrator/reconcile.rs` (`pass_stack`, `gate`, `keep_running`, `recover`), `src/orchestrator/monitor.rs`, `src/orchestrator/routes.rs` (`gaps`, `restore_routes`), `src/orchestrator/event_log.rs` (`OperatorEvents`), `src/orchestrator/reconcile_tests.rs`

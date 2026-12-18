@@ -1,14 +1,15 @@
 ---
 id: xfj.92
 title: "ADR-0077: stopped services, in-place restart and single volume delete; index and architecture"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:05:44.960686590Z"
-updated: "2026-12-18T23:16:32.579075320Z"
+updated: "2026-12-18T23:24:51.242296331Z"
 tags:
   - docs
 depends_on:
   - xfj.rw
+attempts: 1
 ---
 
 ## Summary
@@ -32,11 +33,11 @@ Writes the owner's decisions down as one **Accepted** ADR, the next number after
 - `docs/architecture.md`: a new subsection of §5 for stopped services, Start and Restart (what each does step by step, which slot it holds, what the reconciler and monitor skip), and the deploy table of §5.1 where a stopped service changes a state's work (`Validating`, `Starting`, `HealthChecking`, `Replacing`, `Switching`, `Draining`, `CleaningUp`, `Aborting`); §5.4 (crash recovery: the mark is in the store, so `recover()` skips it; a never-started `Created` current container is normal for a stopped service); §6.1/§6.4 (the stopped overlay and its plain 503 next to the gap); §8 (volume delete beside stack removal); §11 (the new event kinds and their producers, the reminder event included).
 
 ## Acceptance
-- [ ] ADR-0077 is Accepted, states each of the epic's 15 decided points and the three settled details, and lists the rejected alternatives
-- [ ] The index row exists and the amended ADRs carry a status note; no other text of an accepted ADR changed
-- [ ] `docs/architecture.md` §5, §6, §8 and §11 describe the behaviour the code tasks implement, with no contradiction left in §5.1's table
-- [ ] OQ-49 links to the ADR
-- [ ] No code changed; nothing under `site/` changed
+- [x] ADR-0077 is Accepted, states each of the epic's 15 decided points and the three settled details, and lists the rejected alternatives
+- [x] The index row exists and the amended ADRs carry a status note; no other text of an accepted ADR changed
+- [x] `docs/architecture.md` §5, §6, §8 and §11 describe the behaviour the code tasks implement, with no contradiction left in §5.1's table
+- [x] OQ-49 links to the ADR
+- [x] No code changed; nothing under `site/` changed
 
 ## References
 - Epic `xfj` body ("Decided", "Details the ADR task settles", "Assumptions"); OQ-49 in `docs/open-questions.md` (read only that entry)
