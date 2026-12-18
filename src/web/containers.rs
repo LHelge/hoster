@@ -42,9 +42,9 @@ use super::auth::{Auth, Session};
 use super::pages::{Flash, FlashKind, Layout, Page, Section, Shell};
 use super::stacks::Stacks;
 use crate::runtime::{
-    ContainerId, ContainerInfo, ContainerRuntime, EngineInfo, LeftoverTerminal, LogLine,
-    LogOptions, LogStream, RuntimeError, ShProbe, TerminalEnding, TerminalSession, TerminalSpec,
-    label,
+    ContainerId, ContainerInfo, ContainerRuntime, Download, EngineInfo, FileName, LeftoverTerminal,
+    LogLine, LogOptions, LogStream, MountedVolume, RuntimeError, ShProbe, TerminalEnding,
+    TerminalSession, TerminalSpec, TransferPath, Upload, Uploaded, label,
 };
 
 /// What the container pages need from the runtime. Unlike [`ContainerRuntime`] it is
@@ -90,6 +90,32 @@ pub trait ContainerSource: Send + Sync + 'static {
         &self,
         terminal: &LeftoverTerminal,
     ) -> Result<TerminalEnding, RuntimeError>;
+
+    /// One file read out of a running container; see [`ContainerRuntime::download`].
+    async fn download(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Download, RuntimeError>;
+
+    /// One file written into a running container; see [`ContainerRuntime::upload`].
+    async fn upload(&self, id: &ContainerId, upload: &Upload) -> Result<Uploaded, RuntimeError>;
+
+    /// Whether a file may be written there; see [`ContainerRuntime::check_upload`].
+    async fn check_upload(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> Result<(), RuntimeError>;
+
+    /// The volume a path in a container is in; see [`ContainerRuntime::volume_at`].
+    async fn volume_at(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Option<MountedVolume>, RuntimeError>;
 }
 
 #[async_trait::async_trait]
@@ -155,6 +181,36 @@ impl<R: ContainerRuntime> ContainerSource for R {
         terminal: &LeftoverTerminal,
     ) -> Result<TerminalEnding, RuntimeError> {
         ContainerRuntime::end_leftover_terminal(self, terminal).await
+    }
+
+    async fn download(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Download, RuntimeError> {
+        ContainerRuntime::download(self, id, path).await
+    }
+
+    async fn upload(&self, id: &ContainerId, upload: &Upload) -> Result<Uploaded, RuntimeError> {
+        ContainerRuntime::upload(self, id, upload).await
+    }
+
+    async fn check_upload(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> Result<(), RuntimeError> {
+        ContainerRuntime::check_upload(self, id, dir, name, overwrite).await
+    }
+
+    async fn volume_at(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Option<MountedVolume>, RuntimeError> {
+        ContainerRuntime::volume_at(self, id, path).await
     }
 }
 

@@ -1,0 +1,43 @@
+{#- File transfer (src/web/terminals/transfer.rs, ADR-0076 §8): a GET form that downloads one file
+    and a multipart form that uploads one, without JavaScript and without `sh` in the image. The
+    upload carries the CSRF token as its first field, and its file field comes last, so hoster
+    checks the token, the directory and the generation before it reads the file. Beside the
+    terminal the forms answer in a new tab, so the terminal stays open. -#}
+<section class="card transfer" aria-labelledby="transfer-title">
+  <header class="card-head">
+    <h2 id="transfer-title">Files</h2>
+    <span class="card-note">one file at a time, into or out of the running container</span>
+  </header>
+  {%- if transfer.generations.is_empty() %}
+  <p class="card-body muted">{{ service }} is not running.</p>
+  {%- else %}
+  <form class="card-body transfer-form" method="get" action="{{ transfer.download_url() }}"{% if transfer.beside_terminal %} target="_blank"{% endif %}>
+    <fieldset class="transfer-fields">
+      <legend>Download</legend>
+      <label>Generation <select name="generation">
+        {%- for option in transfer.generations %}
+        <option value="{{ option.generation }}"{% if option.selected %} selected{% endif %}>g{{ option.generation }} · {{ option.container }}{% if option.current %} (current){% endif %}</option>
+        {%- endfor %}
+      </select></label>
+      <label class="transfer-path">Path <input type="text" name="path" value="{{ transfer.path }}" placeholder="/var/lib/postgresql/data/b3.dump" required autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Download</button>
+    </fieldset>
+  </form>
+  <form class="card-body transfer-form" method="post" enctype="multipart/form-data" action="{{ transfer.upload_url() }}"{% if transfer.beside_terminal %} target="_blank"{% endif %}>
+    <input type="hidden" name="csrf" value="{{ transfer.csrf }}">
+    <fieldset class="transfer-fields">
+      <legend>Upload</legend>
+      <label>Generation <select name="generation">
+        {%- for option in transfer.generations %}
+        <option value="{{ option.generation }}"{% if option.selected %} selected{% endif %}>g{{ option.generation }} · {{ option.container }}{% if option.current %} (current){% endif %}</option>
+        {%- endfor %}
+      </select></label>
+      <label class="transfer-path">Directory <input type="text" name="dir" value="{{ transfer.dir }}" placeholder="/tmp" required autocomplete="off" spellcheck="false"></label>
+      <label class="transfer-check"><input type="checkbox" name="overwrite" value="on"> Replace an existing file</label>
+      <label class="transfer-file">File <input type="file" name="file" required></label>
+      <button type="submit" class="primary">Upload</button>
+    </fieldset>
+    <p class="muted transfer-note">At most {{ transfer.max_upload() }}, owned by the container's user, mode 0644. A file in a volume stays across deploys; anywhere else it is in the container's own layer, which a redeploy discards.</p>
+  </form>
+  {%- endif %}
+</section>

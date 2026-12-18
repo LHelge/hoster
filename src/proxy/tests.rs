@@ -66,6 +66,8 @@ fn upstream_app(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/upload", post(upload))
         .route("/download/{bytes}", get(download))
+        .route("/upload-late/{ms}", post(upload_late))
+        .route("/download-late/{bytes}/{ms}", get(download_late))
         .route("/sse", get(sse))
         .route("/slow/{ms}", get(slow))
         .route("/ws", any(ws))
@@ -109,6 +111,21 @@ async fn download(Path(bytes): Path<usize>) -> Response {
         Ok::<_, Infallible>(Bytes::from_static(&ZEROS[..len]))
     }));
     Body::from_stream(stream).into_response()
+}
+
+/// Counts the request body without holding it, then waits `ms` before answering, as hoster's
+/// file upload answers only once the spooled file is in the container.
+async fn upload_late(Path(ms): Path<u64>, req: Request) -> String {
+    let count = upload(req).await;
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    count
+}
+
+/// Waits `ms`, then streams `bytes` zero bytes, as hoster's file download starts only once
+/// podman's archive answered.
+async fn download_late(Path((bytes, ms)): Path<(usize, u64)>) -> Response {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    download(Path(bytes)).await
 }
 
 /// One event, then a second once the test releases it.
@@ -2615,6 +2632,68 @@ async fn admin_websockets_outlive_the_default_read_timeout() {
         .expect("the connection ends within 5 s")
         .ok();
     assert!(rest.is_empty(), "{rest:?}");
+}
+
+/// File transfer rides on the admin route too (ADR-0076 §8): over the Unix socket a large
+/// request body is streamed to the admin app, which answers only after a silence longer than the
+/// proxy's default read timeout (hoster spools the whole upload and waits for podman), and a
+/// large response that starts after such a silence is streamed back; neither is buffered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_file_transfers_stream_and_outlive_the_default_read_timeout() {
+    const BYTES: usize = 256 * 1024 * 1024;
+    let short = Timeouts {
+        read: Duration::from_millis(300),
+        ..Timeouts::default()
+    };
+    let h = Harness::start_with(short).await;
+    let watch = RssWatch::start();
+
+    let mut client = h.connect("admin.example.com").await;
+    client
+        .write(
+            format!(
+                "POST /upload-late/1000 HTTP/1.1\r\nHost: admin.example.com\r\n\
+                 Content-Length: {BYTES}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut left = BYTES;
+    while left > 0 {
+        let n = left.min(CHUNK);
+        client.write(&ZEROS[..n]).await;
+        left -= n;
+    }
+    let reply = client.reply().await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.text(),
+        BYTES.to_string(),
+        "the app got the whole upload"
+    );
+
+    let mut client = h.connect("admin.example.com").await;
+    client
+        .write(
+            format!(
+                "GET /download-late/{BYTES}/1000 HTTP/1.1\r\nHost: admin.example.com\r\n\
+                 Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+    let (status, headers) = client.head().await;
+    assert_eq!(status, 200);
+    let mut received = 0;
+    client.body(&headers, |chunk| received += chunk.len()).await;
+    assert_eq!(received, BYTES, "the client got the whole download");
+
+    let growth = watch.growth();
+    let limit = (BYTES / 2).min(MEMORY_SLACK);
+    assert!(
+        growth < limit,
+        "memory grew by {growth} bytes while streaming {BYTES}"
+    );
 }
 
 /// Resident set size of this process.

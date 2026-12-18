@@ -9,7 +9,7 @@
         <td class="mono nowrap">{{ other.port }}</td>
         <td class="num">{% if let Some(generation) = other.generation %}{{ generation }}{% else %}—{% endif %}</td>
         <td class="num">{% if let Some(up) = other.up %}<span title="{{ up.title(stack.now()) }}">{{ up }}</span>{% else %}—{% endif %}</td>
-        <td class="row-actions">{% if let Some(terminal) = other.terminal %}<a class="mono" href="{{ terminal }}">{{ crate::web::Icon::Terminal }}terminal<span class="visually-hidden"> in {{ other.name }}</span></a>{% endif %}<a class="mono" href="{{ other.logs }}">logs<span class="visually-hidden"> of {{ other.name }}</span></a></td>
+        <td class="row-actions">{% if let Some(terminal) = other.terminal %}<a class="mono" href="{{ terminal }}">{{ crate::web::Icon::Terminal }}terminal<span class="visually-hidden"> in {{ other.name }}</span></a>{% endif %}{% if let Some(files) = other.transfer %}<a class="mono" href="{{ files }}">files<span class="visually-hidden"> of {{ other.name }}</span></a>{% endif %}<a class="mono" href="{{ other.logs }}">logs<span class="visually-hidden"> of {{ other.name }}</span></a></td>
       </tr>
 {%- endmacro %}
 {% block title %}Stack {{ stack.name }}{% endblock %}
@@ -75,7 +75,7 @@
         <td class="mono nowrap">{{ service.port }}</td>
         <td class="num">{% if let Some(generation) = service.generation %}{{ generation }}{% else %}—{% endif %}</td>
         <td class="num">{% if let Some(up) = service.up %}<span title="{{ up.title(stack.now()) }}">{{ up }}</span>{% else %}—{% endif %}</td>
-        <td class="row-actions">{% if let Some(terminal) = service.terminal %}<a class="mono" href="{{ terminal }}">{{ crate::web::Icon::Terminal }}terminal<span class="visually-hidden"> in {{ service.name }}</span></a>{% endif %}{% if service.has_log %}<a class="mono" href="{{ service.logs }}">logs<span class="visually-hidden"> of {{ service.name }}</span></a>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="row-actions">{% if let Some(terminal) = service.terminal %}<a class="mono" href="{{ terminal }}">{{ crate::web::Icon::Terminal }}terminal<span class="visually-hidden"> in {{ service.name }}</span></a>{% endif %}{% if let Some(files) = service.transfer %}<a class="mono" href="{{ files }}">files<span class="visually-hidden"> of {{ service.name }}</span></a>{% endif %}{% if service.has_log %}<a class="mono" href="{{ service.logs }}">logs<span class="visually-hidden"> of {{ service.name }}</span></a>{% else %}<span class="muted">—</span>{% endif %}</td>
       </tr>
       {%- for other in service.others %}
       {%- call container_row(other, false) %}{% endcall %}

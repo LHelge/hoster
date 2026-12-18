@@ -106,15 +106,11 @@ pub use updates::{StackUpdates, UpdateChoice, UpdateOffer};
 use certs::CertHosts;
 pub use certs::CertStatus;
 use engine::{Run, Target};
-#[allow(
-    unused_imports,
-    reason = "written by the file transfer handlers (nqr.by)"
-)]
-pub use event_log::FileEvents;
 use event_log::OperatorEvents;
 pub use event_log::{
     EventLog, EventTopic, HosterEvents, NotificationEvents, Operator, RegistryEvents, UpdateEvents,
 };
+pub use event_log::{FileEvents, FileSize};
 pub use event_log::{TerminalCloseReason, TerminalEvents};
 #[cfg_attr(
     not(test),

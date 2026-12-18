@@ -141,6 +141,7 @@ impl TestApp {
         );
         let mut app = WebApp::new(
             Auth::new(settings, store.clone(), client),
+            &dir.path().join("state"),
             runtime.clone(),
             certificates.clone(),
             stacks.clone(),
@@ -818,6 +819,24 @@ fn paths_are_classified() {
     assert_eq!(Access::from("/"), Access::Admin);
     assert_eq!(Access::from("/shell/host"), Access::Poll);
     assert_eq!(Access::from("/shell/hostx"), Access::Admin);
+    assert_eq!(
+        Access::from("/stacks/notes/services/api/files/download"),
+        Access::Download
+    );
+    assert_eq!(
+        Access::from("/stacks/notes/services/api/files/upload"),
+        Access::Upload
+    );
+    for path in [
+        "/stacks/notes/services/api/files",
+        "/stacks/notes/services/api/files/download/x",
+        "/stacks//services/api/files/upload",
+        "/stacks/notes/services/api/terminal",
+        "/stacks/notes/files/upload",
+    ] {
+        assert_eq!(Access::from(path), Access::Admin, "{path}");
+    }
+    assert!(Access::Download.needs_session() && Access::Upload.needs_session());
     assert!(Access::Poll.needs_session() && Access::Admin.needs_session());
     assert!(!Access::Public.needs_session());
 }

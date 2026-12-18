@@ -7,8 +7,8 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 
 use super::super::{
-    ContainerId, Download, DownloadBody, MountedVolume, Operation, RuntimeError, TransferPath,
-    TransferRefusal, Upload, Uploaded,
+    ContainerId, Download, DownloadBody, FileName, MountedVolume, Operation, RuntimeError,
+    TransferPath, TransferRefusal, Upload, Uploaded,
 };
 use super::{FakeRuntime, State};
 
@@ -110,7 +110,51 @@ impl State {
     }
 }
 
+impl State {
+    /// Whether a file may be written at `target` in `dir`, as podman's checks decide: whether
+    /// it replaces one, or why not.
+    fn upload_check(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        target: &TransferPath,
+        overwrite: bool,
+    ) -> Result<bool, TransferRefusal> {
+        match (self.path_in(id, dir), self.path_in(id, target)) {
+            (Some(FakeFile::Directory) | None, None) => Ok(false),
+            (Some(FakeFile::Directory) | None, Some(FakeFile::Directory)) => {
+                Err(TransferRefusal::Directory {
+                    path: target.to_string(),
+                })
+            }
+            (Some(FakeFile::Directory) | None, Some(_)) if overwrite => Ok(true),
+            (Some(FakeFile::Directory) | None, Some(_)) => Err(TransferRefusal::Exists {
+                path: target.to_string(),
+            }),
+            (Some(_), _) => Err(TransferRefusal::NotDirectory {
+                path: dir.to_string(),
+            }),
+        }
+    }
+}
+
 impl FakeRuntime {
+    /// [`ContainerRuntime::check_upload`](super::super::ContainerRuntime::check_upload): the
+    /// upload's own checks, without recording an upload. Failures injected for
+    /// [`Operation::Transfer`] are left for the upload itself.
+    pub(super) fn check_upload_target(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut state = self.lock();
+        state.container(id)?.running(id)?;
+        state.upload_check(id, dir, &dir.join(name), overwrite)?;
+        Ok(())
+    }
+
     /// Puts `file` at `path` in container `id`, replacing what was there.
     ///
     /// # Panics
@@ -177,21 +221,7 @@ impl FakeRuntime {
             let mut state = self.lock();
             state.enter(Operation::Transfer)?;
             let name = state.container(id)?.running(id)?.spec.name.clone();
-            let checked = match (state.path_in(id, &upload.dir), state.path_in(id, &target)) {
-                (Some(FakeFile::Directory) | None, None) => Ok(false),
-                (Some(FakeFile::Directory) | None, Some(FakeFile::Directory)) => {
-                    Err(TransferRefusal::Directory {
-                        path: target.to_string(),
-                    })
-                }
-                (Some(FakeFile::Directory) | None, Some(_)) if upload.overwrite => Ok(true),
-                (Some(FakeFile::Directory) | None, Some(_)) => Err(TransferRefusal::Exists {
-                    path: target.to_string(),
-                }),
-                (Some(_), _) => Err(TransferRefusal::NotDirectory {
-                    path: upload.dir.to_string(),
-                }),
-            };
+            let checked = state.upload_check(id, &upload.dir, &target, upload.overwrite);
             state.uploads.push(FakeUpload {
                 container: name,
                 path: target.clone(),

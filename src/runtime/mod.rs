@@ -52,10 +52,6 @@ pub use terminal::{
     LeftoverTerminal, ShProbe, TerminalEnding, TerminalExit, TerminalHandle, TerminalOutput,
     TerminalSession, TerminalSize, TerminalSpec,
 };
-#[allow(
-    unused_imports,
-    reason = "the file transfer pages name them as they are written"
-)]
 pub use transfer::{
     Download, DownloadBody, FileName, MountedVolume, TransferPath, TransferRefusal, Upload,
     Uploaded,
@@ -296,6 +292,18 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         id: &ContainerId,
         upload: &Upload,
     ) -> impl Future<Output = Result<Uploaded, RuntimeError>> + Send;
+
+    /// Checks, as [`Self::upload`] does first, that a file `name` may be written into `dir` of
+    /// the running container `id` (with `overwrite`, over an existing file), so a caller can
+    /// refuse before it receives the file. [`Self::upload`] checks again and is what counts.
+    /// Fails as [`Self::upload`] does for the container and the paths.
+    fn check_upload(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// The named volume that `path` is in, from the container's mounts, or `None` when it is in
     /// the container's own layer, which a redeploy discards. Compares paths as written, without

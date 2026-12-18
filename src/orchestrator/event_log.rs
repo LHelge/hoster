@@ -919,7 +919,6 @@ impl<'a> TerminalEvents<'a> {
 /// and uploaded, with the path and size. Like [`TerminalEvents`], they belong to the service's
 /// stack, link to its page and are never mailed.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code, reason = "written by the file transfer handlers (nqr.by)")]
 pub struct FileEvents<'a> {
     generation: &'a ServiceGeneration,
     /// The container's name.
@@ -927,7 +926,6 @@ pub struct FileEvents<'a> {
     by: Option<&'a Operator>,
 }
 
-#[allow(dead_code, reason = "written by the file transfer handlers (nqr.by)")]
 impl<'a> FileEvents<'a> {
     /// The transfers of `by` with `container` (its name), of `generation`.
     pub fn new(
@@ -1011,7 +1009,13 @@ impl fmt::Display for Seconds {
 }
 
 /// A file's size: bytes below one KiB, else KiB, MiB or GiB with one decimal (`1.2 GiB`).
-struct FileSize(u64);
+pub struct FileSize(u64);
+
+impl From<u64> for FileSize {
+    fn from(bytes: u64) -> Self {
+        Self(bytes)
+    }
+}
 
 impl fmt::Display for FileSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -299,6 +299,8 @@ pub struct ServiceRow {
     pub has_log: bool,
     /// The terminal page, when the container of its generation runs (ADR-0076).
     pub terminal: Option<String>,
+    /// The file transfer page, offered where the terminal is (ADR-0076 §8).
+    pub transfer: Option<String>,
     /// The CPU and memory of the container running it; `None` when none does.
     pub usage: Option<UsageCells>,
     /// The service's containers of other generations.
@@ -374,6 +376,9 @@ impl ServiceRow {
             terminal: current
                 .filter(|c| c.info.state.is_running())
                 .map(|_| Terminals::page_url(stack, &service.name)),
+            transfer: current
+                .filter(|c| c.info.state.is_running())
+                .map(|_| Terminals::files_url(stack, &service.name)),
             usage: current.map(|c| c.cells(usage)),
             others,
         }
@@ -592,6 +597,8 @@ pub struct ContainerRow {
     /// The terminal page with its generation picked, when it runs and its service is in the
     /// active revision (ADR-0076).
     pub terminal: Option<String>,
+    /// The file transfer page with its generation picked, where the terminal is offered.
+    pub transfer: Option<String>,
     /// Its own CPU and memory.
     pub usage: UsageCells,
 }
@@ -604,15 +611,21 @@ impl ContainerRow {
         usage: &StackUsage<'_>,
         now: SystemTime,
     ) -> Self {
-        let terminal = container
+        let running = container
             .generation
-            .filter(|_| role != Role::Orphan && container.info.state.is_running())
-            .map(|generation| {
-                format!(
-                    "{}?generation={generation}",
-                    Terminals::page_url(stack, &container.service)
-                )
-            });
+            .filter(|_| role != Role::Orphan && container.info.state.is_running());
+        let terminal = running.map(|generation| {
+            format!(
+                "{}?generation={generation}",
+                Terminals::page_url(stack, &container.service)
+            )
+        });
+        let transfer = running.map(|generation| {
+            format!(
+                "{}?generation={generation}",
+                Terminals::files_url(stack, &container.service)
+            )
+        });
         Self {
             name: container.info.name.clone(),
             service: container.service.clone(),
@@ -627,6 +640,7 @@ impl ContainerRow {
             up: Uptime::of(&container.info, now),
             logs: format!("/containers/{}/logs", container.info.name),
             terminal,
+            transfer,
             usage: container.cells(usage),
         }
     }
@@ -848,6 +862,15 @@ mod tests {
             api.others[0].terminal.as_deref(),
             Some("/stacks/notes/services/api/terminal?generation=1")
         );
+        // File transfer is offered where the terminal is.
+        assert_eq!(
+            api.transfer.as_deref(),
+            Some("/stacks/notes/services/api/files")
+        );
+        assert_eq!(
+            api.others[0].transfer.as_deref(),
+            Some("/stacks/notes/services/api/files?generation=1")
+        );
 
         let storage = &table.rows[1];
         assert_eq!(storage.port, "internal", "storage is not routed");
@@ -863,6 +886,8 @@ mod tests {
             "not running, and no service"
         );
         assert_eq!(storage.terminal, None, "storage has no container");
+        assert_eq!(storage.transfer, None);
+        assert_eq!(table.orphans[0].transfer, None);
         assert_eq!(table.containers, 3);
 
         // The logs tab links every container's live log, by service, with its role.

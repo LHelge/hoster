@@ -24,7 +24,7 @@ use super::{
     ObjectKind, Operation, RuntimeError, ShProbe, TerminalEnding, TerminalSession, TerminalSpec,
     VolumeSpec,
 };
-use super::{Download, MountedVolume, TransferPath, Upload, Uploaded};
+use super::{Download, FileName, MountedVolume, TransferPath, Upload, Uploaded};
 use crate::stack::PinnedImage;
 
 mod terminal;
@@ -873,6 +873,16 @@ impl ContainerRuntime for FakeRuntime {
     /// Checks as podman's does, then reads the source into the container's table.
     async fn upload(&self, id: &ContainerId, upload: &Upload) -> Result<Uploaded, RuntimeError> {
         self.upload_file(id, upload).await
+    }
+
+    async fn check_upload(
+        &self,
+        id: &ContainerId,
+        dir: &TransferPath,
+        name: &FileName,
+        overwrite: bool,
+    ) -> Result<(), RuntimeError> {
+        self.check_upload_target(id, dir, name, overwrite)
     }
 
     /// From the container spec's volumes.
