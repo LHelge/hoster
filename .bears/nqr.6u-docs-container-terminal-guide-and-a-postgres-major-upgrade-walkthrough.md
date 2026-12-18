@@ -1,15 +1,16 @@
 ---
 id: nqr.6u
 title: "Docs: container terminal guide and a Postgres major-upgrade walkthrough"
-status: open
+status: done
 priority: P2
 created: "2026-12-18T10:04:03.008059084Z"
-updated: "2026-12-18T18:21:53.684717123Z"
+updated: "2026-12-18T22:09:47.078501089Z"
 tags:
   - docs
 depends_on:
   - nqr.5v
   - nqr.by
+attempts: 1
 ---
 
 ## Summary
@@ -24,7 +25,7 @@ User-facing docs for the terminal and file transfer, plus the dump-and-restore p
 - Link it from where the site lists features; `aphid build` in `site/` passes.
 
 ## Acceptance
-- [ ] Pages written, linked with `[[slug]]`, and `aphid build` passes
+- [x] Pages written, linked with `[[slug]]`, and `aphid build` passes
 
 ## References
 - ADR-0076; ADR-0030; ADR-0059 (`init`)
