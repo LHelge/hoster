@@ -236,7 +236,12 @@ impl Class {
             | EventKind::SecretSet
             | EventKind::SecretDeleted
             | EventKind::NotificationFailed
-            | EventKind::UpdateAvailable => Self::Never,
+            | EventKind::UpdateAvailable
+            // A terminal or a file transfer is an operator's own action (ADR-0076 §7).
+            | EventKind::TerminalOpened
+            | EventKind::TerminalClosed
+            | EventKind::FileDownloaded
+            | EventKind::FileUploaded => Self::Never,
         }
     }
 }

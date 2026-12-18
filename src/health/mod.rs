@@ -35,15 +35,15 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::runtime::{ContainerId, ContainerRuntime, ContainerState, ExecOutcome, RuntimeError};
-use crate::secrets::SecretValue;
+use crate::secrets::{Redactor, SecretValue};
 use crate::stack::{DEFAULT_HEALTH_PATH, ExpectStatus, HealthCheck, Probe, Route, Service};
 use crate::store::{DeploymentId, DeploymentState, PortMap, Store};
 
 mod exec;
 mod liveness;
 
-use exec::{AtCap, CannotRun, Command, ProbeLine, SlotError, Tail};
-pub use exec::{ExecSlots, ProbeOutput};
+use exec::{AtCap, CannotRun, ProbeLine, SlotError, Tail};
+pub use exec::{Command, ExecSlots, ProbeOutput};
 
 pub use liveness::{
     HealthChange, HealthStats, HealthStatus, Liveness, MonitorSettings, NetworkProber, Prober,
@@ -952,25 +952,20 @@ pub struct DeploymentLog {
     store: Store,
     deployment: DeploymentId,
     state: DeploymentState,
-    /// Secret values to redact, longest first.
-    secrets: Vec<SecretValue>,
+    /// Takes the secret values of its containers out of exec output.
+    redactor: Redactor,
     /// Held while an event is written, so the writers sharing it store their events in the
     /// order of their timestamps.
     writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DeploymentLog {
-    /// What [`Self::redact`] puts in place of a secret value.
-    pub const REDACTED: &str = "<redacted>";
-    /// Shorter secret values are not redacted: they would match everywhere (architecture §5.5).
-    pub const MIN_REDACTED_CHARS: usize = 4;
-
     pub fn new(store: Store, deployment: DeploymentId, state: DeploymentState) -> Self {
         Self {
             store,
             deployment,
             state,
-            secrets: Vec::new(),
+            redactor: Redactor::default(),
             writes: Arc::default(),
         }
     }
@@ -982,37 +977,16 @@ impl DeploymentLog {
         self
     }
 
-    /// Also redacts `secrets` (those of [`Self::MIN_REDACTED_CHARS`] or more) from exec output.
+    /// Also redacts `secrets` (those of [`Redactor::MIN_CHARS`] or more) from exec output.
     pub fn redacting<'a>(mut self, secrets: impl IntoIterator<Item = &'a SecretValue>) -> Self {
-        self.secrets.extend(
-            secrets
-                .into_iter()
-                .filter(|s| s.expose().chars().count() >= Self::MIN_REDACTED_CHARS)
-                .cloned(),
-        );
-        self.sorted()
+        self.redactor = self.redactor.redacting(secrets);
+        self
     }
 
-    /// Also redacts the secrets of config files (ADR-0057 §6): each whole value like
-    /// [`Self::redacting`], and each of its lines, trimmed, on its own. A check that prints one
-    /// line of a credentials file must not show it either.
-    pub fn redacting_lines<'a>(self, files: impl IntoIterator<Item = &'a SecretValue>) -> Self {
-        let files: Vec<&SecretValue> = files.into_iter().collect();
-        let lines: Vec<SecretValue> = files
-            .iter()
-            .flat_map(|file| file.expose().lines())
-            .map(|line| SecretValue::from(line.trim()))
-            .collect();
-        self.redacting(files).redacting(&lines)
-    }
-
-    /// Longest first, so a secret containing another is redacted whole.
-    fn sorted(mut self) -> Self {
-        self.secrets.sort_by(|a, b| {
-            let (a, b) = (a.expose(), b.expose());
-            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
-        });
-        self.secrets.dedup();
+    /// Also redacts the secrets of config files (ADR-0057 §6), whole and line by line
+    /// ([`Redactor::redacting_lines`]).
+    pub fn redacting_lines<'a>(mut self, files: impl IntoIterator<Item = &'a SecretValue>) -> Self {
+        self.redactor = self.redactor.redacting_lines(files);
         self
     }
 }
@@ -1028,13 +1002,7 @@ impl ProbeLog for DeploymentLog {
     }
 
     fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let mut text = Cow::Borrowed(text);
-        for secret in &self.secrets {
-            if text.contains(secret.expose()) {
-                text = Cow::Owned(text.replace(secret.expose(), Self::REDACTED));
-            }
-        }
-        text
+        self.redactor.redact(text)
     }
 }
 

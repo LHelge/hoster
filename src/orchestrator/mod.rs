@@ -110,6 +110,11 @@ use event_log::OperatorEvents;
 pub use event_log::{
     EventLog, EventTopic, HosterEvents, NotificationEvents, Operator, RegistryEvents, UpdateEvents,
 };
+#[allow(
+    unused_imports,
+    reason = "written by the terminal manager (nqr.sa) and the file transfer handlers (nqr.by)"
+)]
+pub use event_log::{FileEvents, TerminalCloseReason, TerminalEvents};
 #[cfg_attr(
     not(test),
     expect(

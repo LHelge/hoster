@@ -265,6 +265,10 @@ fn the_fixed_sets_are_followed() {
         EventKind::NotificationFailed,
         EventKind::StackRemoved,
         EventKind::HosterStarted,
+        EventKind::TerminalOpened,
+        EventKind::TerminalClosed,
+        EventKind::FileDownloaded,
+        EventKind::FileUploaded,
     ];
     for kind in never {
         let verdict = triage.judge(&event(1, kind, Severity::Warning, "x"), t0());

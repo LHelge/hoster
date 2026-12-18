@@ -227,3 +227,34 @@ async fn open_generates_the_key_on_first_start_only() {
     ));
     assert!(!file.exists());
 }
+
+#[test]
+fn the_redactor_takes_out_values_of_four_characters_or_more_longest_first() {
+    let secrets = [
+        SecretValue::from("hunter22"),
+        SecretValue::from("hunter22-extended"),
+        SecretValue::from("abc"),
+    ];
+    let redactor = Redactor::default().redacting(&secrets);
+    assert_eq!(
+        redactor.redact("as hunter22-extended, then hunter22, not abc"),
+        "as <redacted>, then <redacted>, not abc"
+    );
+    assert!(matches!(
+        redactor.redact("nothing secret"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert_eq!(Redactor::default().redact("hunter22"), "hunter22");
+    assert_eq!(format!("{redactor:?}"), "Redactor { secrets: 2 }");
+}
+
+#[test]
+fn the_redactor_takes_out_config_files_whole_and_line_by_line() {
+    let files = [SecretValue::from("user = admin\npassword = s3cr3t\n")];
+    let redactor = Redactor::default().redacting_lines(&files);
+    assert_eq!(redactor.redact(files[0].expose()), "<redacted>");
+    assert_eq!(
+        redactor.redact("login: password = s3cr3t"),
+        "login: <redacted>"
+    );
+}

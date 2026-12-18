@@ -658,11 +658,19 @@ pub enum EventKind {
     NotificationFailed,
     /// The update checker found an update of a third-party image (ADR-0061 §8); never mailed.
     UpdateAvailable,
+    /// An operator opened a terminal in a container (ADR-0076 §7); never mailed.
+    TerminalOpened,
+    /// A terminal session ended, with its reason (ADR-0076 §5); never mailed.
+    TerminalClosed,
+    /// An operator downloaded a file from a container (ADR-0076 §8); never mailed.
+    FileDownloaded,
+    /// An operator uploaded a file into a container (ADR-0076 §8); never mailed.
+    FileUploaded,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::DeployStarted,
         Self::DeploySucceeded,
         Self::DeployFailed,
@@ -684,6 +692,10 @@ impl EventKind {
         Self::HosterRolledBack,
         Self::NotificationFailed,
         Self::UpdateAvailable,
+        Self::TerminalOpened,
+        Self::TerminalClosed,
+        Self::FileDownloaded,
+        Self::FileUploaded,
     ];
 
     /// The text stored in the `kind` column. It must match the `#[sqlx(rename_all)]` encoding,
@@ -712,6 +724,10 @@ impl EventKind {
             Self::HosterRolledBack => "hoster_rolled_back",
             Self::NotificationFailed => "notification_failed",
             Self::UpdateAvailable => "update_available",
+            Self::TerminalOpened => "terminal_opened",
+            Self::TerminalClosed => "terminal_closed",
+            Self::FileDownloaded => "file_downloaded",
+            Self::FileUploaded => "file_uploaded",
         }
     }
 }

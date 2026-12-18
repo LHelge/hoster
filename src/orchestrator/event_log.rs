@@ -11,9 +11,10 @@ use tokio_util::sync::CancellationToken;
 use super::exits::ExitReason;
 use super::{CANCELLED, STACK_REMOVED, UiEvent};
 use crate::acme::DnsMismatch;
-use crate::health::{HealthChange, HealthStatus};
+use crate::health::{Command, HealthChange, HealthStatus};
 use crate::installation::Version;
 use crate::runtime::ServiceGeneration;
+use crate::secrets::Redactor;
 use crate::stack::Name;
 use crate::store::{
     Candidate, Deployment, DeploymentId, DeploymentSource, DeploymentState, Event, EventKind,
@@ -758,6 +759,282 @@ impl UpdateEvents {
     }
 }
 
+/// Why a terminal session ended (ADR-0076 §5), as its `terminal_closed` event names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalCloseReason {
+    /// The command exited by itself.
+    Exited,
+    /// The operator closed the tab, or the connection dropped or missed its pings.
+    Disconnected,
+    /// The operator ended it from the System page's list of open sessions.
+    EndedFromSystemPage,
+    /// The container stopped, crashed or was removed, and no newer generation of the service
+    /// is running.
+    ContainerStopped,
+    /// The container went away and `generation`, a newer generation of the service, runs.
+    ReplacedBy { generation: u32 },
+    /// No input and no output for the idle timeout.
+    Idle,
+    /// The operator's login session was signed out, revoked or expired.
+    SignedOut,
+    /// hoster stopped (shutdown or self-update).
+    HosterStopping,
+    /// The startup sweep ended a session the previous hoster process left running.
+    HosterRestarted,
+    /// Something failed, or the session limit was lowered; the text says what.
+    Error(String),
+}
+
+impl TerminalCloseReason {
+    /// How the event reads: `warning` for an error and for a session hoster lost track of.
+    fn severity(&self) -> Severity {
+        match self {
+            Self::Error(_) | Self::HosterRestarted => Severity::Warning,
+            _ => Severity::Info,
+        }
+    }
+}
+
+/// The reason as ADR-0076 §5's table writes it, e.g. `replaced by g8`.
+impl fmt::Display for TerminalCloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited => f.write_str("exited"),
+            Self::Disconnected => f.write_str("disconnected"),
+            Self::EndedFromSystemPage => f.write_str("ended from the System page"),
+            Self::ContainerStopped => f.write_str("container stopped"),
+            Self::ReplacedBy { generation } => write!(f, "replaced by g{generation}"),
+            Self::Idle => f.write_str("idle"),
+            Self::SignedOut => f.write_str("signed out"),
+            Self::HosterStopping => f.write_str("hoster stopping"),
+            Self::HosterRestarted => f.write_str("hoster restarted"),
+            Self::Error(error) => write!(f, "error: {error}"),
+        }
+    }
+}
+
+/// The audit events of one terminal session (ADR-0076 §7): opened and closed. They belong to
+/// the service's stack and link to its page. They record who, where, the command (redacted)
+/// and how it ended, never anything typed or shown, and the notifier mails none of them.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code, reason = "written by the terminal manager (nqr.sa)")]
+pub struct TerminalEvents<'a> {
+    generation: &'a ServiceGeneration,
+    /// The session's short id, which ties its two events together.
+    session: &'a str,
+    by: Option<&'a Operator>,
+}
+
+#[allow(dead_code, reason = "written by the terminal manager (nqr.sa)")]
+impl<'a> TerminalEvents<'a> {
+    /// The events of the session `session` (its short id) in a container of `generation`,
+    /// opened by `by`. The startup sweep's sessions have no `by`: only the lost session knew it.
+    pub fn new(
+        generation: &'a ServiceGeneration,
+        session: &'a str,
+        by: Option<&'a Operator>,
+    ) -> Self {
+        Self {
+            generation,
+            session,
+            by,
+        }
+    }
+
+    /// The session opened in `container` (its name) as `user` (`None`: the container's own
+    /// user), running `command`. The command is shown escaped and joined, with the values
+    /// `redactor` knows (the stack's secrets) taken out.
+    pub fn opened(
+        &self,
+        container: &str,
+        user: Option<&str>,
+        command: &[String],
+        redactor: &Redactor,
+    ) -> NewEvent {
+        let lead = match self.by {
+            Some(by) => format!("{by} opened a terminal"),
+            None => "A terminal was opened".to_owned(),
+        };
+        let user = user.map(|user| format!(" as {user}")).unwrap_or_default();
+        let args: Vec<String> = command
+            .iter()
+            .map(|arg| redactor.redact(arg).into_owned())
+            .collect();
+        let command = Command(&args).to_string();
+        let command = redactor.redact(&command);
+        self.event(
+            EventKind::TerminalOpened,
+            Severity::Info,
+            format!("{lead} in {}{user}: {command}", self.place()),
+        )
+        .meta(format!("{} · {container}", self.session))
+    }
+
+    /// The session ended `after` it opened, for `reason`, with the command's `exit_code` when
+    /// exec inspect reported one. The reason's text goes through `redactor` as the command
+    /// does: an error may echo the command line.
+    pub fn closed(
+        &self,
+        after: Duration,
+        exit_code: Option<i64>,
+        reason: &TerminalCloseReason,
+        redactor: &Redactor,
+    ) -> NewEvent {
+        let reason_text = redactor.redact(&reason.to_string()).into_owned();
+        let ending = match (reason, exit_code) {
+            (TerminalCloseReason::Exited, Some(code)) => format!("exited {code}"),
+            _ => reason_text.clone(),
+        };
+        let meta = [Some(self.session.to_owned())]
+            .into_iter()
+            .chain([
+                exit_code.map(|code| format!("exit {code}")),
+                Some(reason_text),
+                self.by.map(|by| format!("by {by}")),
+            ])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.event(
+            EventKind::TerminalClosed,
+            reason.severity(),
+            format!(
+                "Terminal in {} closed after {}: {ending}",
+                self.place(),
+                Seconds(after)
+            ),
+        )
+        .meta(meta)
+    }
+
+    /// `db (g7)`, as the messages name the session's container.
+    fn place(&self) -> String {
+        Place(self.generation).to_string()
+    }
+
+    fn event(&self, kind: EventKind, severity: Severity, message: String) -> NewEvent {
+        ServiceEvents::from(self.generation).event(kind, severity, message)
+    }
+}
+
+/// The audit events of single-file transfers with a container (ADR-0076 §7, §8): downloaded
+/// and uploaded, with the path and size. Like [`TerminalEvents`], they belong to the service's
+/// stack, link to its page and are never mailed.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code, reason = "written by the file transfer handlers (nqr.by)")]
+pub struct FileEvents<'a> {
+    generation: &'a ServiceGeneration,
+    /// The container's name.
+    container: &'a str,
+    by: Option<&'a Operator>,
+}
+
+#[allow(dead_code, reason = "written by the file transfer handlers (nqr.by)")]
+impl<'a> FileEvents<'a> {
+    /// The transfers of `by` with `container` (its name), of `generation`.
+    pub fn new(
+        generation: &'a ServiceGeneration,
+        container: &'a str,
+        by: Option<&'a Operator>,
+    ) -> Self {
+        Self {
+            generation,
+            container,
+            by,
+        }
+    }
+
+    /// `path`, of `size` bytes, was read out of the container.
+    pub fn downloaded(&self, path: &str, size: u64) -> NewEvent {
+        self.event(
+            EventKind::FileDownloaded,
+            ["downloaded", "Downloaded"],
+            path,
+            size,
+            "from",
+        )
+    }
+
+    /// `path`, of `size` bytes, was written into the container.
+    pub fn uploaded(&self, path: &str, size: u64) -> NewEvent {
+        self.event(
+            EventKind::FileUploaded,
+            ["uploaded", "Uploaded"],
+            path,
+            size,
+            "to",
+        )
+    }
+
+    /// `verb` is the past tense after a name, then at the start of a sentence.
+    fn event(
+        &self,
+        kind: EventKind,
+        [verb, sentence]: [&str; 2],
+        path: &str,
+        size: u64,
+        to: &str,
+    ) -> NewEvent {
+        let message = match self.by {
+            Some(by) => format!("{by} {verb} {path}"),
+            None => format!("{sentence} {path}"),
+        };
+        ServiceEvents::from(self.generation)
+            .event(
+                kind,
+                Severity::Info,
+                format!(
+                    "{message} ({}) {to} {}",
+                    FileSize(size),
+                    Place(self.generation)
+                ),
+            )
+            .meta(format!("{size} bytes · {}", self.container))
+    }
+}
+
+/// A service generation as the terminal and file events name it: `db (g7)`. The stack is the
+/// event's own column.
+struct Place<'a>(&'a ServiceGeneration);
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (g{})", self.0.service, self.0.generation)
+    }
+}
+
+/// A duration in whole seconds: `12m 4s`.
+struct Seconds(Duration);
+
+impl fmt::Display for Seconds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        humantime::format_duration(Duration::from_secs(self.0.as_secs())).fmt(f)
+    }
+}
+
+/// A file's size: bytes below one KiB, else KiB, MiB or GiB with one decimal (`1.2 GiB`).
+struct FileSize(u64);
+
+impl fmt::Display for FileSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+        if self.0 < 1024 {
+            return write!(f, "{} B", self.0);
+        }
+        #[expect(clippy::cast_precision_loss, reason = "shown with one decimal")]
+        let mut size = self.0 as f64 / 1024.0;
+        let mut unit = UNITS[0];
+        for next in &UNITS[1..] {
+            if size < 1024.0 {
+                break;
+            }
+            size /= 1024.0;
+            unit = next;
+        }
+        write!(f, "{size:.1} {unit}")
+    }
+}
+
 /// What a service or certificate event is about, beyond its stack and the page it links to:
 /// the service (`stack/service`) of a crash-loop or health event, the host of a certificate
 /// event. Several services share their stack's page and every host the certificates page, so
@@ -827,6 +1104,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::secrets::SecretValue;
     use crate::store::{EventKind, Severity};
 
     async fn log() -> (TempDir, EventLog, broadcast::Receiver<UiEvent>) {
@@ -1126,5 +1404,258 @@ mod tests {
             .await
             .expect("cancel stops the retention task")
             .unwrap();
+    }
+
+    fn db() -> ServiceGeneration {
+        ServiceGeneration {
+            stack: "shop".parse().unwrap(),
+            service: "db".parse().unwrap(),
+            generation: 7,
+        }
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|&arg| arg.to_owned()).collect()
+    }
+
+    #[test]
+    fn an_opened_terminal_names_who_where_as_whom_and_the_command() {
+        let generation = db();
+        let by = Operator::from("lhelge");
+        let events = TerminalEvents::new(&generation, "a1b2c3d4", Some(&by));
+        let event = events.opened(
+            "hoster-shop-db-g7",
+            Some("postgres"),
+            &argv(&["bash"]),
+            &Redactor::default(),
+        );
+        assert_eq!(event.kind, EventKind::TerminalOpened);
+        assert_eq!(event.severity, Severity::Info);
+        assert_eq!(event.stack.as_deref(), Some("shop"));
+        assert_eq!(event.subject.as_deref(), Some("/stacks/shop"));
+        assert_eq!(
+            event.message,
+            "@lhelge opened a terminal in db (g7) as postgres: bash"
+        );
+        assert_eq!(event.meta.as_deref(), Some("a1b2c3d4 · hoster-shop-db-g7"));
+
+        // The container's own user, and a command whose arguments need quoting.
+        let event = events.opened(
+            "hoster-shop-db-g7",
+            None,
+            &argv(&["psql", "-c", "select 1", ""]),
+            &Redactor::default(),
+        );
+        assert_eq!(
+            event.message,
+            r#"@lhelge opened a terminal in db (g7): psql -c "select 1" """#
+        );
+    }
+
+    #[test]
+    fn the_command_of_a_terminal_is_redacted_for_the_stacks_secrets() {
+        let generation = db();
+        let by = Operator::from("lhelge");
+        let secrets = [
+            SecretValue::from("hunter22"),
+            SecretValue::from("pw\"1"),
+            SecretValue::from("abc"),
+        ];
+        let redactor = Redactor::default().redacting(&secrets);
+        let event = TerminalEvents::new(&generation, "a1b2c3d4", Some(&by)).opened(
+            "hoster-shop-db-g7",
+            Some("postgres"),
+            &argv(&[
+                "psql",
+                "postgres://app:hunter22@db/app",
+                "--password=pw\"1",
+                "abc",
+            ]),
+            &redactor,
+        );
+        // Each argument is redacted before it is quoted, so a secret that needs escaping is
+        // still found; one under four characters is not redacted.
+        assert_eq!(
+            event.message,
+            "@lhelge opened a terminal in db (g7) as postgres: \
+             psql postgres://app:<redacted>@db/app --password=<redacted> abc"
+        );
+        assert!(!event.message.contains("hunter22"));
+    }
+
+    #[test]
+    fn a_closed_terminal_says_how_long_it_ran_and_why_it_ended() {
+        let generation = db();
+        let by = Operator::from("lhelge");
+        let events = TerminalEvents::new(&generation, "a1b2c3d4", Some(&by));
+        let after = Duration::from_millis(12 * 60_000 + 4_700);
+        let none = Redactor::default();
+
+        let exited = events.closed(after, Some(0), &TerminalCloseReason::Exited, &none);
+        assert_eq!(exited.kind, EventKind::TerminalClosed);
+        assert_eq!(exited.severity, Severity::Info);
+        assert_eq!(exited.stack.as_deref(), Some("shop"));
+        assert_eq!(exited.subject.as_deref(), Some("/stacks/shop"));
+        assert_eq!(
+            exited.message,
+            "Terminal in db (g7) closed after 12m 4s: exited 0"
+        );
+        assert_eq!(
+            exited.meta.as_deref(),
+            Some("a1b2c3d4 · exit 0 · exited · by @lhelge")
+        );
+
+        let hung_up = events.closed(after, Some(129), &TerminalCloseReason::Disconnected, &none);
+        assert_eq!(
+            hung_up.message,
+            "Terminal in db (g7) closed after 12m 4s: disconnected"
+        );
+        assert_eq!(
+            hung_up.meta.as_deref(),
+            Some("a1b2c3d4 · exit 129 · disconnected · by @lhelge")
+        );
+
+        let replaced = events.closed(
+            Duration::from_millis(300),
+            None,
+            &TerminalCloseReason::ReplacedBy { generation: 8 },
+            &none,
+        );
+        assert_eq!(
+            replaced.message,
+            "Terminal in db (g7) closed after 0s: replaced by g8"
+        );
+        assert_eq!(
+            replaced.meta.as_deref(),
+            Some("a1b2c3d4 · replaced by g8 · by @lhelge")
+        );
+    }
+
+    #[test]
+    fn an_error_reason_is_redacted_like_the_command() {
+        let generation = db();
+        let secrets = [SecretValue::from("hunter22")];
+        let redactor = Redactor::default().redacting(&secrets);
+        let failed = TerminalEvents::new(&generation, "a1b2c3d4", None).closed(
+            Duration::from_secs(2),
+            None,
+            &TerminalCloseReason::Error("cannot run psql postgres://app:hunter22@db".into()),
+            &redactor,
+        );
+        assert_eq!(failed.severity, Severity::Warning);
+        assert_eq!(
+            failed.message,
+            "Terminal in db (g7) closed after 2s: error: cannot run psql postgres://app:<redacted>@db"
+        );
+        assert_eq!(
+            failed.meta.as_deref(),
+            Some("a1b2c3d4 · error: cannot run psql postgres://app:<redacted>@db")
+        );
+    }
+
+    #[test]
+    fn the_startup_sweeps_close_names_no_one_and_is_a_warning() {
+        let generation = db();
+        let swept = TerminalEvents::new(&generation, "a1b2c3d4", None).closed(
+            Duration::from_secs(3_725),
+            Some(129),
+            &TerminalCloseReason::HosterRestarted,
+            &Redactor::default(),
+        );
+        assert_eq!(swept.severity, Severity::Warning);
+        assert_eq!(
+            swept.message,
+            "Terminal in db (g7) closed after 1h 2m 5s: hoster restarted"
+        );
+        assert_eq!(
+            swept.meta.as_deref(),
+            Some("a1b2c3d4 · exit 129 · hoster restarted")
+        );
+    }
+
+    #[test]
+    fn close_reasons_read_as_the_adr_writes_them_and_only_errors_and_restarts_warn() {
+        use TerminalCloseReason as R;
+        let reasons = [
+            (R::Exited, "exited", Severity::Info),
+            (R::Disconnected, "disconnected", Severity::Info),
+            (
+                R::EndedFromSystemPage,
+                "ended from the System page",
+                Severity::Info,
+            ),
+            (R::ContainerStopped, "container stopped", Severity::Info),
+            (
+                R::ReplacedBy { generation: 8 },
+                "replaced by g8",
+                Severity::Info,
+            ),
+            (R::Idle, "idle", Severity::Info),
+            (R::SignedOut, "signed out", Severity::Info),
+            (R::HosterStopping, "hoster stopping", Severity::Info),
+            (R::HosterRestarted, "hoster restarted", Severity::Warning),
+            (
+                R::Error("no first frame within 10s".into()),
+                "error: no first frame within 10s",
+                Severity::Warning,
+            ),
+        ];
+        let generation = db();
+        let events = TerminalEvents::new(&generation, "a1b2c3d4", None);
+        for (reason, text, severity) in reasons {
+            assert_eq!(reason.to_string(), text);
+            let event = events.closed(Duration::from_secs(1), None, &reason, &Redactor::default());
+            assert_eq!(event.severity, severity, "{text}");
+            assert!(event.message.ends_with(&format!(": {text}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn file_transfers_name_the_path_size_and_container() {
+        let generation = db();
+        let by = Operator::from("lhelge");
+        let files = FileEvents::new(&generation, "hoster-shop-db-g7", Some(&by));
+        let size = 1_288_490_189; // 1.2 GiB
+        let down = files.downloaded("/tmp/b3.dump", size);
+        assert_eq!(down.kind, EventKind::FileDownloaded);
+        assert_eq!(down.severity, Severity::Info);
+        assert_eq!(down.stack.as_deref(), Some("shop"));
+        assert_eq!(down.subject.as_deref(), Some("/stacks/shop"));
+        assert_eq!(
+            down.message,
+            "@lhelge downloaded /tmp/b3.dump (1.2 GiB) from db (g7)"
+        );
+        assert_eq!(
+            down.meta.as_deref(),
+            Some("1288490189 bytes · hoster-shop-db-g7")
+        );
+
+        let up = files.uploaded("/var/lib/postgresql/b3.dump", 2_560);
+        assert_eq!(up.kind, EventKind::FileUploaded);
+        assert_eq!(up.severity, Severity::Info);
+        assert_eq!(
+            up.message,
+            "@lhelge uploaded /var/lib/postgresql/b3.dump (2.5 KiB) to db (g7)"
+        );
+
+        let anonymous = FileEvents::new(&generation, "hoster-shop-db-g7", None);
+        assert_eq!(
+            anonymous.uploaded("/tmp/a", 12).message,
+            "Uploaded /tmp/a (12 B) to db (g7)"
+        );
+    }
+
+    #[test]
+    fn file_sizes_pick_their_unit() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (5 * 1024 * 1024, "5.0 MiB"),
+            (4 * 1024 * 1024 * 1024, "4.0 GiB"),
+            (3 * 1024_u64.pow(4), "3072.0 GiB"),
+        ] {
+            assert_eq!(FileSize(bytes).to_string(), text);
+        }
     }
 }

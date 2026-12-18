@@ -1291,7 +1291,10 @@ same card on each stack's overview, and the Events page at `/activity`.
   them (issued, renewed, failed, DNS mismatch, §3.3 #2); the supervisor for `hoster started`; the update flow for self-update and rollback. When the event
   describes a state change, the store writes it in the same transaction
   (`Store::insert_event`), so a rolled-back change leaves no event. Secret events carry the
-  name only.
+  name only. The terminal manager and the file transfer handlers write the operator kinds
+  `terminal_opened`, `terminal_closed`, `file_downloaded` and `file_uploaded` (ADR-0076 §7)
+  through `TerminalEvents` and `FileEvents`, with a typed `TerminalCloseReason`; the command and
+  an `error: …` reason go through `secrets::Redactor`, the redactor §5.5 uses for exec output.
 - **Retention.** `EventLog::run_retention` deletes rows older than 30 days once at startup and
   then daily, except the newest row, so event ids (no AUTOINCREMENT) are never reused below the
   notifier's cursor. It is not configurable. Down-migrating drops the table and the history.
@@ -1496,8 +1499,9 @@ record is the event log (§11).
 - **Deploys.** A deploy never waits for a terminal. The apply preview and the deploy button count
   the open terminals in the services the deploy will replace.
 - **Events.** `terminal_opened` and `terminal_closed` (ADR-0076 §7) go through `EventLog` with the
-  stack, the service as subject, the GitHub login, the generation, the user and the command,
-  redacted for the stack's secret values as §5.5 redacts exec output. Nothing typed or shown
+  stack, the stack's page as subject, the GitHub login, the service, the generation, the user and
+  the command, redacted for the stack's secret values with `secrets::Redactor` as §5.5 redacts
+  exec output. The session's short id is in both events' meta and ties them together. Nothing typed or shown
   reaches the event log, the log store or tracing, which logs session ids and lifecycle only.
   The notifier mails none of these kinds.
 - **File transfer** (ADR-0076 §8). Download streams `GET /containers/{id}/archive?path=` as the
