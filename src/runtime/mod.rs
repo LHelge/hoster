@@ -10,6 +10,11 @@ mod exec;
 pub mod fake;
 mod files;
 mod podman;
+#[allow(
+    dead_code,
+    reason = "the terminal manager (Bears nqr.sa) is the first caller"
+)]
+mod terminal;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -41,6 +46,14 @@ pub use exec::{ExecGuard, ExecOutcome, ExecOutput, RunningExec};
 pub use fake::FakeRuntime;
 pub use files::ContainerFile;
 pub use podman::{PodmanRuntime, PodmanSocket};
+#[allow(
+    unused_imports,
+    reason = "the terminal manager (Bears nqr.sa) is the first to name these"
+)]
+pub use terminal::{
+    LeftoverTerminal, ShProbe, TerminalEnding, TerminalExit, TerminalHandle, TerminalInput,
+    TerminalOutput, TerminalSession, TerminalSize, TerminalSpec,
+};
 
 /// Podman object labels (docs/architecture.md §8).
 #[allow(
@@ -205,6 +218,47 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         argv: &[String],
         timeout: Duration,
     ) -> impl Future<Output = Result<ExecOutcome, RuntimeError>> + Send;
+
+    /// ADR-0076 §1's `sh` probe: runs [`ShProbe::ARGV`] in the running container `id` as `user`
+    /// (the container's user when `None`), without a TTY or stdin, and leaves nothing running.
+    /// A terminal opens only after [`ShProbe::Ready`], since ending one needs `sh`.
+    ///
+    /// Fails with [`RuntimeError::NotFound`] when there is no such container and
+    /// [`RuntimeError::NotRunning`] when it is stopping or stopped.
+    fn probe_sh(
+        &self,
+        id: &ContainerId,
+        user: Option<&str>,
+    ) -> impl Future<Output = Result<ShProbe, RuntimeError>> + Send;
+
+    /// Starts `spec` in the running container `id` with a TTY of `spec.size` and stdin
+    /// attached, never privileged, with the container's environment plus
+    /// `TERM=xterm-256color` (ADR-0076, architecture §14). A command podman cannot run still
+    /// opens: its session prints podman's error and ends with [`TerminalExit::CannotRun`].
+    ///
+    /// Fails with [`RuntimeError::NotFound`] when there is no such container,
+    /// [`RuntimeError::NotRunning`] when it is stopping or stopped, and [`RuntimeError::Api`]
+    /// for an empty argv or anything else podman refuses (an unknown user among them; run
+    /// [`Self::probe_sh`] first to tell that apart).
+    fn open_terminal(
+        &self,
+        id: &ContainerId,
+        spec: &TerminalSpec,
+    ) -> impl Future<Output = Result<TerminalSession, RuntimeError>> + Send;
+
+    /// The first step of the startup sweep (architecture §14): every running exec with a TTY
+    /// in a running managed container. Only lists; [`Self::end_leftover_terminal`] ends them.
+    /// Every session opened since is listed too, so list before accepting opens.
+    fn leftover_terminals(
+        &self,
+    ) -> impl Future<Output = Result<Vec<LeftoverTerminal>, RuntimeError>> + Send;
+
+    /// Ends a session [`Self::leftover_terminals`] found, as [`TerminalHandle::end`] does and as
+    /// the user exec inspect reported, and removes it once ended.
+    fn end_leftover_terminal(
+        &self,
+        terminal: &LeftoverTerminal,
+    ) -> impl Future<Output = Result<TerminalEnding, RuntimeError>> + Send;
 }
 
 /// A podman version, `major.minor.patch`. A suffix (`5.4.0-rc1`, `6.2.0-dev`) is read and
@@ -846,6 +900,8 @@ pub enum Operation {
     Engine,
     Stats,
     Exec,
+    /// Opening, resizing or ending a terminal, and the startup sweep's listing.
+    Terminal,
 }
 
 impl fmt::Display for Operation {
@@ -871,6 +927,7 @@ impl fmt::Display for Operation {
             Self::Engine => "read engine info",
             Self::Stats => "read container stats",
             Self::Exec => "exec in container",
+            Self::Terminal => "run a terminal in container",
         })
     }
 }

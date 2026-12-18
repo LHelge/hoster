@@ -1,14 +1,15 @@
 ---
 id: nqr.b5
 title: "Runtime: interactive TTY exec sessions (stdin, resize, end)"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:03:25.279992040Z"
-updated: "2026-12-18T18:24:52.959402608Z"
+updated: "2026-12-18T18:59:35.549830827Z"
 tags:
   - runtime
 depends_on:
   - nqr.nz
+attempts: 1
 ---
 
 ## Summary
@@ -24,8 +25,8 @@ depends_on:
 - Fake runtime: a scriptable terminal session (echoes input, scripted exit, scripted container stop) and a scriptable `sh` probe.
 
 ## Acceptance
-- [ ] Unit tests with the fake; `TEST_HOSTER_PODMAN=1` tests: echo round trip, the first size from `ConsoleSize` and a resize visible via `stty size`, Ctrl-C, exit code, container stop ends the session, `end()` leaves no process for a root **and** a non-root user with an idle shell and with a foreground job, a `postgres` container without `init` is not crash-restarted when a session with `psql` in the foreground is ended (no "untracked child process" in its log), the probe refuses an image without `sh`, the sweep finds and ends a leftover session
-- [ ] `cargo clippy --all-targets -- -D warnings` clean
+- [x] Unit tests with the fake; `TEST_HOSTER_PODMAN=1` tests: echo round trip, the first size from `ConsoleSize` and a resize visible via `stty size`, Ctrl-C, exit code, container stop ends the session, `end()` leaves no process for a root **and** a non-root user with an idle shell and with a foreground job, a `postgres` container without `init` is not crash-restarted when a session with `psql` in the foreground is ended (no "untracked child process" in its log), the probe refuses an image without `sh`, the sweep finds and ends a leftover session
+- [x] `cargo clippy --all-targets -- -D warnings` clean
 
 ## References
 - ADR-0076 §1, §5; ADR-0056

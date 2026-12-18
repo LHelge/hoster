@@ -247,7 +247,7 @@ impl ExecProcess {
 
     /// Whether the process is still alive: its pidfd is not readable yet. A failed poll counts
     /// as alive.
-    fn is_alive(&self) -> bool {
+    pub(super) fn is_alive(&self) -> bool {
         let mut fds = [PollFd::new(&self.pidfd, PollFlags::IN)];
         let now = Timespec {
             tv_sec: 0,

@@ -3,7 +3,9 @@
 //! It models just enough of podman to catch ordering mistakes: containers need their image
 //! pulled and their network and volumes present, names are unique, and networks and volumes
 //! with containers cannot be removed. Failures are injected per [`Operation`], and every call
-//! is recorded. Execs succeed unless scripted otherwise ([`FakeRuntime::script_exec`]).
+//! is recorded. Execs succeed unless scripted otherwise ([`FakeRuntime::script_exec`]), and so do
+//! `sh` probes ([`FakeRuntime::script_sh_probe`]). Terminals are [`FakeTerminal`]s the test
+//! drives ([`FakeRuntime::terminals`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -17,10 +19,15 @@ use tokio::sync::{Semaphore, mpsc};
 use super::exec::Argv;
 use super::{
     ContainerId, ContainerInfo, ContainerRuntime, ContainerSpec, ContainerState, ContainerStats,
-    EngineInfo, ExecOutcome, ExecOutput, LogLine, LogOptions, NetworkSpec, ObjectKind, Operation,
-    RuntimeError, VolumeSpec,
+    EngineInfo, ExecOutcome, ExecOutput, LeftoverTerminal, LogLine, LogOptions, NetworkSpec,
+    ObjectKind, Operation, RuntimeError, ShProbe, TerminalEnding, TerminalSession, TerminalSpec,
+    VolumeSpec,
 };
 use crate::stack::PinnedImage;
+
+mod terminal;
+
+pub use terminal::FakeTerminal;
 
 /// An in-memory container runtime with failure injection.
 #[derive(Debug, Default)]
@@ -57,6 +64,19 @@ struct State {
     image_volumes: Vec<(String, Vec<String>)>,
     /// The storage root reported; [`FakeRuntime::DEFAULT_STORAGE_ROOT`] unless set.
     storage_root: Option<PathBuf>,
+    /// What `sh` probes in containers whose name contains the pattern come to; the first
+    /// matching pattern applies, and [`ShProbe::Ready`] without one.
+    sh_probes: Vec<(String, Result<ShProbe, RuntimeError>)>,
+    /// Every probe that reached a running container: its name and the user.
+    probes: Vec<(String, Option<String>)>,
+    /// Every terminal opened, in order.
+    terminals: Vec<FakeTerminal>,
+    /// Sessions left by an earlier run ([`FakeRuntime::add_leftover_terminal`]), until ended.
+    leftovers: Vec<(ContainerId, String, Option<String>, Vec<String>)>,
+    /// The exec ids [`ContainerRuntime::end_leftover_terminal`] ended, in order.
+    ended_leftovers: Vec<String>,
+    /// The last exec id handed out.
+    next_exec: u64,
 }
 
 /// One scripted exec result.
@@ -110,10 +130,13 @@ struct FakeContainer {
     /// The streams following the log; each gets every line pushed from now on. They end when
     /// the container stops running, as podman's followed logs do.
     followers: Vec<mpsc::UnboundedSender<LogLine>>,
+    /// Its terminals; they end when it stops running or is removed.
+    terminals: Vec<FakeTerminal>,
 }
 
 impl FakeContainer {
-    /// Sets the state; a container that stops running ends the streams following its log.
+    /// Sets the state; a container that stops running ends the streams following its log and
+    /// its terminals.
     fn set_state(&mut self, state: ContainerState) {
         if state.is_running() && !self.state.is_running() {
             self.started_at = Some(SystemTime::now());
@@ -121,6 +144,24 @@ impl FakeContainer {
         self.state = state;
         if !state.is_running() {
             self.followers.clear();
+            self.stop_terminals();
+        }
+    }
+
+    fn stop_terminals(&mut self) {
+        for terminal in self.terminals.drain(..) {
+            terminal.container_stopped();
+        }
+    }
+
+    /// The container, or [`RuntimeError::NotRunning`] when it is not running.
+    fn running(&mut self, id: &ContainerId) -> Result<&mut Self, RuntimeError> {
+        if self.state.is_running() {
+            Ok(self)
+        } else {
+            Err(RuntimeError::NotRunning {
+                name: id.to_string(),
+            })
         }
     }
 
@@ -377,6 +418,48 @@ impl FakeRuntime {
         container.followers.retain(|follower| !follower.is_closed());
         container.followers.len()
     }
+
+    /// Makes `sh` probes in containers whose name contains `pattern` come to `result`;
+    /// replaces an earlier script for the same pattern. Without one a probe is
+    /// [`ShProbe::Ready`].
+    pub fn script_sh_probe(&self, pattern: &str, result: Result<ShProbe, RuntimeError>) {
+        let mut state = self.lock();
+        state.sh_probes.retain(|(p, _)| p != pattern);
+        state.sh_probes.push((pattern.to_owned(), result));
+    }
+
+    /// Every `sh` probe that reached a running container, in order: its name and the user.
+    pub fn sh_probes(&self) -> Vec<(String, Option<String>)> {
+        self.lock().probes.clone()
+    }
+
+    /// Every terminal opened so far, in order, running or not.
+    pub fn terminals(&self) -> Vec<FakeTerminal> {
+        self.lock().terminals.clone()
+    }
+
+    /// Adds a session an earlier hoster left running in container `id`, for the startup sweep;
+    /// returns its exec id. It is listed while the container runs, until it is ended.
+    pub fn add_leftover_terminal(
+        &self,
+        id: &ContainerId,
+        user: Option<&str>,
+        command: &[&str],
+    ) -> String {
+        let mut state = self.lock();
+        state.next_exec += 1;
+        let exec = format!("leftover-exec-{}", state.next_exec);
+        let command = command.iter().map(|&arg| arg.to_owned()).collect();
+        state
+            .leftovers
+            .push((id.clone(), exec.clone(), user.map(str::to_owned), command));
+        exec
+    }
+
+    /// The exec ids the startup sweep ended, in order.
+    pub fn ended_leftovers(&self) -> Vec<String> {
+        self.lock().ended_leftovers.clone()
+    }
 }
 
 impl ContainerRuntime for FakeRuntime {
@@ -549,6 +632,7 @@ impl ContainerRuntime for FakeRuntime {
                 stats: ContainerStats::default(),
                 logs: Vec::new(),
                 followers: Vec::new(),
+                terminals: Vec::new(),
             },
         );
         Ok(id)
@@ -577,7 +661,7 @@ impl ContainerRuntime for FakeRuntime {
     async fn remove(&self, id: &ContainerId) -> Result<(), RuntimeError> {
         let mut state = self.lock();
         state.enter(Operation::Remove)?;
-        state.container(id)?;
+        state.container(id)?.stop_terminals();
         state.containers.remove(id);
         Ok(())
     }
@@ -661,6 +745,110 @@ impl ContainerRuntime for FakeRuntime {
             tokio::time::sleep(timeout).await;
         }
         result
+    }
+
+    /// Runs nothing: the container must exist and be running, and the result is the one
+    /// scripted for it ([`ShProbe::Ready`] without a script). Counts as an exec for failure
+    /// injection.
+    async fn probe_sh(
+        &self,
+        id: &ContainerId,
+        user: Option<&str>,
+    ) -> Result<ShProbe, RuntimeError> {
+        let mut state = self.lock();
+        state.enter(Operation::Exec)?;
+        let name = state.container(id)?.running(id)?.spec.name.clone();
+        state.probes.push((name.clone(), user.map(str::to_owned)));
+        state
+            .sh_probes
+            .iter()
+            .find(|(pattern, _)| name.contains(pattern.as_str()))
+            .map_or(Ok(ShProbe::Ready), |(_, result)| result.clone())
+    }
+
+    /// A [`FakeTerminal`] in the running container: the argv must not be empty.
+    async fn open_terminal(
+        &self,
+        id: &ContainerId,
+        spec: &TerminalSpec,
+    ) -> Result<TerminalSession, RuntimeError> {
+        Argv::try_from(&spec.argv[..])?;
+        let mut state = self.lock();
+        state.enter(Operation::Terminal)?;
+        state.container(id)?.running(id)?;
+        state.next_exec += 1;
+        let exec = format!("terminal-exec-{}", state.next_exec);
+        let (terminal, session) = FakeTerminal::open(exec, id.clone(), spec.clone());
+        state.container(id)?.terminals.push(terminal.clone());
+        state.terminals.push(terminal);
+        Ok(session)
+    }
+
+    /// The leftovers added in running managed containers, and every terminal of this fake that
+    /// still runs, as podman would list a session opened since.
+    async fn leftover_terminals(&self) -> Result<Vec<LeftoverTerminal>, RuntimeError> {
+        let mut state = self.lock();
+        state.enter(Operation::Terminal)?;
+        let running = |id: &ContainerId| {
+            state
+                .containers
+                .get(id)
+                .map(|c| c.info(id))
+                .filter(|info| info.state.is_running() && info.is_managed())
+        };
+        let added = state
+            .leftovers
+            .iter()
+            .filter_map(|(id, exec, user, command)| {
+                Some(LeftoverTerminal {
+                    container: running(id)?,
+                    exec: exec.clone(),
+                    user: user.clone(),
+                    command: command.clone(),
+                })
+            });
+        let open = state
+            .terminals
+            .iter()
+            .filter(|terminal| terminal.is_running())
+            .filter_map(|terminal| {
+                Some(LeftoverTerminal {
+                    container: running(terminal.container())?,
+                    exec: terminal.exec().to_owned(),
+                    user: terminal.spec().user.clone(),
+                    command: terminal.spec().argv.clone(),
+                })
+            });
+        Ok(added.chain(open).collect())
+    }
+
+    /// Records the id and ends it: a leftover is gone afterwards, a [`FakeTerminal`] ends as
+    /// its `end()` would. [`TerminalEnding::ContainerGone`] when the container no longer runs.
+    async fn end_leftover_terminal(
+        &self,
+        terminal: &LeftoverTerminal,
+    ) -> Result<TerminalEnding, RuntimeError> {
+        let mut state = self.lock();
+        state.enter(Operation::Terminal)?;
+        state.ended_leftovers.push(terminal.exec.clone());
+        let id = &terminal.container.id;
+        if !state
+            .containers
+            .get(id)
+            .is_some_and(|container| container.state.is_running())
+        {
+            return Ok(TerminalEnding::ContainerGone);
+        }
+        state
+            .leftovers
+            .retain(|(_, exec, ..)| *exec != terminal.exec);
+        let open = state
+            .terminals
+            .iter()
+            .find(|open| open.exec() == terminal.exec)
+            .cloned();
+        drop(state);
+        Ok(open.map_or(TerminalEnding::Ended, |open| open.end()))
     }
 
     fn version(&self) -> String {
@@ -756,7 +944,9 @@ impl ContainerRuntime for FakeRuntime {
 mod tests {
     use futures_util::TryStreamExt;
 
-    use super::super::{Labels, LogStream, PortBinding, PublishedPort, RunningExec, label};
+    use super::super::{
+        Labels, LogStream, PortBinding, PublishedPort, RunningExec, TerminalExit, label,
+    };
     use super::*;
 
     fn image() -> PinnedImage {
@@ -1197,5 +1387,249 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(texts, ["same", "new"]);
+    }
+
+    fn terminal_spec(argv: &[&str], user: Option<&str>) -> TerminalSpec {
+        TerminalSpec {
+            argv: argv.iter().map(|&a| a.to_owned()).collect(),
+            user: user.map(str::to_owned),
+            size: super::super::TerminalSize { cols: 80, rows: 24 },
+        }
+    }
+
+    #[tokio::test]
+    async fn sh_probes_follow_their_script() {
+        let runtime = ready().await;
+        let web = runtime
+            .create_container(&spec("hoster-notes-web-g1"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            runtime.probe_sh(&web, None).await,
+            Err(RuntimeError::NotRunning { .. })
+        ));
+        runtime.start(&web).await.unwrap();
+        assert_eq!(runtime.probe_sh(&web, None).await.unwrap(), ShProbe::Ready);
+        let no_sh = ShProbe::NoSh {
+            reason: "crun: executable file `sh` not found".into(),
+        };
+        runtime.script_sh_probe("-web-", Ok(no_sh.clone()));
+        assert_eq!(
+            runtime.probe_sh(&web, Some("postgres")).await.unwrap(),
+            no_sh
+        );
+        assert_eq!(
+            runtime.sh_probes(),
+            [
+                ("hoster-notes-web-g1".to_owned(), None),
+                (
+                    "hoster-notes-web-g1".to_owned(),
+                    Some("postgres".to_owned())
+                )
+            ]
+        );
+        let missing = ContainerId::from("nope".to_owned());
+        assert!(matches!(
+            runtime.probe_sh(&missing, None).await,
+            Err(RuntimeError::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fake_terminal_echoes_resizes_and_exits_as_scripted() {
+        let runtime = ready().await;
+        let web = runtime
+            .create_container(&spec("hoster-notes-web-g1"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            runtime
+                .open_terminal(&web, &terminal_spec(&["sh"], None))
+                .await,
+            Err(RuntimeError::NotRunning { .. })
+        ));
+        runtime.start(&web).await.unwrap();
+        assert!(matches!(
+            runtime.open_terminal(&web, &terminal_spec(&[], None)).await,
+            Err(RuntimeError::Api { .. })
+        ));
+        let TerminalSession {
+            mut output,
+            mut input,
+            handle,
+        } = runtime
+            .open_terminal(&web, &terminal_spec(&["sh"], Some("app")))
+            .await
+            .unwrap();
+        let [terminal] = &runtime.terminals()[..] else {
+            panic!("one terminal");
+        };
+        assert_eq!(terminal.exec(), handle.id());
+        assert_eq!(terminal.container(), &web);
+        assert_eq!(terminal.spec().user.as_deref(), Some("app"));
+
+        input.write(b"ls\r").await.unwrap();
+        assert_eq!(output.next().await.unwrap(), &b"ls\r"[..]);
+        assert_eq!(terminal.input(), b"ls\r");
+        terminal.push_output(b"file\r\n");
+        assert_eq!(output.next().await.unwrap(), &b"file\r\n"[..]);
+        terminal.set_echo(false);
+        input.write(b"x").await.unwrap();
+        terminal.push_output(b"y");
+        assert_eq!(output.next().await.unwrap(), &b"y"[..], "no echo");
+
+        let size = super::super::TerminalSize {
+            cols: 120,
+            rows: 40,
+        };
+        handle.resize(size).await.unwrap();
+        assert_eq!(terminal.resizes(), [size]);
+
+        terminal.exit_with(TerminalExit::Exited { code: 3 });
+        assert_eq!(output.next().await, None);
+        assert_eq!(
+            handle.exit().await.unwrap(),
+            TerminalExit::Exited { code: 3 }
+        );
+        assert!(handle.resize(size).await.is_err());
+        // Ending an ended session signals nothing and changes nothing.
+        assert_eq!(handle.end().await.unwrap(), TerminalEnding::Ended);
+        assert_eq!(
+            handle.exit().await.unwrap(),
+            TerminalExit::Exited { code: 3 }
+        );
+        assert_eq!(terminal.end_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fake_terminal_ends_when_ended_or_when_its_container_stops() {
+        let runtime = ready().await;
+        let web = runtime
+            .create_container(&spec("hoster-notes-web-g1"))
+            .await
+            .unwrap();
+        runtime.start(&web).await.unwrap();
+        let sh = terminal_spec(&["sh"], None);
+        let open = || runtime.open_terminal(&web, &sh);
+
+        let session = open().await.unwrap();
+        let terminal = runtime.terminals().pop().unwrap();
+        assert!(!terminal.was_ended());
+        assert_eq!(session.handle.end().await.unwrap(), TerminalEnding::Ended);
+        assert!(terminal.was_ended() && !terminal.is_running());
+        assert_eq!(
+            session.handle.exit().await.unwrap(),
+            TerminalExit::Exited {
+                code: FakeTerminal::HANGUP_CODE
+            }
+        );
+
+        let mut session = open().await.unwrap();
+        let terminal = runtime.terminals().pop().unwrap();
+        terminal.script_ending(TerminalEnding::ContainerGone);
+        assert_eq!(
+            session.handle.end().await.unwrap(),
+            TerminalEnding::ContainerGone
+        );
+        assert!(terminal.is_running(), "left to the container's stop");
+        let waiting = tokio::spawn({
+            let handle = session.handle.clone();
+            async move { handle.exit().await }
+        });
+        runtime.stop(&web, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(session.output.next().await, None);
+        assert_eq!(
+            waiting.await.unwrap().unwrap(),
+            TerminalExit::ContainerStopped
+        );
+
+        runtime.start(&web).await.unwrap();
+        // A session whose last handle goes without its exit read is ended, as on podman.
+        let session = open().await.unwrap();
+        let terminal = runtime.terminals().pop().unwrap();
+        let clone = session.handle.clone();
+        drop(session);
+        assert!(!terminal.was_ended(), "a clone still holds it");
+        drop(clone);
+        assert!(terminal.was_ended() && !terminal.is_running());
+        // One whose exit was read is left alone.
+        let session = open().await.unwrap();
+        let terminal = runtime.terminals().pop().unwrap();
+        terminal.exit_with(TerminalExit::Exited { code: 0 });
+        session.handle.exit().await.unwrap();
+        drop(session);
+        assert!(!terminal.was_ended());
+
+        let session = open().await.unwrap();
+        runtime.remove(&web).await.unwrap();
+        assert_eq!(
+            session.handle.exit().await.unwrap(),
+            TerminalExit::ContainerStopped
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fake_sweep_lists_leftovers_and_open_terminals_and_ends_them() {
+        let runtime = ready().await;
+        let web = runtime
+            .create_container(&spec("hoster-notes-web-g1"))
+            .await
+            .unwrap();
+        let db = runtime
+            .create_container(&spec("hoster-notes-db-g1"))
+            .await
+            .unwrap();
+        runtime.start(&web).await.unwrap();
+        let left = runtime.add_leftover_terminal(&web, Some("postgres"), &["psql"]);
+        // Not listed while its container is not running.
+        runtime.add_leftover_terminal(&db, None, &["sh"]);
+        let session = runtime
+            .open_terminal(&web, &terminal_spec(&["bash"], None))
+            .await
+            .unwrap();
+
+        let leftovers = runtime.leftover_terminals().await.unwrap();
+        let listed: Vec<_> = leftovers
+            .iter()
+            .map(|l| (l.exec.as_str(), l.user.as_deref(), l.command.clone()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (left.as_str(), Some("postgres"), vec!["psql".to_owned()]),
+                (session.handle.id(), None, vec!["bash".to_owned()]),
+            ]
+        );
+        assert_eq!(leftovers[0].container.id, web);
+
+        for leftover in &leftovers {
+            assert_eq!(
+                runtime.end_leftover_terminal(leftover).await.unwrap(),
+                TerminalEnding::Ended
+            );
+        }
+        assert_eq!(
+            runtime.ended_leftovers(),
+            [left.clone(), session.handle.id().to_owned()]
+        );
+        assert!(runtime.terminals()[0].was_ended());
+        assert!(runtime.leftover_terminals().await.unwrap().is_empty());
+
+        let again = runtime.add_leftover_terminal(&web, None, &["sh"]);
+        let leftover = runtime.leftover_terminals().await.unwrap().remove(0);
+        runtime.stop(&web, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            runtime.end_leftover_terminal(&leftover).await.unwrap(),
+            TerminalEnding::ContainerGone
+        );
+        assert_eq!(runtime.ended_leftovers().last(), Some(&again));
+
+        runtime.fail_next(
+            Operation::Terminal,
+            RuntimeError::Unsupported {
+                operation: Operation::Terminal,
+            },
+        );
+        assert!(runtime.leftover_terminals().await.is_err());
     }
 }
