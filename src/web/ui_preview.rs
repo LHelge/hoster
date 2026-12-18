@@ -831,7 +831,7 @@ impl Fixtures {
             prefix_str: prefix.into(),
             strip_prefix: false,
             target: Target::Unavailable {
-                retry_after: Duration::from_secs(1),
+                retry_after: Some(Duration::from_secs(1)),
             },
             timeouts: RouteTimeouts::default(),
             hsts: None,

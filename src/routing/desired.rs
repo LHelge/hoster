@@ -95,6 +95,12 @@ impl DesiredStack {
             .insert(service, ServiceState::Gap { retry_after });
         self
     }
+
+    /// Marks `service` stopped by the operator until Start (ADR-0077 §1).
+    pub fn with_stopped(mut self, service: Name) -> Self {
+        self.services.insert(service, ServiceState::Stopped);
+        self
+    }
 }
 
 /// What one service of a stack currently serves from.
@@ -107,4 +113,20 @@ pub enum ServiceState {
     /// A stop-first service between stopping its old and serving its new container: its routes
     /// answer 503 with `Retry-After`.
     Gap { retry_after: Duration },
+    /// Stopped by the operator until Start (ADR-0077 §1): its routes answer a plain 503 without
+    /// `Retry-After`, since a stop has no known end. The service keeps its (host, prefix) in the
+    /// collision check, and has no upstream to drain.
+    Stopped,
+}
+
+impl ServiceState {
+    /// The loopback upstreams this state serves from: none in a gap or while stopped.
+    pub fn upstreams(&self) -> impl Iterator<Item = &Arc<Upstream>> {
+        match self {
+            Self::Live { upstreams } => Some(upstreams.values()),
+            Self::Gap { .. } | Self::Stopped => None,
+        }
+        .into_iter()
+        .flatten()
+    }
 }

@@ -1,15 +1,16 @@
 ---
 id: xfj.fv
 title: "Routing and proxy: a stopped service's routes answer 503"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:06:09.765882903Z"
-updated: "2026-12-18T23:06:09.765882903Z"
+updated: "2026-12-18T23:51:28.767167408Z"
 tags:
   - proxy
   - routing
 depends_on:
   - xfj.92
+attempts: 1
 ---
 
 ## Summary
@@ -21,9 +22,9 @@ The route table can say that a service is stopped, and the proxy answers its rou
 - A stopped service has no upstream to drain or count in-flight against; check that the in-flight gauge and `old_upstreams`-style readers do not assume a `Loopback` target for every committed route.
 
 ## Acceptance
-- [ ] Routing tests: a stopped service's routes build to the unavailable target; another service of the same stack keeps its upstream; the table's equality/version behaviour holds when a service goes stopped and back
-- [ ] Proxy tests (the harness in `src/proxy/tests.rs`, next to `a_service_in_its_gap_answers_503_with_retry_after`): a stopped route answers 503 with the body of the gap page and no `Retry-After` header, and a route in its gap still sends one; HSTS is sent when the route has it; the request appears in the route statistics and the access log row with status 503
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Routing tests: a stopped service's routes build to the unavailable target; another service of the same stack keeps its upstream; the table's equality/version behaviour holds when a service goes stopped and back
+- [x] Proxy tests (the harness in `src/proxy/tests.rs`, next to `a_service_in_its_gap_answers_503_with_retry_after`): a stopped route answers 503 with the body of the gap page and no `Retry-After` header, and a route in its gap still sends one; HSTS is sent when the route has it; the request appears in the route statistics and the access log row with status 503
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §1; ADR-0032, ADR-0048 (the gap's 503), ADR-0075

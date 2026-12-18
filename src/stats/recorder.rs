@@ -318,7 +318,7 @@ mod tests {
                 prefix_str: "/".to_owned(),
                 strip_prefix: false,
                 target: Target::Unavailable {
-                    retry_after: SECOND,
+                    retry_after: Some(SECOND),
                 },
                 timeouts: RouteTimeouts::default(),
                 hsts: None,

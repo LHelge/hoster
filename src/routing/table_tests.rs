@@ -241,8 +241,96 @@ fn targets_are_loopback_unix_or_unavailable() {
     let table = RouteTable::build(&desired, &admin()).unwrap();
     assert!(matches!(
         table.lookup("db.example.com", "/").unwrap().target,
-        Target::Unavailable { retry_after: r } if r == retry_after
+        Target::Unavailable { retry_after: r } if r == Some(retry_after)
     ));
+}
+
+/// ADR-0077 §1: a stopped service's routes build to the unavailable target without a
+/// `Retry-After`, while another service of the same stack keeps its upstream.
+#[test]
+fn a_stopped_service_builds_to_unavailable_without_retry_after() {
+    let shop = live(
+        "shop",
+        &[
+            ("web", "example.com", "/", 3000, false),
+            ("api", "example.com", "/api", 8080, true),
+            ("api", "example.com", "/api/v2/admin", 8080, false),
+        ],
+        20000,
+    );
+    let web = shop.services[&name("web")].clone();
+    let desired: DesiredState = [shop.with_stopped(name("api"))].into_iter().collect();
+    let table = RouteTable::build(&desired, &admin()).unwrap();
+
+    for path in ["/api", "/api/v2/admin/x"] {
+        let entry = table.lookup("example.com", path).unwrap();
+        assert_eq!(owner_of(Some(entry)).as_deref(), Some("shop/api"), "{path}");
+        assert!(
+            matches!(entry.target, Target::Unavailable { retry_after: None }),
+            "{path}: {:?}",
+            entry.target
+        );
+    }
+    let Target::Loopback(upstream) = &table.lookup("example.com", "/").unwrap().target else {
+        panic!("web keeps its upstream");
+    };
+    let ServiceState::Live { upstreams } = web else {
+        panic!("web is live");
+    };
+    assert!(Arc::ptr_eq(upstream, &upstreams[&3000]));
+    assert_eq!(ServiceState::Stopped.upstreams().count(), 0);
+}
+
+/// Going stopped and back changes the stopped service's routes and nothing else; an unchanged
+/// stop is no change, and each build still gets a new version.
+#[test]
+fn going_stopped_and_back_shows_in_the_diff() {
+    let live_shop = live(
+        "shop",
+        &[
+            ("web", "example.com", "/", 3000, false),
+            ("api", "example.com", "/api", 8080, true),
+        ],
+        20000,
+    );
+    let build =
+        |stack: DesiredStack| RouteTable::build(&[stack].into_iter().collect(), &admin()).unwrap();
+    let running = build(live_shop.clone());
+    let stopped = build(live_shop.clone().with_stopped(name("api")));
+    let again = build(live_shop.clone().with_stopped(name("api")));
+    let gapped = build(
+        live_shop
+            .clone()
+            .with_gap(name("api"), Duration::from_secs(5)),
+    );
+    let back = build(live_shop);
+
+    assert!(stopped.version() > running.version());
+    assert_eq!(stopped.diff(&running).changed, ["example.com/api"]);
+    assert!(stopped.diff(&running).added.is_empty());
+    assert!(stopped.diff(&running).removed.is_empty());
+    assert!(again.diff(&stopped).is_empty());
+    assert!(again.version() > stopped.version());
+    assert_eq!(
+        gapped.diff(&stopped).changed,
+        ["example.com/api"],
+        "a stop is not a gap"
+    );
+    assert!(back.diff(&running).is_empty(), "the same upstreams again");
+    assert_eq!(back.diff(&stopped).changed, ["example.com/api"]);
+}
+
+/// A stopped service still owns its (host, prefix): another stack cannot take it.
+#[test]
+fn a_stopped_service_keeps_its_routes_in_the_collision_check() {
+    let desired: DesiredState = [
+        live("a", &[("web", "example.com", "/api", 80, false)], 0).with_stopped(name("web")),
+        live("b", &[("web", "example.com", "/api", 80, false)], 100),
+    ]
+    .into_iter()
+    .collect();
+    let err = RouteTable::build(&desired, &admin()).unwrap_err();
+    assert_eq!(err.collisions.len(), 1);
 }
 
 #[test]
