@@ -751,3 +751,15 @@ container's user with a TTY; four sessions at most and a 30-minute idle timeout 
 output; audit events without content; single-file transfer through podman's archive API in the
 same epic. Two points wait on spikes, and on the owner if a spike fails: ending a non-root TTY
 exec, and xterm.js under the unchanged CSP.
+
+**Ending a TTY exec (spike `nqr.pz`).** Neither closing stdin nor dropping the attach connection
+ends a TTY exec, for root or non-root, so ADR-0076 §5's hang-up step never happens and every
+ending but the command's own exit needs a signal. Root can be ended with the host
+`kill(-pgid)`; a non-root exec with a second exec as the same user running
+`sh -c "kill -HUP -<pgid>"` (pgid from `/proc/<pid>/status` `NSpgid`), which needs `sh` in the
+image. Signalling a session can crash-restart Postgres when its foreground job is re-parented to
+a postmaster running as PID 1. Choices for the owner: one in-container kill path for everyone or
+the host kill for root plus the exec for non-root; for the PID-1 hazard, signal the foreground
+group first, recommend `init = true`, or both (the spike recommends both); and whether to refuse
+non-root terminals in images without `sh`. Details in
+[the spike](spikes/terminal-exec.md#choices-for-the-owner-for-nqrth).

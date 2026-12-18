@@ -1,13 +1,14 @@
 ---
 id: nqr.pz
 title: "Spike: TTY exec sessions in rootless podman (attach, resize, what ends them)"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:02:50.550504513Z"
-updated: "2026-12-18T10:02:50.550504513Z"
+updated: "2026-12-18T14:38:34.412388133Z"
 tags:
   - spike
   - runtime
+attempts: 1
 ---
 
 ## Summary
@@ -24,9 +25,9 @@ Find out, against podman 6.1.x rootless under the shipped unit (`PrivateUsers=ye
 - Podman's archive API on a running container: `GET`/`PUT /containers/{id}/archive` into a **volume mount path** and into the layer, `copyUIDGID=true` ownership, and a multi-GiB file streamed both ways.
 
 ## Acceptance
-- [ ] `docs/spikes/terminal-exec.md` records each answer with the commands used
-- [ ] architecture.md §1 gains a "1.x TTY exec and archive transfer" entry for the verified facts
-- [ ] If neither hang-up nor the in-container signal ends a non-root exec, OQ-48 and the decision task say so, for the owner
+- [x] `docs/spikes/terminal-exec.md` records each answer with the commands used
+- [x] architecture.md §1 gains a "1.x TTY exec and archive transfer" entry for the verified facts
+- [x] If neither hang-up nor the in-container signal ends a non-root exec, OQ-48 and the decision task say so, for the owner (not needed: the hang-up never ends an exec, but the in-container signal does; the spike's top section lists what changes for ADR-0076)
 
 ## References
 - Draft ADR-0076 §2, §4, §5, §8; ADR-0056
