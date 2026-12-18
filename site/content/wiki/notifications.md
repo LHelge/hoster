@@ -101,7 +101,7 @@ The test counts as a delivery: its result shows as the **Last delivery** at the 
 | **Recoveries** | A crash loop ended; a service is healthy again; a certificate was issued or renewed for a host whose problem was mailed; a stack deployed successfully after its failed deploy was mailed. |
 | **Always** | hoster was updated. |
 | **Only with "Also notify on successes"** | Every successful deploy and every issued or renewed certificate. |
-| **Never** | Deploys starting, container restarts, stacks applied or removed, secrets set or deleted, hoster starting, and delivery failures. A deploy you cancelled, or one that ended because you removed its stack, is not mailed either. |
+| **Never** | Deploys starting, container restarts, stacks applied or removed, secrets set or deleted, terminals opened or closed, files downloaded from or uploaded to a container, hoster starting, and delivery failures. A deploy you cancelled, or one that ended because you removed its stack, is not mailed either. |
 
 A recovery is mailed only if its problem was. A crash loop that you never heard about (because
 it happened before notifications were on, or its mail was dropped) does not send a "recovered"

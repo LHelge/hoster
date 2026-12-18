@@ -213,8 +213,9 @@ Finished sessions are removed through libpod, as architecture §5.5 does, best e
 
 ### 7. Audit events (amends ADR-0055)
 
-New kinds in the **operator** group, written by the terminal manager through `EventLog` with the
-stack set and the service as subject:
+New kinds in the **operator** group, written by the terminal manager (and the transfer handlers,
+§8) through `EventLog` with the stack set, the stack's page as subject (services have no page of
+their own) and the service and generation named in the message:
 
 - `terminal_opened` (info): "`lhelge` opened a terminal in db (g7) as postgres: `bash`". `meta`
   is the session's short id and the container name.
@@ -223,10 +224,13 @@ stack set and the service as subject:
 - `file_downloaded` / `file_uploaded` (info): "`lhelge` downloaded /tmp/b3.dump (1.2 GiB) from
   db (g7)".
 
-Each event carries who (the session's GitHub login), the stack, service and generation, the
-command as argv (escaped and joined), and the start time and end time (`at` of the two events,
-with the duration in the message). The command line is redacted for the stack's secret values
-of 4 or more characters, as architecture §5.5 redacts exec output. **Nothing typed or shown is
+Each event carries who (the session's GitHub login, when known: the startup sweep's
+`terminal_closed` has none), the stack, service and generation. `terminal_opened` carries the
+command as argv (escaped and joined); `terminal_closed` is tied to it by the session's short id
+in both metas, and the session's start and end are the `at` of the two events, with the duration
+in the closing message. File events carry the path and size, and no command. The command line,
+and the text of an `error: …` reason, are redacted for the stack's secret values of 4 or more
+characters, as architecture §5.5 redacts exec output. **Nothing typed or shown is
 recorded.** Not in the event log, the log store (ADR-0067) or hoster's own tracing, which logs
 session ids and lifecycle only. The notifier (ADR-0058) mails none of these kinds.
 

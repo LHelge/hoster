@@ -34,8 +34,10 @@ use thiserror::Error;
 use crate::config::Credentials;
 use crate::store::{Event, NewEvent, SealedSecret, SecretEntry, Store, StoreError, Timestamp};
 
+mod redact;
 mod token;
 
+pub use redact::Redactor;
 #[allow(
     unused_imports,
     reason = "named by tests only; the OTLP receiver handles it through `verify`'s result"

@@ -36,7 +36,8 @@ pub(in crate::web) enum EventGroup {
     Deploys,
     Containers,
     Certificates,
-    /// Operator actions and hoster's own (started, updated, rolled back, a mail not delivered).
+    /// Operator actions (terminals and file transfers included) and hoster's own (started,
+    /// updated, rolled back, a mail not delivered).
     Operator,
 }
 
@@ -92,7 +93,11 @@ impl From<EventKind> for EventGroup {
             | K::HosterStarted
             | K::HosterUpdated
             | K::HosterRolledBack
-            | K::NotificationFailed => Self::Operator,
+            | K::NotificationFailed
+            | K::TerminalOpened
+            | K::TerminalClosed
+            | K::FileDownloaded
+            | K::FileUploaded => Self::Operator,
         }
     }
 }
@@ -434,6 +439,14 @@ mod tests {
                 .kinds()
                 .contains(&EventKind::NotificationFailed)
         );
+        for kind in [
+            EventKind::TerminalOpened,
+            EventKind::TerminalClosed,
+            EventKind::FileDownloaded,
+            EventKind::FileUploaded,
+        ] {
+            assert_eq!(EventGroup::from(kind), EventGroup::Operator, "{kind}");
+        }
         for group in EventGroup::ALL {
             assert_eq!(group.to_string().parse(), Ok(group));
         }

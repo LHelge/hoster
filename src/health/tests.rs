@@ -1110,7 +1110,11 @@ async fn a_secret_containing_another_is_redacted_whole() {
         DeploymentState::HealthChecking,
     )
     .redacting(&secrets);
-    assert_eq!(log.secrets.len(), 2, "duplicates dropped");
+    assert_eq!(
+        format!("{:?}", log.redactor),
+        "Redactor { secrets: 2 }",
+        "duplicates dropped"
+    );
     assert_eq!(
         log.redact("as hunter22-extended, then hunter22"),
         "as <redacted>, then <redacted>"

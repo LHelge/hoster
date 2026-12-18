@@ -126,9 +126,9 @@ impl ExecSlots {
     }
 }
 
-/// An exec check's command as events show it: `pg_isready -U postgres`, with an argument that
-/// is empty or has spaces or quotes quoted.
-pub(super) struct Command<'a>(pub(super) &'a [String]);
+/// An exec's command as events show it: `pg_isready -U postgres`, with an argument that is
+/// empty or has spaces or quotes quoted. Exec checks and terminal sessions (ADR-0076 §7) use it.
+pub struct Command<'a>(pub &'a [String]);
 
 impl fmt::Display for Command<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

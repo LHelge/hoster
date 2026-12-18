@@ -1,15 +1,16 @@
 ---
 id: nqr.8w
 title: "Event log: terminal and file transfer event kinds"
-status: open
+status: done
 priority: P2
 created: "2026-12-18T10:03:25.317023792Z"
-updated: "2026-12-18T18:22:00.942796116Z"
+updated: "2026-12-18T19:23:20.848070022Z"
 tags:
   - store
   - web
 depends_on:
   - nqr.nz
+attempts: 1
 ---
 
 ## Summary
@@ -22,8 +23,8 @@ Add `terminal_opened`, `terminal_closed`, `file_downloaded` and `file_uploaded` 
 - No migration (kind is text); confirm with the store tests.
 
 ## Acceptance
-- [ ] Tests: message and meta for each kind, redaction, filter grouping, the notifier skips them
-- [ ] clippy clean
+- [x] Tests: message and meta for each kind, redaction, filter grouping, the notifier skips them
+- [x] clippy clean
 
 ## References
 - ADR-0076 §7; ADR-0055; ADR-0058
