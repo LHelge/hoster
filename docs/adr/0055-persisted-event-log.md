@@ -1,6 +1,6 @@
 # ADR-0055: A persisted event log of deploys, containers, certificates and operator actions, kept 30 days and written explicitly by each producer
 
-- Status: Accepted (amends ADR-0045; makes ADR-0028's "restarts are recorded as events" concrete; amended by ADR-0076, which adds the terminal and file-transfer kinds to the operator group)
+- Status: Accepted (amends ADR-0045; makes ADR-0028's "restarts are recorded as events" concrete; amended by ADR-0076, which adds the terminal and file-transfer kinds to the operator group; amended by ADR-0077, which adds the service stop, start, restart, reminder and volume-delete kinds)
 - Date: 2026-11-09
 
 ## Context

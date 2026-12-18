@@ -1,6 +1,6 @@
 # ADR-0058: Email notifications for problems and recoveries, sent through a provider trait (Resend first), configured at run time in SQLite
 
-- Status: Accepted (amends ADR-0045 and ADR-0024; resolves OQ-37)
+- Status: Accepted (amends ADR-0045 and ADR-0024; resolves OQ-37); a stop closes the service's open problems without a mail, and one reminder (`service_still_stopped`) is mailed for a service still stopped after 24 h, since ADR-0077
 - Date: 2026-11-10
 
 ## Context

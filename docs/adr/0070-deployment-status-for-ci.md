@@ -1,6 +1,6 @@
 # ADR-0070: CI reads a deployment's outcome with its OIDC token, which a read does not consume
 
-- Status: Accepted (resolves OQ-45; amends ADR-0042 and ADR-0047)
+- Status: Accepted (resolves OQ-45; amends ADR-0042 and ADR-0047); the JSON gains an additive `skipped` array of the services a deployment kept stopped since ADR-0077
 - Date: 2026-11-14
 
 ## Context

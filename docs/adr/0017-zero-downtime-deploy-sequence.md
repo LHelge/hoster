@@ -1,6 +1,6 @@
 # ADR-0017: Zero-downtime deploys: start new, health-check, atomically swap, drain, remove old
 
-- Status: Accepted
+- Status: Accepted; a stopped service is deployed without being started or health-checked (its new container is created, committed and left for Start) since ADR-0077
 - Date: 2026-11-07
 
 ## Context
