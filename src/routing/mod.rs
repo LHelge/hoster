@@ -10,8 +10,8 @@
 //! [`RouteTable::build`] turns a [`DesiredState`] (each stack's definition and what each service
 //! runs) into an immutable table the proxy reads through `ArcSwap` (architecture §6). A route
 //! leads to a [`Target`]: a container's loopback [`Upstream`], hoster's admin app on its
-//! [`UnixUpstream`] (injected for the reserved admin host), or `Unavailable` while a stop-first
-//! service is in its gap.
+//! [`UnixUpstream`] (injected for the reserved admin host), or `Unavailable` while a service is
+//! in a gap or stopped by the operator.
 
 // The orchestrator and the proxy that consume the table land in later tasks.
 #![allow(dead_code)]

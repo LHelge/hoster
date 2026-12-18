@@ -725,10 +725,12 @@ impl From<StatusCode> for ErrorPage {
 }
 
 impl ErrorPage {
-    /// 503 with `Retry-After`, for a service in its stop-first gap.
-    fn unavailable(retry_after: Duration) -> Self {
+    /// 503 for a route that has no upstream: with `Retry-After` for a service in a gap (a
+    /// stop-first deploy's or a Restart's), plain for a service the operator stopped, whose stop
+    /// has no known end (ADR-0077 §1). Both send the same body.
+    fn unavailable(retry_after: Option<Duration>) -> Self {
         Self {
-            retry_after: Some(retry_after),
+            retry_after,
             ..Self::from(StatusCode::SERVICE_UNAVAILABLE)
         }
     }
@@ -1256,16 +1258,25 @@ mod tests {
 
     #[test]
     fn unavailable_page_carries_retry_after() {
-        let page = ErrorPage::unavailable(Duration::from_millis(200));
+        let page = ErrorPage::unavailable(Some(Duration::from_millis(200)));
         let resp = page.header(page.body().len()).unwrap();
         assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp.headers["retry-after"], "1");
         assert_eq!(page.body(), Bytes::from("503 Service Unavailable\n"));
 
         for (gap, expected) in [(0, "1"), (1500, "2"), (7000, "7")] {
-            let page = ErrorPage::unavailable(Duration::from_millis(gap));
+            let page = ErrorPage::unavailable(Some(Duration::from_millis(gap)));
             let resp = page.header(page.body().len()).unwrap();
             assert_eq!(resp.headers["retry-after"], expected, "{gap} ms");
         }
+    }
+
+    #[test]
+    fn stopped_page_has_no_retry_after() {
+        let page = ErrorPage::unavailable(None);
+        let resp = page.header(page.body().len()).unwrap();
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers.get("retry-after").is_none());
+        assert_eq!(page.body(), Bytes::from("503 Service Unavailable\n"));
     }
 }

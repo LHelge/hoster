@@ -30,7 +30,7 @@ use super::{Interruption, Orchestrator, Result};
 use crate::health::{Check, DeploymentLog, HealthError, ProbeLog, Probes};
 use crate::logging::LogSpan;
 use crate::otlp::{ExporterEnv, ResourceAttributes};
-use crate::routing::{DesiredStack, DrainOutcome, RouteClaims, ServiceState, Upstream};
+use crate::routing::{DesiredStack, DrainOutcome, RouteClaims, Upstream};
 use crate::runtime::{
     ContainerFile, ContainerId, ContainerInfo, ContainerRuntime, ContainerSpec, NetworkSpec,
     PortBinding, ServiceGeneration, VolumeMount, label,
@@ -1378,10 +1378,7 @@ impl Run {
             .services
             .iter()
             .filter(|(service, _)| retired.contains(&service.as_ref()))
-            .flat_map(|(_, state)| match state {
-                ServiceState::Live { upstreams } => upstreams.values().cloned().collect(),
-                ServiceState::Gap { .. } => Vec::new(),
-            })
+            .flat_map(|(_, state)| state.upstreams().cloned())
             .collect()
     }
 

@@ -362,7 +362,7 @@ async fn the_gap_tells_clients_to_retry_after_five_seconds() {
     })
     .await
     .expect("the gap is published");
-    assert_eq!(retry_after, Duration::from_secs(5));
+    assert_eq!(retry_after, Some(Duration::from_secs(5)));
     h.finish(applied.deployment.as_ref().unwrap()).await;
 }
 

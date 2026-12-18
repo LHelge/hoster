@@ -58,8 +58,11 @@ pub enum Target {
     Loopback(Arc<Upstream>),
     /// hoster's admin app on its Unix socket (ADR-0031).
     Unix(Arc<UnixUpstream>),
-    /// A stop-first service in its gap: answer 503 with `Retry-After` (ADR-0039, ADR-0032).
-    Unavailable { retry_after: Duration },
+    /// A service that answers 503 itself, with no upstream behind it (ADR-0032). `Some` for a
+    /// service in a gap that ends within seconds, a stop-first deploy's (ADR-0039, ADR-0048) or
+    /// a Restart's, sent as `Retry-After`; `None` for a service the operator stopped, whose stop
+    /// has no known end (ADR-0077 §1).
+    Unavailable { retry_after: Option<Duration> },
 }
 
 impl RouteTable {
@@ -94,8 +97,9 @@ impl RouteTable {
                             None => continue,
                         },
                         ServiceState::Gap { retry_after } => Target::Unavailable {
-                            retry_after: *retry_after,
+                            retry_after: Some(*retry_after),
                         },
+                        ServiceState::Stopped => Target::Unavailable { retry_after: None },
                     };
                     hosts
                         .entry(route.host.to_string())
@@ -264,7 +268,7 @@ impl RouteEntry {
 }
 
 impl Target {
-    /// Same destination: the very same upstream, or the same gap.
+    /// Same destination: the very same upstream, or the same gap or stop.
     fn same_as(&self, other: &Target) -> bool {
         match (self, other) {
             (Target::Loopback(a), Target::Loopback(b)) => Arc::ptr_eq(a, b),

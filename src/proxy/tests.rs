@@ -692,6 +692,28 @@ impl Harness {
         self.routes.store(Arc::new(table));
     }
 
+    /// Publishes a table in which the operator stopped `service` (ADR-0077 §1), its routes with
+    /// `hsts` if given, as the orchestrator's Stop does.
+    fn stop(&self, service: &str, hsts: Option<Duration>) {
+        let mut desired = self.desired.clone();
+        let site = desired.get_mut(&name("site")).unwrap();
+        let mut stack = Stack::clone(site.stack());
+        if let Some(hsts) = hsts {
+            for route in &mut stack.services.get_mut(&name(service)).unwrap().routes {
+                route.hsts = Some(hsts.try_into().unwrap());
+            }
+        }
+        let services = std::mem::take(&mut site.services);
+        *site = DesiredStack::new(stack).with_stopped(name(service));
+        site.services.extend(
+            services
+                .into_iter()
+                .filter(|(other, _)| other.as_ref() != service),
+        );
+        let table = RouteTable::build(&desired, &self.reserved).unwrap();
+        self.routes.store(Arc::new(table));
+    }
+
     /// Starts listening on the port behind `down.example.com`, for a test that answers there
     /// itself.
     fn listen_down(&self) -> TcpListener {
@@ -1518,6 +1540,80 @@ async fn a_service_in_its_gap_answers_503_with_retry_after() {
     assert_eq!(reply.status, 503);
     assert_eq!(reply.header("retry-after"), Some("7"));
     assert_eq!(reply.text(), "503 Service Unavailable\n");
+}
+
+/// A service the operator stopped answers its routes with the gap's 503 page, but without
+/// `Retry-After`: a stop has no known end (ADR-0077 §1). The gap keeps its `Retry-After`, and
+/// the stack's other services keep their upstreams.
+#[tokio::test]
+async fn a_stopped_service_answers_a_plain_503() {
+    let h = Harness::start().await;
+    h.stop("web", None);
+    for target in ["/", "/api/x"] {
+        let reply = h.get("app.example.com", target).await;
+        assert_eq!(reply.status, 503, "{target}");
+        assert_eq!(reply.header("retry-after"), None, "{target}");
+        assert_eq!(reply.text(), "503 Service Unavailable\n");
+        assert!(reply.hsts().is_empty(), "{reply:?}");
+    }
+    assert_eq!(
+        h.web.inflight(),
+        0,
+        "nothing is counted against the old upstream"
+    );
+
+    let gap = h.get("gap.example.com", "/").await;
+    assert_eq!(gap.status, 503);
+    assert_eq!(gap.header("retry-after"), Some("7"));
+    assert_eq!(h.get("down.example.com", "/").await.status, 502);
+
+    // A WebSocket upgrade gets the same page.
+    let mut client = h.connect("app.example.com").await;
+    client
+        .write(
+            b"GET /ws HTTP/1.1\r\nHost: app.example.com\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+    let reply = client.reply().await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert_eq!(reply.header("retry-after"), None);
+
+    // Started again, the service serves from its container.
+    h.swap_web(Arc::clone(&h.web));
+    assert_eq!(h.get("app.example.com", "/").await.status, 200);
+}
+
+/// The stopped 503 carries the route's HSTS as hoster's other error pages for a route do
+/// (ADR-0075), and is counted and logged as any 503 hoster answers itself.
+#[tokio::test]
+async fn a_stopped_route_sends_its_hsts_and_is_counted_and_logged() {
+    let h = Harness::start().await;
+    h.stop("web", Some(YEAR));
+    let reply = h.get("app.example.com", "/hello").await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(reply.header("retry-after"), None);
+    assert_eq!(reply.hsts(), ["max-age=31536000"]);
+
+    let row = h.next_request().await;
+    assert_eq!(row.host, "app.example.com");
+    assert_eq!(row.prefix, "/");
+    assert_eq!(row.stack, "site");
+    assert_eq!(row.service, "web");
+    assert_eq!(row.path, "/hello");
+    assert_eq!(row.status, 503);
+    assert_eq!(row.to_header, None, "no upstream answered");
+    assert!(!row.upstream_failed);
+
+    let drained = Drained::until(&h.traffic, |d| {
+        d.routes.values().map(|r| r.statuses.total()).sum::<u64>() >= 1
+    })
+    .await;
+    let root = drained.route("app.example.com/");
+    assert_eq!(root.statuses.get(StatusClass::ServerError), 1);
+    assert_eq!(root.upstream_errors, 0);
+    assert_eq!(h.traffic.in_flight().hosted(), 0);
 }
 
 #[tokio::test]
