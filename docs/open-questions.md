@@ -763,3 +763,15 @@ the host kill for root plus the exec for non-root; for the PID-1 hazard, signal 
 group first, recommend `init = true`, or both (the spike recommends both); and whether to refuse
 non-root terminals in images without `sh`. Details in
 [the spike](spikes/terminal-exec.md#choices-for-the-owner-for-nqrth).
+
+**xterm.js under the CSP (spike `nqr.et`).** xterm.js 6.0.0 works under the unchanged CSP with
+the WebGL renderer (`@xterm/addon-webgl`) loaded before `open()`; the DOM renderer does not. The
+core always injects one `<style>` for its scrollbar thumb colours, which the CSP blocks: two
+console errors at open and two per theme change, and an invisible thumb unless hoster's own
+stylesheet carries those rules. The owner chooses between (1) accepting the errors and putting
+the rules in `hoster.css`, (2) patching that one site of the vendored file to use a constructable
+stylesheet, and (3) `style-src 'unsafe-inline'` on the terminal page only. Recommendation: (1),
+which needs neither a relaxation nor a patch to redo on every upgrade. Details in the spike's
+[For the decision](spikes/xterm-csp.md#for-the-decision). When ADR-0076 is finalised, §9 needs
+updating: xterm.js 6 has no canvas renderer, and the vendored list must add `addon-webgl`, with
+WebGL2 a requirement of the terminal page.
