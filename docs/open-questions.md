@@ -1,6 +1,6 @@
 # Open questions
 
-Status: OQ-38, OQ-40 and OQ-43 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
+Status: OQ-38, OQ-40, OQ-43 and OQ-48 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
 
 Resolved questions were decided by the project owner and recorded as an ADR. Each section keeps
 a pointer to the ADR that resolved it. New open questions are added here with options and a
@@ -51,6 +51,7 @@ Index:
 | [OQ-43](#oq-43-a-filter-language-for-the-telemetry-query-box) | A filter language for the Telemetry query box | `ddf` |
 | [OQ-45](#oq-45-a-deployments-outcome-for-ci) | ~~A deployment's outcome for CI~~ **Resolved → ADR-0070 (OIDC reads that don't consume the `jti`, scoped to the run)** | — |
 | [OQ-46](#oq-46-a-known-subnet-for-stack-networks) | ~~A known subnet for stack networks~~ **Resolved → ADR-0071 (one `network_pool`, a /24 per stack)** | — |
+| [OQ-48](#oq-48-a-terminal-into-a-running-container) | A terminal into a running container, and file transfer (draft ADR-0076) | `nqr` |
 
 ---
 
@@ -730,3 +731,23 @@ or overlap bookkeeping. A if per-stack exactness turns out to matter.
 ## OQ-47: Trace and span ids from JSON stdout lines
 
 **Resolved → [ADR-0072](adr/0072-trace-ids-from-json-stdout-lines.md)** (2026-11-17): the owner chose option B. The log follower reads `trace_id`/`traceId` and `span_id`/`spanId` from a JSON line, at the top level or under `fields`, into the record's columns when they are well-formed W3C ids, and removes the mapped keys from the fields. No per-service setting.
+
+## OQ-48: A terminal into a running container
+
+**Problem.** The operator has no way to run a command inside a service (psql, inspecting a volume,
+debugging) without a shell on the host, which would expose every stack and hoster itself. The
+case behind it is a Postgres major upgrade for one stack: `pg_dump` in the old container, the
+dump moved out and back in, `pg_restore` in the new one. Raised by the owner on 2026-12-18.
+
+**Options.** For transport, a WebSocket on the admin app or SSE with a POST per input batch. For
+ending sessions, rely on the TTY hang-up, or also signal from inside or outside. For the
+emulator, vendor xterm.js or write one in-house. For transfer, include it in this feature or
+leave it for a follow-up. Each is weighed in the draft ADR-0076.
+
+**Recommendation.** The draft
+[ADR-0076](adr/0076-container-terminal-and-file-transfer.md): a WebSocket opened with a
+single-use ticket from a CSRF-checked POST and an exact `Origin`; vendored xterm.js; exec as the
+container's user with a TTY; four sessions at most and a 30-minute idle timeout on input and
+output; audit events without content; single-file transfer through podman's archive API in the
+same epic. Two points wait on spikes, and on the owner if a spike fails: ending a non-root TTY
+exec, and xterm.js under the unchanged CSP.
