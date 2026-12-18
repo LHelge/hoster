@@ -4,7 +4,7 @@ title: "Decide: container terminal and file transfer (OQ-48, draft ADR-0076)"
 status: open
 priority: P1
 created: "2026-12-18T10:02:56.302305276Z"
-updated: "2026-12-18T10:02:56.302305276Z"
+updated: "2026-12-18T14:40:32.128061748Z"
 tags:
   - decision
   - web
@@ -24,6 +24,13 @@ The owner reviews draft ADR-0076 with the two spikes' results and accepts or cha
 - xterm.js vendored, and what to do if it needs injected styles (§9).
 - File transfer in this epic: single files, 4 GiB upload cap, spooled in the state dir (§8).
 - Out of scope list (§10), especially terminals in stopped services as a follow-up.
+- From spike `nqr.pz` (details and recommendations: `docs/spikes/terminal-exec.md`, "Choices for the owner"):
+  - §5 step 2 does not happen: neither closing stdin nor dropping the attach connection ends a TTY exec, for root or non-root. Every ending but the command's own exit needs a signal, so §5's three-step sequence must be rewritten.
+  - How to end a session: one in-container `sh -c "kill -HUP -<pgid>"` exec as the container's user for everyone, or the host `kill(-pgid)` for root plus that exec for non-root. Either way success is judged by exec inspect, not the kill's exit code.
+  - The PID-1 hazard: signalling a session whose foreground job is then re-parented to a postmaster running as PID 1 crash-restarts Postgres. Options: signal the foreground group first, recommend `init = true` in the guide, or both. Spike recommends both.
+  - Non-root terminals in images without `sh`: the in-container signal cannot be delivered. Refuse them, or accept a leftover process that ends with the container.
+  - §8: `PUT …/archive` silently replaces an existing file whatever the flags, so "overwrite only when ticked" needs hoster's own existence check (`HEAD` stat). The upload's podman leg sits under bollard's 120 s client timeout (read in bollard's source, not run).
+  - §2/§5: `resize_exec` before start fails; the first size must come from `ConsoleSize` at create.
 
 ## Acceptance
 - [ ] The owner has accepted or amended each point

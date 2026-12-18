@@ -24,6 +24,7 @@ The library behaviour this design depends on was checked against crate sources a
 | Container archive upload (ADR-0057) | podman **6.1.4** (runc, rootless, overlay); 5.7.0 and 5.4.2 rootful (crun); 5.7.0 rootless (CI, `ubuntu-26.04`); bollard 0.21.1 (source), checked 2026-11-10 | live through the compat API (curl); bollard's upload options checked in crate source; CI's live tests | See §1.7. |
 | Resource limits, `ShmSize`, `Tmpfs`, `Init`, `OOMKilled` (ADR-0059) | podman **6.1.4** (runc 1.5.2, rootless, cgroup v2, systemd 262); delegation and crun in a throwaway Debian 13 systemd container (systemd 257, podman 5.4.2, crun 1.21); catatonit packages of Debian 13, Ubuntu 22.04/24.04 and Fedora 43; checked 2026-11-10 | live, through the compat and libpod APIs, the CLI and systemctl | See §1.8. |
 | Container stats, storage root (ADR-0066) | podman **6.1.4** (rootless, cgroup v2), compat API `/v1.44`, bollard 0.21.1, checked 2026-11-12 | live through the compat API (curl) and the podman-gated `stats_and_storage_root_on_real_podman` test; bollard's stats types in crate source | See §1.9. |
+| TTY exec, WebSocket fallback, archive transfer (ADR-0076, draft) | podman **6.2.1** (crun 1.31, rootless, overlay), bollard 0.22.0, Pingora 0.9.1, Chromium 158; the client under the unit's sandbox via `systemd-run --user`; checked 2026-12-18 | live through bollard, the compat API (curl), throwaway proxy tests and headless Chromium | See §1.10 and `docs/spikes/terminal-exec.md`. |
 
 ### 1.1 Pingora 0.9.1
 
@@ -327,6 +328,59 @@ bollard 0.21.1 in the podman-gated test. Where podman's compat stats differ from
   podman's storage `graphRoot` (`~/.local/share/containers/storage` rootless), the same path as
   libpod `/info` `store.graphRoot`. Named volumes live under it by default
   (`store.volumePath`).
+
+### 1.10 TTY exec and archive transfer (podman 6.2.1)
+
+Checked live on rootless podman 6.2.1 with crun 1.31, through bollard 0.22.0 and the compat API,
+with the client running under the shipped unit's hardening properties (`PrivateUsers=yes`
+included) through `systemd-run --user`. The spike, with commands and the cases not verified
+(runc, podman 6.1.x and 5.x, Firefox, the installed unit), is `docs/spikes/terminal-exec.md`.
+
+- **Attach and output.** `create_exec` with `Tty`, `AttachStdin/Stdout/Stderr` and `Env`
+  `TERM=xterm-256color`, then `start_exec` attached with `tty: true`, answers `101` with
+  `Content-Type: application/vnd.docker.raw-stream`: raw terminal bytes, no multiplex header.
+  bollard yields them as `LogOutput::Console` chunks as read, not split at newlines. Input written
+  to the upgraded connection reaches the process; `\x03` interrupts a foreground job (exit 130 in
+  the shell), and psql's pager (alternate screen) works.
+- **Size.** `resize_exec` before start fails with 500 `exec session state improper`.
+  `ConsoleSize: [rows, cols]` at create sets the first size, and resizes after start work.
+  Without either the TTY is 0×0. A session idle for 130 s still works: bollard's 120 s client
+  timeout ends at the `101`.
+- **Nothing hangs up.** Closing stdin (a write half-close) and then dropping the attach connection
+  leaves the exec `Running` with the same PID, for container root and for a non-root user, with an
+  idle shell or a foreground job: conmon keeps the pty open and no `SIGHUP` is sent. A running
+  session cannot be started (attached) again: 500 `can only start created exec sessions`.
+- **Signals.** The exec is its own session and process-group leader. From hoster's uid under
+  `PrivateUsers=yes`, `kill(-pgid, SIGHUP)` ends a root exec (exit 129) and fails with `EPERM`
+  for a non-root one. `/proc/<host pid>/status` (`NSpid`, `NSpgid`, `NSsid`; the last value is the
+  container's) and `/proc/<host pid>/stat` stay readable there. A second exec as the same user,
+  `["sh", "-c", "kill -HUP -<pgid>"]`, ends a non-root exec (129) within 0.5 s. procps-ng's
+  `kill` binary exits 1 even when it signalled, busybox's rejects `--`, and Debian slim images
+  have no `kill` binary, so only the shell builtin is portable.
+- **Orphans reach PID 1.** When the exec's shell dies, its foreground job is re-parented to the
+  container's PID 1 and gets `SIGHUP`. A postmaster as PID 1 (`postgres` image without `Init`)
+  then logs "untracked child process … terminated by signal 1", ends every server process and runs
+  crash recovery. With `Init: true`, with an idle shell, or when the foreground group (`tpgid` in
+  `/proc/<pid>/stat`) is signalled before the shell, it does not.
+- **Inspect.** Exec inspect reports `ProcessConfig.tty` (`true` for these execs, `false` for
+  `health.exec`-style ones). Container inspect lists a session in `ExecIDs` from create, while it
+  runs and after it exits, until it is removed.
+- **Container stop or removal.** The attached stream ends cleanly (no error) when the container's
+  processes are gone: after the stop timeout for a PID 1 that ignores `SIGTERM`. Exec inspect then
+  shows exit 137, or 404 `no such exec session` after a removal.
+- **Proxy.** A WebSocket handshake through `:443` to a reserved host whose upstream is a Unix
+  socket gets `101` and echoes frames. Pingora's h2 SETTINGS carry no
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL`, and Chromium, on a page loaded over h2, opens the WebSocket
+  on a new TLS connection with ALPN `http/1.1`.
+- **Archive.** `GET /containers/{id}/archive?path=` on a running container streams a one-entry tar
+  for a file (in a volume or the layer); a symlink comes as a regular file with the target's
+  content under the link's name, a directory as its whole tree. `PUT … ?path=<dir>&copyUIDGID=true`
+  writes into a volume mount or the layer with the container's user as owner (1000:1000 for
+  `User 1000:1000`) and creates missing directories the same way. **An existing file is replaced
+  without any flag**; a file over a directory with `noOverwriteDirNonDir=true` is 500 `file exists`.
+  3 GiB went each way with equal SHA-256; the upload was a chunked request body, and the podman
+  service stayed at about 20–40 MB besides page cache. bollard's client timeout covers a request
+  until its response head, which for `PUT` is the whole upload.
 
 ## 2. Component overview
 
