@@ -11,6 +11,7 @@ pub mod fake;
 mod files;
 mod podman;
 mod terminal;
+mod transfer;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -50,6 +51,14 @@ pub use terminal::TerminalInput;
 pub use terminal::{
     LeftoverTerminal, ShProbe, TerminalEnding, TerminalExit, TerminalHandle, TerminalOutput,
     TerminalSession, TerminalSize, TerminalSpec,
+};
+#[allow(
+    unused_imports,
+    reason = "the file transfer pages name them as they are written"
+)]
+pub use transfer::{
+    Download, DownloadBody, FileName, MountedVolume, TransferPath, TransferRefusal, Upload,
+    Uploaded,
 };
 
 /// Podman object labels (docs/architecture.md §8).
@@ -256,6 +265,47 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         &self,
         terminal: &LeftoverTerminal,
     ) -> impl Future<Output = Result<TerminalEnding, RuntimeError>> + Send;
+
+    /// Reads the regular file at `path` out of the running container `id` (ADR-0076 §8): its
+    /// name, size and bytes, streamed from podman as the body is read. A symbolic link is read
+    /// as the file it points to, under the link's name.
+    ///
+    /// Fails with [`RuntimeError::NotFound`] when there is no such container,
+    /// [`RuntimeError::NotRunning`] when it is not running, and [`RuntimeError::Transfer`] with
+    /// [`TransferRefusal::Missing`], [`TransferRefusal::Directory`] or
+    /// [`TransferRefusal::NotRegular`] for the path.
+    fn download(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> impl Future<Output = Result<Download, RuntimeError>> + Send;
+
+    /// Writes `upload.source` into the running container `id` as `upload.name` in `upload.dir`
+    /// (ADR-0076 §8): owned by the container's user, mode `0644`, missing directories created
+    /// for that user. The file is streamed from disk, under a timeout sized for a 4 GiB file.
+    /// An existing file is replaced only with `upload.overwrite`; one created between that check
+    /// and the write is replaced anyway.
+    ///
+    /// Fails with [`RuntimeError::NotFound`] when there is no such container,
+    /// [`RuntimeError::NotRunning`] when it is not running, [`RuntimeError::Transfer`] with
+    /// [`TransferRefusal::NotDirectory`], [`TransferRefusal::Directory`],
+    /// [`TransferRefusal::Exists`] or [`TransferRefusal::Rejected`] for the paths, and
+    /// [`RuntimeError::Api`] when the source cannot be read or podman does not answer in time.
+    fn upload(
+        &self,
+        id: &ContainerId,
+        upload: &Upload,
+    ) -> impl Future<Output = Result<Uploaded, RuntimeError>> + Send;
+
+    /// The named volume that `path` is in, from the container's mounts, or `None` when it is in
+    /// the container's own layer, which a redeploy discards. Compares paths as written, without
+    /// following symbolic links. Fails with [`RuntimeError::NotFound`] when there is no such
+    /// container.
+    fn volume_at(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> impl Future<Output = Result<Option<MountedVolume>, RuntimeError>> + Send;
 }
 
 /// A podman version, `major.minor.patch`. A suffix (`5.4.0-rc1`, `6.2.0-dev`) is read and
@@ -899,6 +949,8 @@ pub enum Operation {
     Exec,
     /// Opening, resizing or ending a terminal, and the startup sweep's listing.
     Terminal,
+    /// Downloading or uploading a file, and reading a container's volume mounts for it.
+    Transfer,
 }
 
 impl fmt::Display for Operation {
@@ -925,6 +977,7 @@ impl fmt::Display for Operation {
             Self::Stats => "read container stats",
             Self::Exec => "exec in container",
             Self::Terminal => "run a terminal in container",
+            Self::Transfer => "transfer a file with container",
         })
     }
 }
@@ -999,6 +1052,9 @@ pub enum RuntimeError {
     /// paths only, never host paths or a file's content.
     #[error("cannot write its config files: {message}")]
     ConfigFiles { message: String },
+    /// A file transfer was refused for its path in the container (ADR-0076 §8).
+    #[error(transparent)]
+    Transfer(#[from] TransferRefusal),
     #[error("{operation} is not implemented yet")]
     Unsupported { operation: Operation },
     #[error("podman failed to {operation}: {message}")]

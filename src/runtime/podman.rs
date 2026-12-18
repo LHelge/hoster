@@ -45,11 +45,13 @@ use super::{
     ObjectKind, Operation, PortBinding, PublishedPort, RunningExec, RuntimeError, VolumeSpec,
     label,
 };
+use super::{Download, MountedVolume, TransferPath, Upload, Uploaded};
 use super::{LeftoverTerminal, ShProbe, TerminalEnding, TerminalSession, TerminalSpec};
 use crate::registry::{Anonymous, RegistryCredential, RegistryCredentials};
 use crate::stack::PinnedImage;
 
 mod terminal;
+mod transfer;
 
 /// Where the rootless podman API socket is looked for: the configured path, or else the hoster
 /// user's own `podman.socket` (ADR-0002, ADR-0023). `hoster doctor` checks the same paths.
@@ -282,8 +284,10 @@ impl<'a> Call<'a> {
                     RuntimeError::InUse { kind, name }
                 }
                 // Docker answers 409 "is not running", podman 500 "container state improper".
-                (Operation::Exec | Operation::Terminal, 409) => RuntimeError::NotRunning { name },
-                (Operation::Exec | Operation::Terminal, _)
+                (Operation::Exec | Operation::Terminal | Operation::Transfer, 409) => {
+                    RuntimeError::NotRunning { name }
+                }
+                (Operation::Exec | Operation::Terminal | Operation::Transfer, _)
                     if Self::mentions(&message, &Self::NOT_RUNNING) =>
                 {
                     RuntimeError::NotRunning { name }
@@ -667,7 +671,9 @@ struct ContainerPaths<'a> {
 
 impl StatPath for ContainerPaths<'_> {
     async fn stat(&self, path: &str) -> Result<PathStat, RuntimeError> {
-        self.runtime.stat(self.id, path).await
+        self.runtime
+            .stat(self.id, path, Operation::UploadFiles)
+            .await
     }
 }
 
@@ -731,11 +737,13 @@ impl PodmanRuntime {
     /// `HEAD /containers/{id}/archive?path=`, a raw HTTP call over the podman socket next to
     /// bollard: its own call fails on a 404, which is how podman answers for a missing path
     /// and, with the stat header, for a dangling link.
-    async fn stat(&self, id: &ContainerId, path: &str) -> Result<PathStat, RuntimeError> {
-        let failed = |message: String| RuntimeError::Api {
-            operation: Operation::UploadFiles,
-            message,
-        };
+    async fn stat(
+        &self,
+        id: &ContainerId,
+        path: &str,
+        operation: Operation,
+    ) -> Result<PathStat, RuntimeError> {
+        let failed = |message: String| RuntimeError::Api { operation, message };
         let query: String = form_urlencoded::byte_serialize(path.as_bytes()).collect();
         let request = format!(
             "HEAD /containers/{}/archive?path={query} HTTP/1.1\r\nHost: d\r\n\
@@ -1162,6 +1170,26 @@ impl ContainerRuntime for PodmanRuntime {
         terminal: &LeftoverTerminal,
     ) -> Result<TerminalEnding, RuntimeError> {
         self.end_leftover(terminal).await
+    }
+
+    async fn download(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Download, RuntimeError> {
+        self.download_file(id, path).await
+    }
+
+    async fn upload(&self, id: &ContainerId, upload: &Upload) -> Result<Uploaded, RuntimeError> {
+        self.upload_file(id, upload).await
+    }
+
+    async fn volume_at(
+        &self,
+        id: &ContainerId,
+        path: &TransferPath,
+    ) -> Result<Option<MountedVolume>, RuntimeError> {
+        self.volume_of(id, path).await
     }
 
     /// Reads the log through the compat `logs` endpoint, with timestamps, and joins podman's

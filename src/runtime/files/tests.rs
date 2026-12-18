@@ -26,6 +26,7 @@ fn path_stats_are_read_from_status_and_header() {
         Ok(PathStat::Found {
             is_dir: true,
             is_symlink: false,
+            special: false,
             resolved: "/etc".into()
         })
     );
@@ -35,6 +36,7 @@ fn path_stats_are_read_from_status_and_header() {
         Ok(PathStat::Found {
             is_dir: true,
             is_symlink: false,
+            special: false,
             resolved: "/".into()
         })
     );
@@ -44,6 +46,7 @@ fn path_stats_are_read_from_status_and_header() {
         Ok(PathStat::Found {
             is_dir: true,
             is_symlink: true,
+            special: false,
             resolved: "/run".into()
         })
     );
@@ -56,6 +59,7 @@ fn path_stats_are_read_from_status_and_header() {
         Ok(PathStat::Found {
             is_dir: false,
             is_symlink: true,
+            special: false,
             resolved: "/usr/lib/os-release".into()
         })
     );
@@ -69,7 +73,22 @@ fn path_stats_are_read_from_status_and_header() {
         Ok(PathStat::Found {
             is_dir: false,
             is_symlink: false,
+            special: false,
             resolved: "/run/app.pid".into()
+        })
+    );
+    // A character device, as podman 6.2.1 stats `/dev/null` (architecture §1.10).
+    assert_eq!(
+        stat(
+            "/dev/null",
+            200,
+            Some(header(69_206_454, false, "/dev/null"))
+        ),
+        Ok(PathStat::Found {
+            is_dir: false,
+            is_symlink: false,
+            special: true,
+            resolved: "/dev/null".into()
         })
     );
     // A dangling link is a 404 that still carries the stat.
@@ -135,6 +154,7 @@ fn found(is_dir: bool, is_symlink: bool, resolved: &str) -> PathStat {
     PathStat::Found {
         is_dir,
         is_symlink,
+        special: false,
         resolved: resolved.into(),
     }
 }
