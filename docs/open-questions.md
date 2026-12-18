@@ -1,6 +1,6 @@
 # Open questions
 
-Status: OQ-38, OQ-40, OQ-43 and OQ-48 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
+Status: OQ-38, OQ-40 and OQ-43 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
 
 Resolved questions were decided by the project owner and recorded as an ADR. Each section keeps
 a pointer to the ADR that resolved it. New open questions are added here with options and a
@@ -51,7 +51,7 @@ Index:
 | [OQ-43](#oq-43-a-filter-language-for-the-telemetry-query-box) | A filter language for the Telemetry query box | `ddf` |
 | [OQ-45](#oq-45-a-deployments-outcome-for-ci) | ~~A deployment's outcome for CI~~ **Resolved → ADR-0070 (OIDC reads that don't consume the `jti`, scoped to the run)** | — |
 | [OQ-46](#oq-46-a-known-subnet-for-stack-networks) | ~~A known subnet for stack networks~~ **Resolved → ADR-0071 (one `network_pool`, a /24 per stack)** | — |
-| [OQ-48](#oq-48-a-terminal-into-a-running-container) | A terminal into a running container, and file transfer (draft ADR-0076) | `nqr` |
+| [OQ-48](#oq-48-a-terminal-into-a-running-container) | ~~A terminal into a running container, and file transfer~~ **Resolved → ADR-0076 (with the amendments below)** | — |
 
 ---
 
@@ -733,6 +733,34 @@ or overlap bookkeeping. A if per-stack exactness turns out to matter.
 **Resolved → [ADR-0072](adr/0072-trace-ids-from-json-stdout-lines.md)** (2026-11-17): the owner chose option B. The log follower reads `trace_id`/`traceId` and `span_id`/`spanId` from a JSON line, at the top level or under `fields`, into the record's columns when they are well-formed W3C ids, and removes the mapped keys from the fields. No per-service setting.
 
 ## OQ-48: A terminal into a running container
+
+**Resolved → [ADR-0076](adr/0076-container-terminal-and-file-transfer.md)** (2026-12-18): the
+owner accepted the draft after the two spikes
+([terminal-exec](spikes/terminal-exec.md), [xterm-csp](spikes/xterm-csp.md)), with the amendments
+below. Bears `nqr.nz` writes them into the ADR when it finalises it. The paragraphs after the
+list are the question as raised and the spikes' summaries, kept as history.
+
+1. **Ending a session (§5).** The hang-up step is dropped, since nothing hangs up a TTY exec.
+   There is **one path for every user, root included**: a second exec as the session's user
+   running `sh -c "kill -HUP -<pgid>"`, with success judged by exec inspect and not by the kill's
+   exit code. The host `kill(-pgid)` is not used for terminals.
+2. **The PID-1 hazard.** Both measures: hoster signals the foreground process group first and
+   the shell's group 0.5 s later, and the guide recommends `init = true` for database services.
+3. **Images without `sh`.** hoster checks for `sh` before it opens a session and **refuses every
+   terminal** in an image without it, for root and non-root alike, so the one kill path always
+   works. File transfer does not need `sh` and stays available there.
+4. **xterm.js and the CSP (§9).** `style-src 'self' 'unsafe-inline'` **on the terminal page
+   only**; every other page keeps ADR-0054's policy. The vendored files are unmodified.
+5. **Renderer.** WebGL (`@xterm/addon-webgl`, vendored too) where WebGL2 exists, and the DOM
+   renderer as the fallback without it and on context loss. The spike ran the DOM renderer only
+   under the strict policy, so `nqr.5v` verifies it under the relaxed one.
+6. **Accepted as drafted:** transport and auth (§2, §3), the exec user and the limits (§1, §6),
+   file transfer (§8) and the out-of-scope list (§10).
+
+Facts from the spikes that the ADR takes in without a choice: the first terminal size comes from
+`ConsoleSize` at create, because `resize_exec` fails before start; podman's archive `PUT` always
+replaces an existing file, so "overwrite only when ticked" is hoster's own existence check; and
+the upload's podman leg must not sit under bollard's 120 s client timeout.
 
 **Problem.** The operator has no way to run a command inside a service (psql, inspecting a volume,
 debugging) without a shell on the host, which would expose every stack and hoster itself. The
