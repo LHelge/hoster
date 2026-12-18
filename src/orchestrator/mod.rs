@@ -107,6 +107,11 @@ use certs::CertHosts;
 pub use certs::CertStatus;
 use engine::{Run, Target};
 use event_log::OperatorEvents;
+#[allow(
+    unused_imports,
+    reason = "the notifier's stopped reminder of xfj.vv records it"
+)]
+pub use event_log::StoppedEvents;
 pub use event_log::{
     EventLog, EventTopic, HosterEvents, NotificationEvents, Operator, RegistryEvents, UpdateEvents,
 };

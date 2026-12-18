@@ -666,11 +666,25 @@ pub enum EventKind {
     FileDownloaded,
     /// An operator uploaded a file into a container (ADR-0076 §8); never mailed.
     FileUploaded,
+    /// An operator stopped a service until Start, with the dependents it took along
+    /// (ADR-0077 §1, §2); never mailed.
+    ServiceStopped,
+    /// An operator started a stopped service, with its check's outcome (ADR-0077 §3); never
+    /// mailed.
+    ServiceStarted,
+    /// An operator restarted a service in place, with its check's outcome (ADR-0077 §4); never
+    /// mailed.
+    ServiceRestarted,
+    /// A service has been stopped for 24 hours: its one reminder, recorded and mailed by the
+    /// notifier (ADR-0077 §6).
+    ServiceStillStopped,
+    /// An operator deleted one kept volume of a stack (ADR-0077 §7); never mailed.
+    VolumeDeleted,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 30] = [
         Self::DeployStarted,
         Self::DeploySucceeded,
         Self::DeployFailed,
@@ -696,6 +710,11 @@ impl EventKind {
         Self::TerminalClosed,
         Self::FileDownloaded,
         Self::FileUploaded,
+        Self::ServiceStopped,
+        Self::ServiceStarted,
+        Self::ServiceRestarted,
+        Self::ServiceStillStopped,
+        Self::VolumeDeleted,
     ];
 
     /// The text stored in the `kind` column. It must match the `#[sqlx(rename_all)]` encoding,
@@ -728,6 +747,11 @@ impl EventKind {
             Self::TerminalClosed => "terminal_closed",
             Self::FileDownloaded => "file_downloaded",
             Self::FileUploaded => "file_uploaded",
+            Self::ServiceStopped => "service_stopped",
+            Self::ServiceStarted => "service_started",
+            Self::ServiceRestarted => "service_restarted",
+            Self::ServiceStillStopped => "service_still_stopped",
+            Self::VolumeDeleted => "volume_deleted",
         }
     }
 }

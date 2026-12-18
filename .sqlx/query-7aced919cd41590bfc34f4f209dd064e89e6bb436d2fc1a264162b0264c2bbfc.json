@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM stopped_services WHERE stack = ? AND service = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "7aced919cd41590bfc34f4f209dd064e89e6bb436d2fc1a264162b0264c2bbfc"
+}

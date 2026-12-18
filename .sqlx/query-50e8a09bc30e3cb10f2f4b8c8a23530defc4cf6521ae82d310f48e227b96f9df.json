@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT 1 AS \"deployed!: i64\" FROM services WHERE stack = ? AND name = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "deployed!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "50e8a09bc30e3cb10f2f4b8c8a23530defc4cf6521ae82d310f48e227b96f9df"
+}

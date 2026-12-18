@@ -241,7 +241,16 @@ impl Class {
             | EventKind::TerminalOpened
             | EventKind::TerminalClosed
             | EventKind::FileDownloaded
-            | EventKind::FileUploaded => Self::Never,
+            | EventKind::FileUploaded
+            // Stopping, starting or restarting a service and deleting a volume are the
+            // operator's own actions too (ADR-0077 §6).
+            | EventKind::ServiceStopped
+            | EventKind::ServiceStarted
+            | EventKind::ServiceRestarted
+            | EventKind::VolumeDeleted => Self::Never,
+            // A placeholder: xfj.vv gives the 24 h stopped reminder a mailed set of its own
+            // (ADR-0077 §6). Until then the notifier records none, so none is mailed.
+            EventKind::ServiceStillStopped => Self::Never,
         }
     }
 }
