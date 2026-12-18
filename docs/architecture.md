@@ -1442,7 +1442,8 @@ record is the event log (§11).
   In code (`src/web/terminals.rs`, the `Terminals` manager): the form fields are `generation`
   (`7` or `g7`; empty picks the current generation, or the newest running one), `command`
   (empty runs `Terminals::DEFAULT_COMMAND`) and `user` (empty: the container's). The answer is
-  JSON, `{"ticket": …, "socket": "/terminal/sessions/<ticket>/socket"}`, or `{"error": …}` with
+  JSON, `{"ticket": …, "socket": "/terminal/sessions/<ticket>/socket", "container": …,
+  "generation": …}` (the last two for the page's status line), or `{"error": …}` with
   404 (unknown stack or service), 409 (not running, or the cap, which adds `"sessions":
   "/system#terminals"`), 422 (no `sh`, unknown user, a command line that does not split) or 502
   (podman failed).
@@ -1563,3 +1564,20 @@ record is the event log (§11).
   the fallback without it and after a context loss. This page alone is served with
   `style-src 'self' 'unsafe-inline'`, every other directive as on the other pages, which keep
   ADR-0054's policy.
+  In code (`src/web/terminals/page.rs`, `templates/terminal.html`): `GET` on the open's path,
+  `Terminals::page`. It lists the service's running generations, newest first, with the current
+  one preselected (or the one `?generation=` names: the container rows of other generations
+  link there), a user and a command field, the terminal area and a status line (container,
+  generation, user, command, elapsed); an unknown stack or service is a 404 page, a service with
+  nothing running gets the page with the reason and nothing to pick. The form is disabled in the
+  markup and `assets/terminal.js` enables it: it POSTs with `fetch` and the `X-CSRF-Token` of the
+  body's `hx-headers`, shows a refusal's `error` (with the cap's `sessions` link), opens the
+  socket, sends the first `resize` from xterm's fitted size, and after the end says why
+  (`exit`, `closed`, End session, or a lost connection) and offers Reopen, which asks for a
+  fresh ticket. The handler marks its response with `InlineStyles`, which `SecurityHeaders`
+  turns into the relaxed policy. The theme comes from `hoster.css`: `--inset`, `--text`,
+  `--accent`, `--term-selection` and the 16 `--ansi-*` colours (Catppuccin's terminal palettes for
+  Latte and Mocha), set again on a `prefers-color-scheme` change; JetBrains Mono is loaded before
+  `open()`, since the WebGL renderer measures its glyph atlas there. The Terminal action is on
+  each running service row of the stack overview and on its running container rows of other
+  generations. File transfer (ADR-0076 §8) gets its own card below the terminal.

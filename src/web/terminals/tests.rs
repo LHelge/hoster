@@ -484,6 +484,53 @@ async fn the_open_takes_a_generation_a_command_line_and_a_user() {
 }
 
 #[tokio::test]
+async fn the_open_names_the_container_it_resolved() {
+    let h = Harness::new().await;
+    let (status, reply) = h.open("api", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["container"], "hoster-notes-api-g2");
+    assert_eq!(reply["generation"], 2);
+}
+
+/// The terminal page lists the running generations, the current one preselected or the one
+/// the query names; an unknown service is a 404 page.
+#[tokio::test]
+async fn the_page_offers_the_running_generations() {
+    let h = Harness::new().await;
+    start(&h.app, "api", 3).await;
+    let h = &h;
+    let page = |path: &'static str| async move {
+        let response = h.app.get(path, Some(&h.browser.cookie)).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let (status, html) = page("/stacks/notes/services/api/terminal").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r#"<option value="2" selected>g2 · hoster-notes-api-g2 (current)</option>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<option value="3">g3 · hoster-notes-api-g3</option>"#),
+        "{html}"
+    );
+    let (_, html) = page("/stacks/notes/services/api/terminal?generation=3").await;
+    assert!(
+        html.contains(r#"<option value="3" selected>g3 · hoster-notes-api-g3</option>"#),
+        "{html}"
+    );
+    let (status, html) = page("/stacks/notes/services/nope/terminal").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(html.contains("Stack notes has no service nope."), "{html}");
+    // A service with no running container: the reason, and nothing to pick.
+    let (status, html) = page("/stacks/notes/services/storage/terminal").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("storage is not running."), "{html}");
+    assert!(!html.contains("<option"), "{html}");
+}
+
+#[tokio::test]
 async fn opening_refuses_unknown_and_stopped_services_and_bad_command_lines() {
     let h = Harness::new().await;
     let (status, reply) = h.open("nope", &[]).await;
@@ -543,16 +590,17 @@ async fn an_image_without_sh_gets_no_terminal() {
     h.app.runtime.script_sh_probe(
         "api",
         Ok(ShProbe::UnknownUser {
-            message: "unable to find user nosuchuser: no matching entries in passwd file".into(),
+            message: format!(
+                "container {}: unable to find user nosuchuser: no matching entries in passwd file (HTTP 500)",
+                "ab".repeat(32)
+            ),
         }),
     );
     let (status, reply) = h.open("api", &[("user", "nosuchuser")]).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        reply["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("The container has no user nosuchuser: unable to find user"),
+    // Podman's text, with the container's id and its HTTP status, stays out of the answer.
+    assert_eq!(
+        reply["error"], "The container has no user `nosuchuser`.",
         "{reply}"
     );
     h.app.runtime.script_sh_probe(

@@ -2,12 +2,15 @@
 //! the open sessions, the POST that opens one, the ticketed WebSocket that carries it, the
 //! System page's End button and the startup sweep.
 //!
+//! - `GET /stacks/{stack}/services/{service}/terminal` is the terminal page (`page.rs`), from
+//!   which `assets/terminal.js` opens a session.
 //! - `POST /stacks/{stack}/services/{service}/terminal` (CSRF and the guard's origin check, as
 //!   every state change) takes the form fields `generation` (`7` or `g7`; the current
 //!   generation, or the newest running one, when empty), `command` (a command line split into
 //!   POSIX words; the default shell when empty) and `user` (the container's user when empty).
 //!   It resolves the running container by its labels, refuses at the session cap, runs the
-//!   runtime's `sh` probe as that user and answers JSON: `{"ticket": …, "socket": …}`, or
+//!   runtime's `sh` probe as that user and answers JSON: `{"ticket": …, "socket": …,
+//!   "container": …, "generation": …}`, or
 //!   `{"error": …}` with a 404 (unknown stack or service), 409 (not running, or the cap, which
 //!   adds `"sessions": "/system#terminals"`), 422 (no `sh`, unknown user, a command line that
 //!   does not split) or 502 (podman failed). Nothing runs in podman yet.
@@ -27,6 +30,7 @@
 
 mod bridge;
 mod command_line;
+mod page;
 #[cfg(test)]
 mod tests;
 
@@ -221,6 +225,10 @@ struct OpenReply {
     ticket: String,
     /// The WebSocket's path.
     socket: String,
+    /// The container it opens in, for the terminal page's status line.
+    container: String,
+    /// That container's generation.
+    generation: u32,
 }
 
 /// Why a terminal cannot be opened.
@@ -245,8 +253,9 @@ enum OpenError {
     Full,
     #[error("This image has no `sh`, which a terminal needs; file transfer still works.")]
     NoSh,
-    #[error("The container has no user {user}: {message}")]
-    UnknownUser { user: String, message: String },
+    /// Podman's own text names the container's id and its HTTP status; it is logged, not shown.
+    #[error("The container has no user `{user}`.")]
+    UnknownUser { user: String },
     #[error("The `sh` check in {container} failed: {message}")]
     ProbeFailed { container: String, message: String },
     #[error("{0}")]
@@ -283,6 +292,52 @@ impl IntoResponse for OpenError {
         let sessions = matches!(self, Self::Full).then_some(Terminals::SESSIONS_URL);
         let body = serde_json::json!({ "error": self.to_string(), "sessions": sessions });
         (status, Json(body)).into_response()
+    }
+}
+
+/// The running containers of one service, oldest generation first.
+struct Running {
+    service: String,
+    /// The generation the orchestrator runs it at, when it runs.
+    current: Option<u32>,
+    containers: Vec<(ContainerId, String, ServiceGeneration)>,
+}
+
+impl Running {
+    /// The index of generation `generation`, when it runs.
+    fn position(&self, generation: u32) -> Option<usize> {
+        self.containers
+            .iter()
+            .position(|(_, _, g)| g.generation == generation)
+    }
+
+    /// The generation an open without one picks: the current one when it runs, or else the
+    /// newest that runs.
+    fn preferred(&self) -> Option<u32> {
+        self.current
+            .filter(|&generation| self.position(generation).is_some())
+            .or_else(|| self.containers.last().map(|(_, _, g)| g.generation))
+    }
+
+    /// The container of generation `wanted`, or else of [`Running::preferred`].
+    fn pick(
+        mut self,
+        wanted: Option<u32>,
+    ) -> Result<(ContainerId, String, ServiceGeneration), OpenError> {
+        let index = match wanted {
+            Some(generation) => {
+                self.position(generation)
+                    .ok_or_else(|| OpenError::GenerationNotRunning {
+                        service: self.service.clone(),
+                        generation,
+                    })?
+            }
+            None => self
+                .preferred()
+                .and_then(|generation| self.position(generation))
+                .ok_or_else(|| OpenError::NotRunning(self.service.clone()))?,
+        };
+        Ok(self.containers.swap_remove(index))
     }
 }
 
@@ -581,23 +636,26 @@ impl Terminals {
         Form(form): Form<OpenForm>,
     ) -> Response {
         match terminals.ticket_for(&session, &stack, &service, form).await {
-            Ok(ticket) => Json(OpenReply {
+            Ok((ticket, target)) => Json(OpenReply {
                 socket: format!("/terminal/sessions/{ticket}/socket"),
                 ticket,
+                container: target.container_name,
+                generation: target.generation.generation,
             })
             .into_response(),
             Err(err) => err.into_response(),
         }
     }
 
-    /// Resolves and checks the target, runs the `sh` probe and keeps a ticket for it.
+    /// Resolves and checks the target, runs the `sh` probe and keeps a ticket for it. Returns
+    /// the ticket and a copy of its target.
     async fn ticket_for(
         &self,
         session: &Session,
         stack: &str,
         service: &str,
         form: OpenForm,
-    ) -> Result<String, OpenError> {
+    ) -> Result<(String, Target), OpenError> {
         let wanted = match form.generation.trim().trim_start_matches('g') {
             "" => None,
             number => Some(
@@ -630,10 +688,9 @@ impl Terminals {
             ShProbe::Ready => {}
             ShProbe::NoSh { .. } => return Err(OpenError::NoSh),
             ShProbe::UnknownUser { message } => {
-                return Err(OpenError::UnknownUser {
-                    user: user.unwrap_or_default().to_owned(),
-                    message,
-                });
+                let user = user.unwrap_or_default().to_owned();
+                tracing::info!(%user, %message, "terminal open refused: the container has no such user");
+                return Err(OpenError::UnknownUser { user });
             }
             ShProbe::Failed { message } => {
                 return Err(OpenError::ProbeFailed {
@@ -660,10 +717,10 @@ impl Terminals {
             Ticket {
                 login: session.token_hash().to_owned(),
                 expires: now + self.inner.timing.ticket,
-                target,
+                target: target.clone(),
             },
         );
-        Ok(ticket.into())
+        Ok((ticket.into(), target))
     }
 
     /// The running container of `service` in `stack`: generation `wanted`, or else the current
@@ -674,6 +731,12 @@ impl Terminals {
         service: &str,
         wanted: Option<u32>,
     ) -> Result<(ContainerId, String, ServiceGeneration), OpenError> {
+        self.running(stack, service).await?.pick(wanted)
+    }
+
+    /// The running containers of `service` in `stack`, which the terminal page offers and the
+    /// open picks from. Errors when the stack or the service is unknown, or podman fails.
+    async fn running(&self, stack: &str, service: &str) -> Result<Running, OpenError> {
         let stacks = self
             .inner
             .stacks
@@ -697,7 +760,7 @@ impl Terminals {
             ServiceState::Running { generation, .. } => Some(*generation),
             _ => None,
         };
-        let mut running: Vec<_> = self
+        let mut containers: Vec<_> = self
             .inner
             .runtime
             .managed()
@@ -710,25 +773,12 @@ impl Terminals {
                     .then_some((c.id, c.name, generation))
             })
             .collect();
-        running.sort_by_key(|(_, _, generation)| generation.generation);
-        let pick = |generation: u32| {
-            running
-                .iter()
-                .position(|(_, _, g)| g.generation == generation)
-        };
-        let index = match wanted {
-            Some(generation) => {
-                pick(generation).ok_or_else(|| OpenError::GenerationNotRunning {
-                    service: service.to_owned(),
-                    generation,
-                })?
-            }
-            None => current
-                .and_then(pick)
-                .or_else(|| running.len().checked_sub(1))
-                .ok_or_else(|| OpenError::NotRunning(service.to_owned()))?,
-        };
-        Ok(running.swap_remove(index))
+        containers.sort_by_key(|(_, _, generation)| generation.generation);
+        Ok(Running {
+            service: service.to_owned(),
+            current,
+            containers,
+        })
     }
 
     /// Takes the ticket out of the map, whether or not the rest passes, and admits its session

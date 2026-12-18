@@ -1,6 +1,8 @@
 //! Static assets embedded in the binary (ADR-0021): the vendored HTMX build, its SSE extension,
-//! the JetBrains Mono subset (ADR-0054), hoster's stylesheet, its own scripts (ADR-0060: the
-//! stack editor and the trace export's copy button) and the icon sprite (ADR-0053). Each
+//! the JetBrains Mono subset (ADR-0054), the vendored xterm.js with its fit and WebGL addons
+//! (ADR-0076 §9, for the terminal page only), hoster's stylesheet, its own scripts (ADR-0060:
+//! the stack editor, the trace export's copy button and the terminal) and the icon sprite
+//! (ADR-0053). Each
 //! is served under a content-hashed name such as `/assets/htmx.min.a0abb04f2f45.js`, so it can be
 //! cached for a year; a changed file gets a new URL.
 //!
@@ -128,6 +130,16 @@ pub struct Assets {
     pub editor: Asset,
     /// hoster's own copy button for the trace export (ADR-0060), an ES module.
     pub copy: Asset,
+    /// hoster's own terminal script (ADR-0060, ADR-0076 §9), an ES module.
+    pub terminal: Asset,
+    /// xterm.js 6 (UMD build), loaded only on the terminal page (ADR-0076 §9).
+    pub xterm: Asset,
+    /// xterm.js's stylesheet.
+    pub xterm_css: Asset,
+    /// xterm.js's fit addon (UMD build).
+    pub xterm_fit: Asset,
+    /// xterm.js's WebGL renderer addon (UMD build).
+    pub xterm_webgl: Asset,
     /// Every [`Icon`] as one SVG sprite, generated at startup.
     pub icons: Asset,
     /// JetBrains Mono, Latin subset, at the weights the stylesheet uses (400, 500, 600).
@@ -178,6 +190,31 @@ impl Assets {
                     "text/javascript; charset=utf-8",
                     include_bytes!("../../assets/copy.js"),
                 ),
+                terminal: Asset::new(
+                    "terminal.js",
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../assets/terminal.js"),
+                ),
+                xterm: Asset::new(
+                    "xterm.js",
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../assets/xterm.js"),
+                ),
+                xterm_css: Asset::new(
+                    "xterm.css",
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../assets/xterm.css"),
+                ),
+                xterm_fit: Asset::new(
+                    "xterm-addon-fit.js",
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../assets/xterm-addon-fit.js"),
+                ),
+                xterm_webgl: Asset::new(
+                    "xterm-addon-webgl.js",
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../assets/xterm-addon-webgl.js"),
+                ),
                 icons: Asset::new(
                     "icons.svg",
                     "image/svg+xml; charset=utf-8",
@@ -197,6 +234,11 @@ impl Assets {
             &self.stylesheet,
             &self.editor,
             &self.copy,
+            &self.terminal,
+            &self.xterm,
+            &self.xterm_css,
+            &self.xterm_fit,
+            &self.xterm_webgl,
             &self.icons,
         ]
         .into_iter()
@@ -245,6 +287,10 @@ mod tests {
             ("jetbrains-mono-400.woff2", &assets.fonts[0], "| 2.304"),
             ("jetbrains-mono-500.woff2", &assets.fonts[1], "| 2.304"),
             ("jetbrains-mono-600.woff2", &assets.fonts[2], "| 2.304"),
+            ("xterm.js", &assets.xterm, "| 6.0.0"),
+            ("xterm.css", &assets.xterm_css, "| 6.0.0"),
+            ("xterm-addon-fit.js", &assets.xterm_fit, "| 0.11.0"),
+            ("xterm-addon-webgl.js", &assets.xterm_webgl, "| 0.19.0"),
         ] {
             let checksum = Asset::sha256_hex(&asset.bytes);
             let row = VENDORED
@@ -373,6 +419,7 @@ mod tests {
         for (asset, stem, hook) in [
             (&assets.editor, "editor.", r#"textarea[data-editor="toml"]"#),
             (&assets.copy, "copy.", "a[data-export]"),
+            (&assets.terminal, "terminal.", "[data-terminal]"),
         ] {
             let js = std::str::from_utf8(&asset.bytes).unwrap();
             let name = asset.name();

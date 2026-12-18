@@ -73,6 +73,15 @@
   --svc-3: #006496;       /* sapphire #209fb5 darkened from 2.6:1, turned towards blue */
   --svc-4: #8c477a;       /* pink #ea76cb darkened from 2.2:1 */
   --svc-5: #865511;       /* yellow #df8e1d darkened from 2.2:1 */
+  /* The terminal's 16 ANSI colours (ADR-0076 §9): Catppuccin's own terminal palette, undarkened,
+     since programs pick them, not hoster. Read by terminal.js, with --term-selection. Source:
+     catppuccin/palette v1.8.0, palette.json, latte.ansiColors (normal 0-7, bright 8-15); Mocha's
+     below from mocha.ansiColors. */
+  --ansi-0: #5c5f77;  --ansi-1: #d20f39;  --ansi-2: #40a02b;  --ansi-3: #df8e1d;
+  --ansi-4: #1e66f5;  --ansi-5: #ea76cb;  --ansi-6: #179299;  --ansi-7: #acb0be;
+  --ansi-8: #6c6f85;  --ansi-9: #de293e;  --ansi-10: #49af3d; --ansi-11: #eea02d;
+  --ansi-12: #456eff; --ansi-13: #fe85d8; --ansi-14: #2d9fa8; --ansi-15: #bcc0cc;
+  --term-selection: #acb0be; /* surface2 */
   color-scheme: light;
 }
 
@@ -105,6 +114,11 @@
     --svc-3: #1c9dbd;       /* sapphire #74c7ec deepened: beside sky it read as the same */
     --svc-4: #f5c2e7;       /* pink */
     --svc-5: #f9e2af;       /* yellow */
+    --ansi-0: #45475a;  --ansi-1: #f38ba8;  --ansi-2: #a6e3a1;  --ansi-3: #f9e2af;
+    --ansi-4: #89b4fa;  --ansi-5: #f5c2e7;  --ansi-6: #94e2d5;  --ansi-7: #a6adc8;
+    --ansi-8: #585b70;  --ansi-9: #f37799;  --ansi-10: #89d88b; --ansi-11: #ebd391;
+    --ansi-12: #74a8fc; --ansi-13: #f2aede; --ansi-14: #6bd7ca; --ansi-15: #bac2de;
+    --term-selection: #585b70; /* surface2 */
     color-scheme: dark;
   }
 }
@@ -2379,3 +2393,32 @@ code.field-name { font-size: 13px; overflow-wrap: anywhere; }
   vertical-align: -0.2em;
   flex-shrink: 0;
 }
+
+/* ---- The terminal page (ADR-0076 §9): the form, the xterm.js area and its status line. The
+   terminal's own colours come from --inset, --text, --accent and --ansi-* through terminal.js. */
+.terminal-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.terminal-fields label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.terminal-fields .terminal-command { flex: 1 1 18rem; }
+.terminal-buttons { display: flex; gap: 8px; }
+.terminal-message:empty { display: none; }
+.terminal-form { border-bottom: 1px solid var(--divider); }
+.terminal-message { margin: 0; border-bottom: 1px solid var(--divider); }
+.terminal-message.is-error { border-left: 3px solid var(--fail); background: var(--fail-tint); }
+.terminal-message.is-warning { border-left: 3px solid var(--warn); background: var(--warn-tint); }
+/* xterm opens in .terminal-host, which has no padding or border: the fit addon sizes the grid
+   from that box and subtracts only the .xterm element's own padding, so a padded host would get
+   a grid about a row and two columns too big. The padding is on the frame around it. */
+.terminal-screen { padding: 8px; background: var(--inset); }
+.terminal-host { height: max(18rem, calc(100vh - 27rem)); }
+.terminal-screen:has(> .terminal-host:empty) { display: none; }
+.terminal-status { font-family: var(--mono); }
+.terminal-status[hidden], .terminal-buttons [hidden] { display: none; }
+.terminal-noscript { padding: 14px 18px; border-left: 3px solid var(--warn); }

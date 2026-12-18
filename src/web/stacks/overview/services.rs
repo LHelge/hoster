@@ -44,6 +44,7 @@ use crate::orchestrator::{ServiceState, ServiceStatus, StackStatus};
 use crate::runtime::{ContainerId, ContainerInfo, PublishedPort, label};
 use crate::stack::{Limits, Service, Stack};
 use crate::stats::ContainerUsage;
+use crate::web::terminals::Terminals;
 use crate::web::ui::Uptime;
 use crate::web::ui::{Pill, Tone};
 
@@ -210,7 +211,7 @@ impl ServiceTable {
             .0
             .iter()
             .filter(|c| !status.services.iter().any(|s| s.name == c.service))
-            .map(|c| ContainerRow::new(c, Role::Orphan, &usage, now))
+            .map(|c| ContainerRow::new(&status.name, c, Role::Orphan, &usage, now))
             .collect();
         Self {
             rows,
@@ -296,6 +297,8 @@ pub struct ServiceRow {
     pub logs: String,
     /// Whether it has a container whose log the logs tab can show.
     pub has_log: bool,
+    /// The terminal page, when the container of its generation runs (ADR-0076).
+    pub terminal: Option<String>,
     /// The CPU and memory of the container running it; `None` when none does.
     pub usage: Option<UsageCells>,
     /// The service's containers of other generations.
@@ -334,7 +337,7 @@ impl ServiceRow {
                     (Some(theirs), Some(running)) if theirs < running => Role::Previous,
                     _ => Role::Other,
                 };
-                ContainerRow::new(c, role, usage, now)
+                ContainerRow::new(stack, c, role, usage, now)
             })
             .collect();
         Self {
@@ -368,6 +371,9 @@ impl ServiceRow {
             up: current.and_then(|c| Uptime::of(&c.info, now)),
             logs: format!("/stacks/{stack}/logs?service={}", service.name),
             has_log: current.is_some() || !others.is_empty(),
+            terminal: current
+                .filter(|c| c.info.state.is_running())
+                .map(|_| Terminals::page_url(stack, &service.name)),
             usage: current.map(|c| c.cells(usage)),
             others,
         }
@@ -583,12 +589,30 @@ pub struct ContainerRow {
     pub generation: Option<u32>,
     pub up: Option<Uptime>,
     pub logs: String,
+    /// The terminal page with its generation picked, when it runs and its service is in the
+    /// active revision (ADR-0076).
+    pub terminal: Option<String>,
     /// Its own CPU and memory.
     pub usage: UsageCells,
 }
 
 impl ContainerRow {
-    fn new(container: &Placed, role: Role, usage: &StackUsage<'_>, now: SystemTime) -> Self {
+    fn new(
+        stack: &str,
+        container: &Placed,
+        role: Role,
+        usage: &StackUsage<'_>,
+        now: SystemTime,
+    ) -> Self {
+        let terminal = container
+            .generation
+            .filter(|_| role != Role::Orphan && container.info.state.is_running())
+            .map(|generation| {
+                format!(
+                    "{}?generation={generation}",
+                    Terminals::page_url(stack, &container.service)
+                )
+            });
         Self {
             name: container.info.name.clone(),
             service: container.service.clone(),
@@ -602,6 +626,7 @@ impl ContainerRow {
             generation: container.generation,
             up: Uptime::of(&container.info, now),
             logs: format!("/containers/{}/logs", container.info.name),
+            terminal,
             usage: container.cells(usage),
         }
     }
@@ -814,6 +839,15 @@ mod tests {
         assert_eq!(api.others[0].role, Role::Previous);
         assert_eq!(api.others[0].logs, "/containers/hoster-notes-api-g1/logs");
         assert_eq!(api.others[0].up, None, "no start time is known");
+        // Terminals open in running containers of the active revision's services (ADR-0076).
+        assert_eq!(
+            api.terminal.as_deref(),
+            Some("/stacks/notes/services/api/terminal")
+        );
+        assert_eq!(
+            api.others[0].terminal.as_deref(),
+            Some("/stacks/notes/services/api/terminal?generation=1")
+        );
 
         let storage = &table.rows[1];
         assert_eq!(storage.port, "internal", "storage is not routed");
@@ -824,6 +858,11 @@ mod tests {
         assert_eq!(table.orphans.len(), 1);
         assert_eq!(table.orphans[0].role, Role::Orphan);
         assert_eq!(table.orphans[0].state, "exited (0)");
+        assert_eq!(
+            table.orphans[0].terminal, None,
+            "not running, and no service"
+        );
+        assert_eq!(storage.terminal, None, "storage has no container");
         assert_eq!(table.containers, 3);
 
         // The logs tab links every container's live log, by service, with its role.

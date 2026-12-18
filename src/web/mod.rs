@@ -18,7 +18,8 @@
 //! The stack file JSON Schema is served at [`StackSchema::ADMIN_PATH`] for editors.
 //!
 //! Every response carries strict security headers ([`SecurityHeaders`]). All scripts, styles and
-//! icons are embedded and served from `/assets/` (see `assets.rs`), so the CSP needs no exceptions.
+//! icons are embedded and served from `/assets/` (see `assets.rs`), so the CSP needs no exceptions
+//! but one: the terminal page allows inline styles ([`InlineStyles`], ADR-0076 §9).
 
 mod assets;
 mod auth;
@@ -126,11 +127,24 @@ impl fmt::Display for Listen {
 /// The security headers set on every response.
 struct SecurityHeaders;
 
+/// Marks a response, as a response extension, as the terminal page, the one page whose CSP
+/// allows inline styles (ADR-0076 §9): xterm.js injects `<style>` elements and its DOM renderer
+/// sets `style` attributes. Every other directive stays as on the other pages.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::web) struct InlineStyles;
+
 impl SecurityHeaders {
     /// Everything comes from hoster itself; no inline scripts or styles, no `eval`, no framing.
     const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
                        img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
                        form-action 'self'; frame-ancestors 'none'";
+
+    /// [`Self::CSP`] with inline styles allowed, for a response marked [`InlineStyles`]; a
+    /// test checks that `style-src` is the only difference.
+    const CSP_INLINE_STYLES: &str = "default-src 'self'; script-src 'self'; \
+                       style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; \
+                       object-src 'none'; base-uri 'none'; form-action 'self'; \
+                       frame-ancestors 'none'";
 
     /// One year, for the admin host alone: its parent domain is not hoster's to speak for
     /// (no `includeSubDomains`), and nobody asked to be on a preload list. The admin host is
@@ -140,13 +154,18 @@ impl SecurityHeaders {
     const HSTS: &str = "max-age=31536000";
 
     async fn apply(mut response: Response) -> Response {
-        Self::insert(response.headers_mut());
+        let csp = if response.extensions().get::<InlineStyles>().is_some() {
+            Self::CSP_INLINE_STYLES
+        } else {
+            Self::CSP
+        };
+        Self::insert(response.headers_mut(), csp);
         response
     }
 
-    fn insert(headers: &mut HeaderMap) {
+    fn insert(headers: &mut HeaderMap, csp: &'static str) {
         for (name, value) in [
-            (header::CONTENT_SECURITY_POLICY, Self::CSP),
+            (header::CONTENT_SECURITY_POLICY, csp),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             // Not `no-referrer`: under it browsers send `Origin: null` on same-origin POSTs,
             // which the CSRF origin check (ADR-0031) then refuses. `same-origin` still sends
@@ -455,7 +474,7 @@ impl WebApp {
             .layer(Extension(self.system.clone()))
             .route(
                 "/stacks/{name}/services/{service}/terminal",
-                post(Terminals::open),
+                get(Terminals::page).post(Terminals::open),
             )
             .route("/terminal/sessions/{ticket}/socket", get(Terminals::socket))
             .route("/hooks/deploy", post(Webhook::deploy))

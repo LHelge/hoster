@@ -358,3 +358,12 @@ is verified when the page is built.
 - New event kinds appear in the Events page's operator group. No migration is needed, since
   `kind` is text.
 - `axum`'s `ws` feature enters the release binary.
+
+## Correction (2026-12-18)
+
+§1 names "the Containers page" as the second place to open a terminal from. There is no such
+page: ADR-0054 folded the containers into the stack pages, and `GET /containers` redirects to
+`/stacks`. The second entry point is each running container row of another generation (a deploy's
+overlap window) in the services table of the stack overview, which opens the terminal page with
+that generation picked (`?generation=`). The first entry point, the running service row, is as
+stated.
