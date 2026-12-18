@@ -4,7 +4,7 @@ title: "ADR-0077: stopped services, in-place restart and single volume delete; i
 status: open
 priority: P1
 created: "2026-12-18T23:05:44.960686590Z"
-updated: "2026-12-18T23:05:44.960686590Z"
+updated: "2026-12-18T23:16:32.579075320Z"
 tags:
   - docs
 depends_on:
@@ -12,30 +12,34 @@ depends_on:
 ---
 
 ## Summary
-Writes the owner's decisions down as one **Accepted** ADR, the next number after 0076 (0077 unless taken), and brings `docs/architecture.md` in line, so the code tasks have something to cite. No code.
+Writes the owner's decisions down as one **Accepted** ADR, the next number after 0076 (0077 unless taken), and brings `docs/architecture.md` in line, so the code tasks have something to cite. Every point is decided: the epic body's "Decided" 1 to 15 and OQ-49 in `docs/open-questions.md` are the source. No code.
 
 ## Do
-- `docs/adr/0077-<slug>.md`, Status Accepted, dated with the owner's decisions (2026-12-18/19 and the date of `xfj.rw`). Decision sections, each short:
-  1. **Stopped services.** A persisted stopped mark per service; the reconciler and the health monitor leave a stopped service alone; it survives a hoster restart and a reboot; only Start clears it; its routes answer 503 (as OP-8 was answered); whether the container is kept (OP-2).
-  2. **Dependents.** Stop also stops and marks every service that depends on it, transitively (ADR-0056), dependents first; Start never starts dependents; Start with a stopped dependency (OP-4); a deploy that adds an edge onto a stopped service (OP-5).
-  3. **Deploys.** A deployment deploys a stopped service and keeps it stopped, by the mechanism of OP-1; what Start then does; the deployment says the service was skipped as stopped; the same for webhook, poller, auto-update, redeploy and rollback (epic "Assumptions"); CI's status (OP-10).
-  4. **Restart.** In place: same generation and container, stop then start, a 503 gap, then the service's check; counters, a failed check and dependents as OP-7 was answered; refused or queued against a deployment as OP-6.
-  5. **Status, events, mail.** The stopped state in stack and service status (OP-3); the operator event kinds; what the notifier does (OP-3).
-  6. **Volume delete.** One kept volume at a time, typed name, only volumes no revision in use declares (OP-9), never forced.
-  7. **Not in this decision:** pause/unpause, scaling, stopping a whole stack in one action, a CLI or API for these, scheduled stops.
-- Alternatives considered: at least a stop that lasts only until the next deploy, a zero-downtime restart (that is Redeploy), restarting dependents, deleting mounted volumes, removing the container on stop, and the rejected option of each open point.
-- Update the **Status** lines (only those, per `docs/adr/README.md`) of the ADRs it amends: 0028 and 0030, and whichever of 0017, 0032, 0048, 0055, 0056, 0058, 0070, 0076 the answers touch.
+- `docs/adr/0077-<slug>.md`, Status Accepted, dated 2026-12-19, resolving OQ-49. Decision sections, each short (the numbers in brackets are the epic's "Decided" points):
+  1. **Stopped services** [1, 7, 13]. A persisted stopped mark per service, with when and by whom. The reconciler and the health monitor leave a stopped service alone; it survives a hoster restart and a reboot; only Start clears it. Stop keeps the container, exited. Its routes answer a plain 503 without `Retry-After`.
+  2. **Dependents** [3, 9, 10]. Stop also stops and marks every service that depends on it, transitively, dependents first. Start never starts dependents, and is refused while one of the service's own dependencies is stopped, naming it. A revision that makes a running or new service depend on a stopped one is rejected at apply and at `Validating` (a rollback included). Hence the invariant: every dependent of a stopped service is stopped.
+  3. **Deploys** [2, 6, 15]. A stopped service stays in the plan: the deployment pulls its image, creates the new generation's container, never starts or probes it, commits it as current with the stack and removes the old container; it says the service was skipped as stopped. The same for webhook, poller, auto-update, manual deploy, redeploy and rollback. Start is "start the current container, then health-check"; a failed check is reported and nothing rolls back (the accepted catch: a bad image shows only at Start). CI: the deployment ends `Live`, the status JSON gains an additive `skipped` array, and the deploy action prints a notice and exits 0.
+  4. **Restart** [4, 12]. In place: same generation and container, stop then start, 503 with `Retry-After` in the gap, then the service's check. No restart record and no crash-loop count; backoff and monitor status reset; a failed check is reported and the container left to the monitor and reconciler, with the gap ended; dependents are not restarted. Refused for a stopped service.
+  5. **Against a deployment** [11]. Stop, Start, Restart and volume delete are refused while a deployment of the stack is active; a deployment submitted during the action waits for it.
+  6. **Status, events, mail** [8]. The neutral stopped state of a service and of its stack; the operator event kinds; no mail for stop, start and restart; an open crash-loop or unhealthy problem of the service closes silently at the stop; one reminder mail when a service is still stopped 24 hours after its stop, once per stop, cancelled by Start. Write in the three details of the epic body's "Details the ADR task settles" (the `service_still_stopped` event as the reminder's vehicle, one reminder per service, the cap) unless the owner changed them.
+  7. **Volume delete** [5, 14]. One kept volume at a time behind its typed podman name; only a volume that neither the active revision nor the last committed deployment's revision declares; never forced; refused while podman reports it in use.
+  8. **Not in this decision:** pause/unpause, scaling, stopping a whole stack in one action, a CLI or API for these, scheduled stops, automatic rollback after a failed Start.
+- Alternatives considered: the rejected option of each of OP-1 to OP-10 as OQ-49 lists them, and for the five earlier decisions at least: a stop that lasts only until the next deploy, a zero-downtime restart (that is Redeploy), leaving dependents running, and deleting volumes the stack still mounts.
+- Consequences, at least: a deployment can now commit a container that never passed a check (an exception to ADR-0017's start, health-check, swap and to ADR-0048's commit); ADR-0028's startup pass no longer starts every current container; a mail about a state that is not a problem (ADR-0058 §7 and §8 gain a reminder that is not tied to a problem key).
+- Update the **Status** lines (only those, per `docs/adr/README.md`) of the ADRs it amends: 0017, 0028, 0030, 0032, 0048, 0055, 0056, 0058, 0070.
 - `docs/adr/README.md`: the index row for 0077, and the parenthetical notes on the amended rows, in the style of the existing rows.
-- `docs/architecture.md`: a new subsection of §5 for stopped services, Start and Restart (what each does step by step, which slot it holds, what the reconciler and monitor skip), and the deploy table of §5.1 where a stopped service changes a state's work; §5.4 (crash recovery: the mark is in the store, so `recover()` skips it); §6.1/§6.4 (the stopped overlay and its 503); §8 (volume delete beside stack removal); §11 (the new event kinds and their producer).
+- `docs/open-questions.md`: make OQ-49's pointer a link to the ADR file once it exists.
+- `docs/architecture.md`: a new subsection of §5 for stopped services, Start and Restart (what each does step by step, which slot it holds, what the reconciler and monitor skip), and the deploy table of §5.1 where a stopped service changes a state's work (`Validating`, `Starting`, `HealthChecking`, `Replacing`, `Switching`, `Draining`, `CleaningUp`, `Aborting`); §5.4 (crash recovery: the mark is in the store, so `recover()` skips it; a never-started `Created` current container is normal for a stopped service); §6.1/§6.4 (the stopped overlay and its plain 503 next to the gap); §8 (volume delete beside stack removal); §11 (the new event kinds and their producers, the reminder event included).
 
 ## Acceptance
-- [ ] ADR-0077 is Accepted, names every decision of the epic body and every answered open point, and lists the rejected alternatives
-- [ ] The index row exists and amended ADRs carry a status note; no other text of an accepted ADR changed
+- [ ] ADR-0077 is Accepted, states each of the epic's 15 decided points and the three settled details, and lists the rejected alternatives
+- [ ] The index row exists and the amended ADRs carry a status note; no other text of an accepted ADR changed
 - [ ] `docs/architecture.md` §5, §6, §8 and §11 describe the behaviour the code tasks implement, with no contradiction left in §5.1's table
-- [ ] No code changed; `aphid build` is not affected (nothing under `site/`)
+- [ ] OQ-49 links to the ADR
+- [ ] No code changed; nothing under `site/` changed
 
 ## References
-- Epic `xfj` body; `xfj.rw` and its entry in `docs/open-questions.md`
-- ADR-0028, ADR-0030, ADR-0056, ADR-0048, ADR-0017 (read each); ADR-0058 §7–§8, ADR-0070, ADR-0076 §5, ADR-0055, ADR-0032 only where an answer touches them
+- Epic `xfj` body ("Decided", "Details the ADR task settles", "Assumptions"); OQ-49 in `docs/open-questions.md` (read only that entry)
+- ADR-0028, ADR-0030, ADR-0056, ADR-0048, ADR-0017 (read each); ADR-0058 §6–§8, ADR-0070, ADR-0055, ADR-0032, ADR-0076 §5 for the parts named above
 - `docs/architecture.md` §5.1, §5.4, §6.1, §6.4, §8, §11 (grep the headings; not the whole file)
 - `docs/adr/0076-container-terminal-and-file-transfer.md` as the model for length and form

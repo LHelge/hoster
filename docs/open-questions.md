@@ -52,6 +52,7 @@ Index:
 | [OQ-45](#oq-45-a-deployments-outcome-for-ci) | ~~A deployment's outcome for CI~~ **Resolved → ADR-0070 (OIDC reads that don't consume the `jti`, scoped to the run)** | — |
 | [OQ-46](#oq-46-a-known-subnet-for-stack-networks) | ~~A known subnet for stack networks~~ **Resolved → ADR-0071 (one `network_pool`, a /24 per stack)** | — |
 | [OQ-48](#oq-48-a-terminal-into-a-running-container) | ~~A terminal into a running container, and file transfer~~ **Resolved → ADR-0076 (with the amendments below)** | — |
+| [OQ-49](#oq-49-stopping-starting-and-restarting-one-service-deleting-a-single-kept-volume) | ~~Stopping, starting and restarting one service; deleting a single kept volume~~ **Resolved → ADR-0077 (persistent stop with its dependents, deploys keep it stopped, in-place restart, one reminder after 24 h)** | — |
 
 ---
 
@@ -803,3 +804,91 @@ which needs neither a relaxation nor a patch to redo on every upgrade. Details i
 [For the decision](spikes/xterm-csp.md#for-the-decision). When ADR-0076 is finalised, §9 needs
 updating: xterm.js 6 has no canvas renderer, and the vendored list must add `addon-webgl`, with
 WebGL2 a requirement of the terminal page.
+
+## OQ-49: Stopping, starting and restarting one service; deleting a single kept volume
+
+**Resolved → ADR-0077** (2026-12-19): decided by the owner in conversation, the first five points
+on 2026-12-18/19 and the ten after them on 2026-12-19, as answers to the open points the plan of
+epic `xfj` raised (OP-1 to OP-10 in its body). The ADR does not exist yet: Bears `xfj.92` writes
+`docs/adr/0077-…` from this list as Accepted and turns this pointer into a link. The paragraphs
+after the list are the question as raised and the options that were not chosen, kept as history.
+
+1. **Stop is persistent until Start.** A stopped mark per service in the database. The
+   reconciler (ADR-0028) leaves a stopped service alone; it survives a hoster restart and a
+   reboot; only the operator's Start clears it. Its routes answer 503 meanwhile.
+2. **A deploy while a service is stopped deploys it but keeps it stopped.** The deployment
+   records the new target for the service without starting its container, and Start later brings
+   up the newest target. Other services deploy normally. The deployment page says the service
+   was skipped as stopped.
+3. **Stopping a service also stops the services that depend on it** (`depends_on`, ADR-0056) and
+   marks them stopped. Start on the dependency does not bring the dependents back. The
+   confirmation names them.
+4. **Restart is in place:** the same generation and container are stopped and started again,
+   with a short gap, then health-checked. The zero-downtime replacement exists as Redeploy.
+5. **Volume delete covers only volumes no longer in the current revision** (those "from an
+   earlier revision" in the stack's danger zone), each behind typing the volume's name. A volume
+   the current stack file still mounts cannot be deleted from the UI.
+6. **How a deployment carries a stopped service (OP-1).** The service stays in the plan. The
+   deployment pulls its image, creates the new generation's container, never starts or probes
+   it, commits it as current with the rest of the stack, and removes the old container. Start is
+   always "start the current container, then health-check". Accepted catch: a bad image shows
+   only at Start, as a failed check or a crash loop, and nothing rolls back by itself.
+7. **Stop keeps the container, exited (OP-2).** Restart and Start use the same container.
+8. **Status and mail (OP-3).** "Stopped" is a neutral state of its own, not a problem. Stop,
+   start and restart send no mail. A crash-loop or unhealthy problem that was open for the
+   service closes silently at the stop: no recovery mail, no further problem reminder. **One
+   reminder mail** is sent if the service is still stopped 24 hours after the stop: once per
+   stop, not repeated, cancelled by Start. (The recommendation was the same without the
+   reminder; the owner added it because a routed service left stopped after maintenance is an
+   outage nobody is told about.)
+9. **Start with a stopped dependency (OP-4)** is refused, naming the dependency. Every dependent
+   of a stopped service is therefore stopped.
+10. **A revision that makes a running or new service depend on a stopped one (OP-5)** is
+    rejected at apply and at `Validating`.
+11. **Against a deployment (OP-6).** Stop, Start and Restart are refused while a deployment of
+    the stack is active. A deployment submitted while the action runs waits for it.
+12. **Restart (OP-7).** No reconciler restart record and no crash-loop count; the backoff and the
+    monitor status are reset. A failed check is reported and the container left to the monitor
+    and the reconciler. Dependents are not restarted. Requests in the gap get 503 with
+    `Retry-After`.
+13. **The 503 of a stopped service's routes (OP-8)** is plain, without `Retry-After`.
+14. **Deletable volumes (OP-9).** Only a volume that neither the active revision nor the last
+    committed deployment's revision declares. Never forced: refused while a deployment is active
+    or podman reports the volume in use. The typed name is the podman name the UI shows.
+15. **CI (OP-10).** Such a deployment ends `Live`; the status JSON of ADR-0070 gains an additive
+    `skipped` array, and the deploy action prints a notice and exits 0.
+
+Three details follow from the answers without having been asked, and `xfj.92` writes these
+defaults into the ADR unless the owner objects: the reminder is a `service_still_stopped` event
+that the notifier records and mails (ADR-0058 mails from events), counted toward its hourly cap;
+there is one reminder per stopped service, so a stop that took dependents along reminds for each;
+and a failed check after Restart ends the gap all the same, so its `Retry-After` 503 cannot last.
+
+**Problem.** hoster could not stop one service of a stack: the reconciler restarts any exited
+container of the current generation within about 15 s (ADR-0028). During a dump-and-restore
+database upgrade the app kept writing after the dump, so `backup.md` had to say those writes are
+lost. There was no way to restart one service short of a redeploy, and a volume kept from an
+earlier revision (ADR-0030) could only be deleted with the whole stack or with `podman volume rm`
+on the host. Raised as the proposals `xx3` and `aaf` while writing the terminal guide (`nqr.6u`),
+accepted by the owner on 2026-12-18, who added Restart.
+
+**Options not chosen.** For points 1 to 5: a stop that lasts only until the next deploy or the
+next hoster restart; a deploy that starts a stopped service, or skips it and forgets the target;
+leaving dependents running; Restart as a zero-downtime replacement; deleting any volume,
+mounted ones included. For the open points: (OP-1) leaving the stopped service out of the plan
+and making Start a deployment of its own, with a remembered pending target; (OP-2) removing the
+container at Stop and recreating it at Start; (OP-3) no reminder at all, or treating a stopped
+routed service as a problem; (OP-4) starting the stopped dependencies too, or starting the
+service anyway; (OP-5) deploying the dependent and marking it stopped, or ignoring the edge as
+for a never-run dependency; (OP-6) queueing the action behind the deployment, or letting Stop
+cancel it; (OP-7) counting an operator restart like a crash, restarting the dependents, or
+marking the service stopped when its check fails; (OP-8) reusing the stop-first gap's 503 with
+`Retry-After`, or dropping the routes; (OP-9) checking the active revision only and
+force-removing what still uses the volume; (OP-10) no change to the status JSON, or a failing or
+distinct terminal state.
+
+**Amends.** ADR-0028 (the reconciler no longer starts every current container) and ADR-0030
+(single volume delete), and also ADR-0017 and ADR-0048 (a deployment may commit a container that
+never ran its check), ADR-0032 (a second 503), ADR-0055 (new event kinds), ADR-0056 (the stop
+cascade and the two refusals), ADR-0058 (a silent close and a reminder that is not tied to a
+problem) and ADR-0070 (`skipped`).

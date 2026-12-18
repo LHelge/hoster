@@ -1,10 +1,10 @@
 ---
 id: xfj.rw
 title: "Decide: open points of the service controls (epic body, OP-1 to OP-10)"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:05:22.124181181Z"
-updated: "2026-12-18T23:05:22.124181181Z"
+updated: "2026-12-18T23:19:26.176513665Z"
 tags:
   - decision
   - orchestrator
@@ -19,9 +19,9 @@ The owner decided the five main points of this epic in conversation (2026-12-18/
 - Update the epic body: move each answered point from "Open points" to "Decided", and correct any task body whose stated assumption the answer changes.
 
 ## Acceptance
-- [ ] Every open point has the owner's answer, recorded in `docs/open-questions.md`
-- [ ] The epic body and the affected task bodies agree with the answers
-- [ ] No code changed
+- [x] Every open point has the owner's answer, recorded in `docs/open-questions.md`
+- [x] The epic body and the affected task bodies agree with the answers
+- [x] No code changed
 
 ## References
 - Epic `xfj` body ("Decided", "Open points", "Assumptions")
