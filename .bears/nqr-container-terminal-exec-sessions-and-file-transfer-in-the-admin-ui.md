@@ -2,10 +2,10 @@
 id: nqr
 title: "Container terminal: exec sessions and file transfer in the admin UI"
 type: epic
-status: open
+status: done
 priority: P1
 created: "2026-12-18T10:02:32.898406785Z"
-updated: "2026-12-18T10:02:32.898406785Z"
+updated: "2026-12-18T22:27:25.724528960Z"
 tags:
   - web
   - runtime
@@ -30,7 +30,7 @@ In short: a WebSocket on the admin app, opened with a single-use ticket from a C
 
 ## Done when
 
-- From a service's row or the Containers page, the operator opens a terminal into a running container, with resize, Ctrl-C and psql working.
+- From a running service's row on the stack overview (or a running container row of another generation there; there is no Containers page, ADR-0076 Correction), the operator opens a terminal into a running container, with resize, Ctrl-C and psql working.
 - Closing the tab, a container stop or replace, the idle timeout, sign-out and a hoster stop each end the exec, and nothing is left running (tested against real podman where gated).
 - Every session and transfer is in the event log with who, stack, service, generation, command, times and exit code.
 - A multi-GiB file can be downloaded from and uploaded into a container.
