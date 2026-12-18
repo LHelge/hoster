@@ -1,6 +1,6 @@
 # ADR-0054: Admin UI design system: Catppuccin Mocha/Latte, vendored JetBrains Mono, sidebar shell, stack tabs as URLs, CSP unchanged
 
-- Status: Accepted (amended by ADR-0062, which adds traffic history, its charts and range picker, and by ADR-0066, which adds the sidebar host meters and the services table's CPU and memory columns)
+- Status: Accepted (amended by ADR-0062, which adds traffic history, its charts and range picker, and by ADR-0066, which adds the sidebar host meters and the services table's CPU and memory columns; amended by ADR-0076, which serves the terminal page alone with `style-src 'self' 'unsafe-inline'`)
 - Date: 2026-11-08
 
 ## Context

@@ -1,6 +1,6 @@
 # ADR-0021: Web admin interface: Axum + Askama + vendored HTMX 4, GitHub OAuth login, admin handle from env
 
-- Status: Accepted
+- Status: Accepted (amended by ADR-0076, which vendors xterm.js for the terminal page and moves `axum`'s `ws` feature into the release binary)
 - Date: 2026-11-07
 
 ## Context

@@ -24,7 +24,7 @@ The library behaviour this design depends on was checked against crate sources a
 | Container archive upload (ADR-0057) | podman **6.1.4** (runc, rootless, overlay); 5.7.0 and 5.4.2 rootful (crun); 5.7.0 rootless (CI, `ubuntu-26.04`); bollard 0.21.1 (source), checked 2026-11-10 | live through the compat API (curl); bollard's upload options checked in crate source; CI's live tests | See §1.7. |
 | Resource limits, `ShmSize`, `Tmpfs`, `Init`, `OOMKilled` (ADR-0059) | podman **6.1.4** (runc 1.5.2, rootless, cgroup v2, systemd 262); delegation and crun in a throwaway Debian 13 systemd container (systemd 257, podman 5.4.2, crun 1.21); catatonit packages of Debian 13, Ubuntu 22.04/24.04 and Fedora 43; checked 2026-11-10 | live, through the compat and libpod APIs, the CLI and systemctl | See §1.8. |
 | Container stats, storage root (ADR-0066) | podman **6.1.4** (rootless, cgroup v2), compat API `/v1.44`, bollard 0.21.1, checked 2026-11-12 | live through the compat API (curl) and the podman-gated `stats_and_storage_root_on_real_podman` test; bollard's stats types in crate source | See §1.9. |
-| TTY exec, WebSocket fallback, archive transfer (ADR-0076, draft) | podman **6.2.1** (crun 1.31, rootless, overlay), bollard 0.22.0, Pingora 0.9.1, Chromium 158; the client under the unit's sandbox via `systemd-run --user`; checked 2026-12-18 | live through bollard, the compat API (curl), throwaway proxy tests and headless Chromium | See §1.10 and `docs/spikes/terminal-exec.md`. |
+| TTY exec, WebSocket fallback, archive transfer (ADR-0076) | podman **6.2.1** (crun 1.31, rootless, overlay), bollard 0.22.0, Pingora 0.9.1, Chromium 158; the client under the unit's sandbox via `systemd-run --user`; checked 2026-12-18 | live through bollard, the compat API (curl), throwaway proxy tests and headless Chromium | See §1.10 and `docs/spikes/terminal-exec.md`. |
 
 ### 1.1 Pingora 0.9.1
 
@@ -478,6 +478,7 @@ route in Pingora. Pingora reaches it through a Unix-socket upstream (ADR-0031).
 | **Traffic recorder** | orchestrator runtime, single task | Drains the proxy's per-route `Traffic` counters just after every minute and writes them as minute rows, rolled up into hour rows, in one transaction (ADR-0062, §12). Sweeps both tables to their retention and flushes once more on graceful shutdown. |
 | **Log recorder** | orchestrator runtime, single task | The one writer of `logs.db` (ADR-0067 §6). The container log followers map each printed line with `ParsedLine` (`logs/line.rs`, ADR-0067 §3): a JSON object's level, message and, when they are well-formed W3C ids, its `trace_id`/`traceId` and `span_id`/`spanId` (top level, then `fields`; a span id only beside a trace id) go to the record's columns and leave its fields (ADR-0072); text is kept whole. Producers hold a `LogSink` and `try_send` records, request rows and follower cursors into its bounded channel, never waiting; a full channel, or no log store, drops the item and counts it by kind. Commits about once a second, or at 4096 items, in one transaction, then publishes the newest ids on a `watch` for pages and follow streams. A failed commit loses its batch, counted. Stopped last on shutdown. |
 | **Admin web UI + webhook (Axum)** | orchestrator runtime | One Axum app (ADR-0021).<br/>• **UI:** Askama-rendered pages with vendored HTMX 4 (embedded in the binary). GitHub OAuth login, restricted to `HOSTER_ADMIN_GITHUB`. SQLite sessions and CSRF tokens (ADR-0031).<br/>• **Webhook:** `/hooks/deploy`, authenticated with a GitHub Actions OIDC token (signature via a cached JWKS, `iss`, `aud`, expiry, single-use `jti`) and authorized by the stack's `[deploy]` rule (ADR-0047). `GET /hooks/deploy/{stack}/deployments/{id}` lets the job read the deployment its run started (ADR-0070).<br/>• **Wiring:** calls `Orchestrator` methods directly and renders their typed results. Live views (deploy progress, a container's live log) stream through SSE or HTMX polling.<br/>• **Logs:** one stored logs view (`web/logs.rs`) reads `logs.db` through the `LogStore` query API (ADR-0067 §8), mounted with a `LogScope`: the stack logs tab with its stack fixed, and Telemetry → Logs across stacks. Pages hold a fixed number of records, oldest first, and page by `(time, id)` record key; every option is a GET parameter. Rows of the records and of the access source end in a TRACE cell (`TraceLink`, from the ids already on the row: a record's trace and span, a request row's request id and server span once it has one), linking `/telemetry/traces?trace=…&span=…` through `TraceParams::link`; an opened record lists `trace_id`, `span_id` and `service.name` after its fields. `?trace=` narrows the records to one trace (`LogQuery::trace`, read with the partial `log_records_by_trace` index forced by `INDEXED BY`, for the page and the counts beside it), a removable chip; without a `since` the range widens to the store's retention (`LogParams::TRACE_SINCE`), and `LogParams::trace_href` builds the links the Traces tab sends there. The container log page (`/containers/{name}/logs`) stays as podman's live stream (ADR-0067 §10) and is linked from the tab.<br/>• **Traces:** Telemetry → Traces (`web/telemetry/traces.rs`, the page's first tab) reads one page of `LogStore::traces` per load, over a 5m–24h preset range, with sort, status, minimum duration and grep on span names as GET parameters (`TraceParams`, which builds every link). Above the list, the duration scatter (`DurationScatter`, `web/charts/scatter.rs`) draws the range's root spans from a second per-load read with the same query, `LogStore::trace_points` (at most `TracePoints::CAP` points, sampled evenly by start, with the slowest matching root's duration for the log-scale axis), the list's page marked on it as links; when that read fails the scatter is left out and the list stays. The trace `?trace=` selects is read with `LogStore::load_trace` and shown below the list, whatever the range, as a waterfall (`web/telemetry/traces/waterfall.rs`): the trace's tree is the store's `Trace`, and the view type adds only layout (bar positions in thousandths of the trace's axis, label sides, depth classes, tags), drawn as one attribute-only SVG per row and a minimap SVG; `?span=` selects a row (the trace's `Trace::default_span` without it, none for `span=none`), whose details (`waterfall/details.rs`: timing, self time, ids, status, attributes, resource, events) open under it, with the span's log records read by `LogStore::span_records` once the span is known, each linking to the Logs tab narrowed to the trace (`?trace=`) at that record by its `(time, id)` key. Beside the waterfall's controls, "logs in trace (N)" links the Logs tab narrowed to the trace, N from `LogStore::trace_record_count`. The waterfall's controls are links without script: `?collapsed=` (comma-separated span ids, kept to the trace's spans with rows under them) is the set passed to `Trace::visible`, "collapse to services" sets it to `Trace::service_entries`, and the critical path (`TraceSpan::on_critical_path`) is a class on its rows; the switch is a link that toggles `?crit=on`, under which the server marks the waterfall so the other rows are dimmed, and every link of the waterfall keeps it. The waterfall's own links end in `#trace` (its id), so a plain page load lands on it again; with HTMX they are boosted (`hx-boost` on the section, targeting and selecting `main` with an `outerMorph show:none` swap, since a boosted swap otherwise scrolls its target to the top, and `hx-config="anchor:false"`), so the page is morphed in place and the scroll position stays. Beside the list, while it has rows, **Download** and **Open as text** link `/telemetry/traces/export` (`web/telemetry/traces/export.rs`, `TraceExport`) with the list's options (`TraceParams::export`, which drops the selection): the same `TraceQuery` (`TraceParams::query`), one `LogStore::traces` page, then each trace with `LogStore::load_trace` in turn and its spans' records with `LogStore::span_records`, written as model-readable plain text (header, summary line per trace, resources once per service, an indented span tree with events and records), capped by a span budget over the export, a per-value length and records per span, each cut said by a line; `download=1` makes it an attachment named from the stack and the resolved range. The inline link is the hook (`data-export`) of hoster's second own script, `assets/copy.js` (ADR-0060's amendment, loaded only on this tab): it puts a **Copy** button in front of the link (again after every `htmx:after:swap`, since the waterfall's boosted morph of `main` drops it; one delegated click listener serves the buttons), which fetches the link's URL into a `ClipboardItem` (or, failing that, `writeText`) and says the outcome in the `data-export-status` live region; the link itself still opens the text. |
+| **Terminal manager** | orchestrator runtime, inside the Axum app | The open terminal sessions (ADR-0076, §14): tickets from the open POST, the WebSocket bridge to a TTY exec, the cap of 4, the idle and login checks, every way a session ends, the startup sweep of leftover TTY execs, and the `terminal_*` events. Nothing is persisted. |
 | **GitHub OAuth client** | orchestrator runtime | Authorization-code + PKCE flow against github.com. Compares the login handle case-insensitively with `HOSTER_ADMIN_GITHUB` (ADR-0031). |
 | **:80 service** | Pingora | Answers `/.well-known/acme-challenge/<token>` from `ChallengeMap`. Redirects every other request to `https://` with 308. |
 | **:443 service** | Pingora | TLS via rustls with `CertResolver`. `ProxyHttp` routes against `RouteTable`. |
@@ -614,16 +615,19 @@ stacks can never overwrite each other's routes (ADR-0035 #1, ADR-0050).
    exit non-zero so systemd shows the failure.
 8. Start the ACME task (renewals plus any missing certs, the admin host included), the poller, the
    notifier (ADR-0058), the traffic recorder (its retention sweep first, §12), the resource
-   sampler (§13; it reads the engine info for podman's storage root first) and the Axum app
-   (web UI + webhook). Requests the proxy served before the recorder's first tick are in the
-   in-memory counters and land in that tick's minute.
+   sampler (§13; it reads the engine info for podman's storage root first), the terminal sweep
+   and the Axum app (web UI + webhook), in that order: the sweep first lists the leftover TTY
+   execs (§14), then ends them in the background, so the app starts only once the listing is done.
+   Requests the proxy served before the recorder's first tick are in the in-memory counters and
+   land in that tick's minute.
 9. Notify systemd that the service is ready (`READY=1` with `Type=notify`).
 
 **Shutdown** (SIGTERM, or the graceful shutdown the System page requests after a self-update
 switched `current`; `Restart=always` then starts the new binary, ADR-0052)
 
 1. Cancel the poller, the resource sampler and the Axum app, and stop accepting new commands.
-   The sampler's history is in memory only and is dropped.
+   The sampler's history is in memory only and is dropped. Cancelling the app ends every open
+   terminal (§14).
 2. Let in-flight deploy tasks reach a safe point (§5.4), then persist.
 3. Send `GracefulTerminate` to Pingora. Pingora stops accepting, waits `grace_period_seconds`,
    then shuts its runtimes down with `graceful_shutdown_timeout_seconds`.
@@ -1178,6 +1182,7 @@ certs/<host>/meta.json     # not_after, issued_at, CA directory, ARI cert id
 | Admin → hoster | The web UI sits on a reserved admin host. Requests need a session from GitHub OAuth, and only the account whose handle matches `HOSTER_ADMIN_GITHUB` is accepted (ADR-0031). Axum listens on a 0600 Unix socket, so containers can't reach it. State-changing requests are POSTs with CSRF protection. A strict CSP is possible because all assets are embedded (ADR-0021). Every response of the admin app carries `Strict-Transport-Security: max-age=31536000` for the admin host alone, so a browser that has been there once never makes the plain-HTTP request `:80` would redirect. |
 | Internet → apps | Only through declared routes. Container ports are bound to loopback only (§1.5). |
 | CI → hoster | A GitHub Actions OIDC ID token in `Authorization: Bearer`. hoster checks the RS256 signature against GitHub's JWKS, the issuer, the audience (the admin host by default), the expiry, and that the `jti` hasn't been used before. The claims must satisfy the stack's `[deploy]` rule (`repository_id` required, optional refs/environment/workflow). Each digest must belong to its service's configured repo. No shared secret exists (ADR-0042, ADR-0047). A job follows its deployment with `GET /hooks/deploy/{stack}/deployments/{id}`: the same token checks except the `jti`, which a read neither checks nor uses up, the same `[deploy]` rule, and only deployments the token's own workflow run started (`repository` and `run_id` of the provenance); every other id is one `404` (ADR-0070). |
+| Admin → containers | A terminal (ADR-0076, §14) runs an exec in a running, hoster-managed container only, never on the host and never `Privileged`, as the container's user or the one the operator names, and only where the image has `sh`. It opens through a CSRF-checked POST that returns a single-use, 30 s ticket bound to the login session, and the WebSocket handshake needs that ticket, the same live session and an `Origin` equal to the admin origin. The login is re-checked every 60 s. Nothing typed or shown is recorded anywhere. File transfer reaches the same containers through podman's archive API. The terminal page alone allows `style-src 'unsafe-inline'`; scripts stay `'self'` there too. |
 | hoster → podman | The rootless socket of hoster's own user. A podman compromise is bounded by that user's privileges. |
 | Apps → host | Rootless user namespaces. No socket, no privileged mode, own network per stack. The admin app listens on a 0600 Unix socket, so containers cannot reach it even if they can reach host loopback (ADR-0031). Optional per-service `memory`, `pids` and `cpus` limits on delegated cgroup controllers keep one container from starving the host, hoster and the proxy; without them a container has only podman's 2048-pid cap (ADR-0059, §8). |
 | Secrets at rest | Account key and cert keys are `0600`. App secrets are encrypted with XChaCha20-Poly1305 in SQLite, with the key in a separate 0600 file or a user systemd credential (ADR-0029). Once revealed, they are plaintext in the hoster user's podman storage: env secrets in the container config, and secret files in the container's layer (ADR-0057). |
@@ -1381,3 +1386,121 @@ whole state is in memory.
   cache alone. Limits apply only to the container of the generation its service runs, taken
   from the stack status read once when the stream connects; other generations show no meter. The sidebar card polls its own
   fragment endpoint every 10 s with HTMX. Nothing is persisted and there is no migration.
+
+## 14. Terminal sessions
+
+A terminal (ADR-0076) is an exec with a TTY in a running managed container, bridged to a
+WebSocket of the admin app. It has two halves: the runtime's TTY exec in `src/runtime/`, next to
+the check exec of §5.5, and the web app's terminal manager (§2.1), which owns the sessions. The
+podman facts behind it are in §1.10. Nothing is persisted and there is no migration: the only
+record is the event log (§11).
+
+- **The runtime's part.** `ContainerRuntime` gains a narrow TTY exec: open it with argv, an
+  optional user and the first size, then a session with an output stream (raw chunks, no
+  multiplex header), an input sink, a resize, an end, and its exit. Create sets `Tty`,
+  `AttachStdin/Stdout/Stderr`, `Env: TERM=xterm-256color`, `User` when given and `ConsoleSize:
+  [rows, cols]`, never `Privileged`; start is attached with `tty: true`. bollard and libpod
+  details stay inside `src/runtime/`. Finished sessions go through §5.5's libpod remover. The
+  runtime also offers the `sh` probe and the startup sweep below. The fake runtime scripts
+  sessions (echo, exit, container stop) for the web tests.
+- **Opening.** `POST /stacks/{stack}/services/{service}/terminal` (CSRF and the guard's origin
+  check) resolves the container by its labels, from the page's generation picker (the current
+  generation preselected); the argv, either the default shell probe of ADR-0076 §1 or the
+  operator's command line split into POSIX words; and the user. It refuses when the service is
+  unknown or not running, or when 4 sessions are open. It then runs the **`sh` probe**:
+  `["sh", "-c", "exit 0"]` as the session's user, without TTY or stdin, an ordinary short exec
+  that leaves nothing running. Anything but exit 0 refuses the open. "This image has no `sh`" is
+  told apart by §5.5's cannot-run detection, and every other failure keeps podman's message.
+  Only then does the POST return a **ticket**: 256 random bits, kept in an in-memory map with the
+  login session's token hash, the container, argv and user, usable once and for 30 s. The map
+  forgets expired tickets. Nothing in podman runs yet.
+- **Handshake.** `GET /terminal/sessions/{ticket}/socket` needs a live login session, a ticket
+  that belongs to it (taken out of the map whether or not the rest passes), and an `Origin` header
+  that equals the admin origin exactly; otherwise it is a 403. The check is a WebSocket access
+  kind of the auth guard, not a special case in the handler.
+- **Frames** (ADR-0076 §2):
+
+  | Direction | Frame | Meaning |
+  |---|---|---|
+  | both | binary | raw terminal bytes |
+  | browser → hoster | text `{"resize":{"cols":c,"rows":r}}` | the first frame must be one: hoster creates and starts the exec only then, with it as `ConsoleSize`; later ones call `resize_exec`. Any other first frame ends the session with `error: …`, and so does no `resize` within 10 s of the handshake |
+  | hoster → browser | text `{"exit":n}` | the command ended with `n` |
+  | hoster → browser | text `{"closed":"<reason>"}` | hoster ended the session; the reason is the event's |
+  | hoster → browser | text `{"warning":"<text>"}` | the idle warning; any input clears it |
+  | hoster → browser | close 1000, or 1001 when hoster stops | after `exit` or `closed` |
+
+  An input frame over 64 KiB ends the session (`error: …`). hoster pings every 30 s and treats a
+  peer that has not answered for 90 s as gone (`disconnected`).
+- **The bridge.** Output goes from the exec to the socket through a bounded channel, read only as
+  fast as the socket accepts it, so nothing large is buffered in hoster. Input goes to the exec's
+  input sink. Input refreshes the login session's idle timer, throttled as requests are.
+  `terminal_opened` is written once the exec has started.
+- **How it ends.** The reasons and messages are ADR-0076 §5's table. When the attached stream
+  ends, exec inspect decides: an exit code with the container still running is `exited n`; exit
+  137 with the container no longer running, or a 404 for the exec, is `container stopped`, or
+  `replaced by g<n>` when a newer generation of the service runs. Every other ending runs the
+  runtime's **end**:
+  1. While exec inspect shows the session `Running`, read its host PID, open a pidfd, re-inspect
+     that it still runs with that PID (§5.5's guard), and read the shell's group from
+     `/proc/<pid>/status` (`NSpgid`, last value) and the foreground group from `tpgid` in
+     `/proc/<pid>/stat`, mapped through `/proc/<tpgid>/status` (`NSpid`, last value). The pidfd
+     must still be live after the reads. `/proc/<tpgid>` exists only while the foreground
+     group's leader lives (`cmd1 | cmd2` with `cmd1` exited); when it cannot be read, the
+     foreground step is skipped and step 2 goes on with the shell's group, and step 3's `SIGKILL`
+     round covers what is left.
+  2. If the foreground group differs from the shell's, run `["sh", "-c", "kill -HUP -<pgid>"]`
+     for it as a short exec as the session's user (no TTY, no stdin), wait 0.5 s, then the same
+     for the shell's group. hoster waits between them itself, so only the shell's `kill` builtin
+     is needed in the image.
+  3. Ignore the kill's exit code. 2 s after the last signal, exec inspect must show the session
+     ended; if it still runs, send `SIGKILL` to the same groups the same way; if it runs after
+     that too, log a warning and leave it to end with the container.
+
+  The host's `kill(-pgid)` of §5.5 is never used for terminals. When the kill exec cannot be
+  created because the container is stopping or gone (§5.5's `container state improper`, or a
+  404), nothing is signalled: the attached stream ends once the container's processes are gone,
+  and the session is classified as above. Children that left the group (`setsid`) are not
+  reached and end with the container.
+- **Startup sweep.** hoster keeps no session table. After the startup reconcile (§4 step 5) and
+  **before the Axum app starts** (step 8), hoster inspects each exec in the `ExecIDs` of each
+  running managed container. That list includes exited sessions, so only one with `Running` and
+  `ProcessConfig.tty` true is a leftover. The sweep fixes the set of leftover ids there; this is a
+  listing only, so readiness is not noticeably delayed. It then ends **only those ids**, in the
+  background, because an exec is listed in `ExecIDs` from create and a session opened after the
+  restart would otherwise match. Each is ended as above, as the user exec inspect reports,
+  and removed, and one `terminal_closed` (`warning`, reason `hoster restarted`, no login) is
+  written for it, with the stack, service and generation from the container's labels and the
+  command from `ProcessConfig`. A container that is stopping or gone by then gets the event
+  without a signal. Health-check execs have no TTY and are never matched; a `podman exec -t` run
+  by hand on the host is.
+- **Limits.** At most 4 sessions open across hoster, counted from the handshake (before the exec
+  exists); a fifth open is refused with a link to the
+  open sessions on the System page, where each can be ended (`ended from the System page`). The
+  idle timer runs while there is neither input nor output: a `warning` frame at 28 min, the end
+  (`idle`) at 30. A 60 s timer checks that the login session is still live (`signed out`). There
+  is no absolute cap beyond the login's 12 h.
+- **Shutdown.** The app's cancellation token ends every session with the end above
+  (`hoster stopping`) and closes the sockets with 1001. A session whose exec has not ended by the
+  time the app stops is left to the next start's sweep.
+- **Deploys.** A deploy never waits for a terminal. The apply preview and the deploy button count
+  the open terminals in the services the deploy will replace.
+- **Events.** `terminal_opened` and `terminal_closed` (ADR-0076 §7) go through `EventLog` with the
+  stack, the service as subject, the GitHub login, the generation, the user and the command,
+  redacted for the stack's secret values as §5.5 redacts exec output. Nothing typed or shown
+  reaches the event log, the log store or tracing, which logs session ids and lifecycle only.
+  The notifier mails none of these kinds.
+- **File transfer** (ADR-0076 §8). Download streams `GET /containers/{id}/archive?path=` as the
+  one regular file in the tar, a directory refused. Upload spools the multipart body (4 GiB cap
+  on that route only) to a temporary file in the state directory, deleted afterwards and at
+  startup, checks the target with the archive stat (§1.7) because podman's `PUT` replaces an
+  existing file whatever the flags, refuses an existing file unless overwrite is ticked, and
+  sends a one-entry tar (`copyUIDGID=true`, `noOverwriteDirNonDir=true`, mode `0644`) under a
+  timeout of its own instead of the bollard client's 120 s. The container's `Mounts` tell
+  whether the path is in a volume or in the layer. One transfer at a time per direction. Each
+  writes a `file_downloaded` or `file_uploaded` event. Neither needs `sh` or JavaScript.
+- **The page.** `/stacks/{stack}/services/{service}/terminal` loads the vendored xterm.js 6, its
+  fit and WebGL addons and `assets/terminal.js` (ADR-0060's rules), and no other page loads them.
+  The WebGL renderer is loaded before the terminal opens where WebGL2 exists; the DOM renderer is
+  the fallback without it and after a context loss. This page alone is served with
+  `style-src 'self' 'unsafe-inline'`, every other directive as on the other pages, which keep
+  ADR-0054's policy.
