@@ -139,14 +139,24 @@ async fn own_hsts() -> impl IntoResponse {
     [("strict-transport-security", OWN_HSTS)]
 }
 
-/// Echoes text frames; the `101` answer tells which `traceparent` the upgrade request carried.
+/// Echoes text frames, except `bye`, on which it sends a close frame (1000, `bye`) and drops the
+/// socket; the `101` answer tells which `traceparent` the upgrade request carried.
 async fn ws(headers: axum::http::HeaderMap, upgrade: WebSocketUpgrade) -> Response {
     let traceparent = headers.get("traceparent").cloned();
     let mut response = upgrade.on_upgrade(|mut socket| async move {
         while let Some(Ok(message)) = socket.recv().await {
-            if let Message::Text(text) = message
-                && socket.send(Message::Text(text)).await.is_err()
-            {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            if text.as_str() == "bye" {
+                let close = axum::extract::ws::CloseFrame {
+                    code: 1000,
+                    reason: "bye".into(),
+                };
+                let _ = socket.send(Message::Close(Some(close))).await;
+                break;
+            }
+            if socket.send(Message::Text(text)).await.is_err() {
                 break;
             }
         }
@@ -2526,6 +2536,85 @@ async fn websockets_pass_through() {
         .unwrap();
     assert_eq!(echo[..2], [0x81, 5]);
     assert_eq!(&echo[2..], payload);
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
+    /// Sends the upgrade request for the echo handler at `target` on `host` and expects `101`.
+    async fn websocket(&mut self, host: &str, target: &str) {
+        self.write(
+            format!(
+                "GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        let (status, headers) = self.head().await;
+        assert_eq!(status, 101, "{host}: {headers:?}");
+    }
+
+    /// Sends `text` as one masked text frame (shorter than 126 bytes).
+    async fn send_text(&mut self, text: &str) {
+        let payload = text.as_bytes();
+        assert!(payload.len() < 126);
+        let mask = [1u8, 2, 3, 4];
+        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+        self.write(&frame).await;
+    }
+
+    /// The next unmasked server frame (shorter than 126 bytes) as (first byte, payload),
+    /// within 5 s.
+    async fn frame(&mut self) -> (u8, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut head = [0; 2];
+            self.0.read_exact(&mut head).await?;
+            assert!(head[1] < 126, "unmasked and short: {head:?}");
+            let mut payload = vec![0; usize::from(head[1])];
+            self.0.read_exact(&mut payload).await?;
+            std::io::Result::Ok((head[0], payload))
+        })
+        .await
+        .expect("a frame within 5 s")
+        .expect("a frame")
+    }
+}
+
+/// A terminal's WebSocket rides on the admin route (ADR-0076 §4): over the Unix socket it upgrades,
+/// carries frames both ways, outlives a silence longer than the proxy's default read timeout,
+/// because the admin route's upstream read timeout is `RouteEntry::RESERVED_TIMEOUTS`, and passes
+/// the admin app's close on to the client.
+#[tokio::test]
+async fn admin_websockets_outlive_the_default_read_timeout() {
+    let short = Timeouts {
+        read: Duration::from_millis(300),
+        ..Timeouts::default()
+    };
+    let h = Harness::start_with(short).await;
+    let mut client = h.connect("admin.example.com").await;
+    client.websocket("admin.example.com", "/ws").await;
+
+    client.send_text("hello").await;
+    assert_eq!(client.frame().await, (0x81, b"hello".to_vec()));
+
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    client.send_text("still here").await;
+    assert_eq!(client.frame().await, (0x81, b"still here".to_vec()));
+
+    // The admin app closes: the client gets its close frame, then the end of the connection.
+    client.send_text("bye").await;
+    let (opcode, payload) = client.frame().await;
+    assert_eq!(opcode, 0x88, "a close frame");
+    assert_eq!(payload[..2], 1000u16.to_be_bytes(), "{payload:?}");
+    assert_eq!(&payload[2..], b"bye");
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.0.read_to_end(&mut rest))
+        .await
+        .expect("the connection ends within 5 s")
+        .ok();
+    assert!(rest.is_empty(), "{rest:?}");
 }
 
 /// Resident set size of this process.
