@@ -2,8 +2,8 @@
 //! (deployment states, health, [`CertState`] here; DNS verdicts and warnings where they are
 //! defined), the [`Pill`] that shows one, the server-drawn [`Meter`] bar, the [`Load`] of a
 //! resource meter with its tone, and how figures are written ([`Count`], [`PerMinute`],
-//! [`Percent`], [`ByteUsage`], the [`SpanTime`] of a trace view, the [`Uptime`] of something
-//! running). Each renders its own markup in Askama templates (`HtmlSafe`, like [`Icon`]) and is
+//! [`Percent`], [`ByteUsage`], a size on disk as [`Bytes`] (`—` when unknown), the [`SpanTime`]
+//! of a trace view, the [`Uptime`] of something running). Each renders its own markup in Askama templates (`HtmlSafe`, like [`Icon`]) and is
 //! coloured by a class whose colours are the role tokens in `assets/hoster.css`, so no page
 //! names a palette colour and nothing needs an inline `style=` under the CSP.
 
@@ -459,6 +459,72 @@ impl fmt::Display for ByteUsage {
     }
 }
 
+/// A size on disk, as the System page's images and storage write one (ADR-0078 §7): GiB with one
+/// decimal, MiB, KiB, then bytes (`1.6 GiB`, `181 MiB`, `12 KiB`, `512 B`). An unknown size is
+/// `—` (ADR-0066), and a sum some of whose parts are unknown is a lower bound, `≥ 3.1 GiB`
+/// (from an orchestrator [`ByteTotal`](crate::orchestrator::ByteTotal)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bytes {
+    bytes: Option<u64>,
+    /// Whether `bytes` is only a lower bound.
+    at_least: bool,
+}
+
+impl Bytes {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * Self::KIB;
+    const GIB: u64 = 1024 * Self::MIB;
+
+    /// The size in bytes, when known.
+    pub fn bytes(self) -> Option<u64> {
+        self.bytes
+    }
+}
+
+impl From<Option<u64>> for Bytes {
+    fn from(bytes: Option<u64>) -> Self {
+        Self {
+            bytes,
+            at_least: false,
+        }
+    }
+}
+
+impl From<u64> for Bytes {
+    fn from(bytes: u64) -> Self {
+        Self::from(Some(bytes))
+    }
+}
+
+/// A total with unknown parts is at least its known parts; with nothing known it is unknown.
+impl From<crate::orchestrator::ByteTotal> for Bytes {
+    fn from(total: crate::orchestrator::ByteTotal) -> Self {
+        Self {
+            bytes: (total.complete || total.bytes > 0).then_some(total.bytes),
+            at_least: !total.complete,
+        }
+    }
+}
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(bytes) = self.bytes else {
+            return f.write_str("—");
+        };
+        if self.at_least {
+            f.write_str("≥ ")?;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "shown with one decimal at most")]
+        let unit = |size: u64| bytes as f64 / size as f64;
+        match bytes {
+            b if b >= Self::GIB => write!(f, "{:.1} GiB", unit(Self::GIB)),
+            b if b >= Self::MIB => write!(f, "{:.0} MiB", unit(Self::MIB)),
+            b if b >= Self::KIB => write!(f, "{:.0} KiB", unit(Self::KIB)),
+            b => write!(f, "{b} B"),
+        }
+    }
+}
+
 /// A figure against its maximum, as a resource meter shows it (ADR-0066 §10): host CPU against
 /// 100 %, memory or disk against their size, a container against its `limits`. Its [`Tone`] is
 /// `Ok` below [`Load::WARN`], `Warn` from there and `Fail` from [`Load::FAIL`] of the maximum;
@@ -719,6 +785,22 @@ mod tests {
         ] {
             assert_eq!(Percent(share).to_string(), text, "{share}");
         }
+    }
+
+    #[test]
+    fn sizes_pick_their_unit_and_dash_the_unknown() {
+        use crate::orchestrator::ByteTotal;
+        let size = |bytes: u64| Bytes::from(bytes).to_string();
+        assert_eq!(size(512), "512 B");
+        assert_eq!(size(12 * 1024), "12 KiB");
+        assert_eq!(size(181 * 1024 * 1024), "181 MiB");
+        assert_eq!(size(1_717_986_918), "1.6 GiB");
+        assert_eq!(Bytes::from(None).to_string(), "—");
+        let total = |bytes, complete| Bytes::from(ByteTotal { bytes, complete }).to_string();
+        assert_eq!(total(3 * 1024 * 1024 * 1024, true), "3.0 GiB");
+        assert_eq!(total(3 * 1024 * 1024 * 1024, false), "≥ 3.0 GiB");
+        assert_eq!(total(0, true), "0 B");
+        assert_eq!(total(0, false), "—");
     }
 
     #[test]

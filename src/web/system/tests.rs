@@ -843,3 +843,136 @@ mod log_store {
         assert!(!html.contains("log-card"), "{html}");
     }
 }
+
+mod storage {
+    use super::*;
+    use crate::orchestrator::InventoryError;
+    use crate::runtime::RuntimeError;
+    use crate::stats::{HostSample, Usage};
+    use crate::store::Timestamp;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// The app with the images and storage section, its inventory from `storage`, and the
+    /// log store's figures `logs` if any. Returns the temporary host, which must outlive it.
+    async fn app_with(
+        storage: Arc<FakeStorage>,
+        logs: Option<LogHealth>,
+    ) -> (TestApp, Browser, Host) {
+        let host = Host::new(&[("0.1.0", schema())]).await;
+        let mut app = TestApp::new().await;
+        app.resources.record(
+            HostSample {
+                at: Timestamp::now(),
+                cpu: None,
+                memory: None,
+                disk: Some(Usage {
+                    used: 31 * GIB,
+                    total: 80 * GIB,
+                }),
+            },
+            None,
+        );
+        let mut system = System::new(
+            host.updater(FakeReleases::default(), "0.1.0"),
+            ShutdownRequest::default(),
+            Arc::new(Facts::sample()),
+        );
+        if let Some(logs) = logs {
+            system = system.with_logs(Arc::new(logs));
+        }
+        app.app.system = system.with_storage(storage, app.resources.clone());
+        let browser = app.sign_in().await;
+        (app, browser, host)
+    }
+
+    #[tokio::test]
+    async fn the_page_loads_the_section_after_it_renders() {
+        let (app, browser, _host) = app_with(Arc::new(FakeStorage::sample()), None).await;
+        let html = body(app.get("/system", Some(&browser.cookie)).await).await;
+        assert!(
+            html.contains(r#"<section class="card storage-card" id="storage" aria-labelledby="storage-title" hx-get="/system/storage" hx-trigger="load" hx-swap="outerHTML">"#),
+            "{html}"
+        );
+        // The page itself never waits on podman's store.
+        assert!(!html.contains("image-table"), "{html}");
+
+        let response = app.get("/system/storage", Some(&browser.cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(
+            html.starts_with(r#"<section class="card storage-card" id="storage""#),
+            "{html}"
+        );
+        assert!(html.contains("8 images"), "{html}");
+        // The sampler's figure for the storage root's filesystem, and the root from the host.
+        assert!(
+            html.contains(
+                "of 80.0 GiB on /home/hoster/.local/share/containers/storage · 31.0 GiB used"
+            ),
+            "{html}"
+        );
+        for text in [
+            "in use by notes/web and notes/worker",
+            "in use by blog/db, notes/db and shop/db",
+            "in use by 1 container",
+            "kept for rollback by notes/web",
+            "kept by shop/web (deploying)",
+            "not kept: removed at the next daily cleanup",
+            "not hoster&#39;s",
+        ] {
+            assert!(html.contains(text), "{text}: {html}");
+        }
+        // No log store on this page: no logs in the bar.
+        assert!(!html.contains("storage-logs"), "{html}");
+        // Read-only for now.
+        assert!(!html.contains("<button"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn the_log_store_is_part_of_the_bar() {
+        let logs = LogHealth::Open(Box::new(LogFigures::sample(SystemTime::now())));
+        let (app, browser, _host) = app_with(Arc::new(FakeStorage::sample()), Some(logs)).await;
+        let html = body(app.get("/system/storage", Some(&browser.cookie)).await).await;
+        assert!(html.contains(r#"class="storage-logs""#), "{html}");
+        assert!(html.contains("logs 870 MiB"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_shown_in_the_section() {
+        let storage = Arc::new(FakeStorage::sample());
+        storage.set(Err(InventoryError::Runtime(RuntimeError::Unreachable {
+            socket: "podman.sock".into(),
+            message: "connection refused".into(),
+        })));
+        let (app, browser, _host) = app_with(storage, None).await;
+        let response = app.get("/system/storage", Some(&browser.cookie)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(
+            html.contains("Cannot read podman's images and volumes: "),
+            "{html}"
+        );
+        assert!(html.contains("connection refused"), "{html}");
+        assert!(!html.contains("<table"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn the_section_needs_a_session() {
+        let (app, _, _host) = app_with(Arc::new(FakeStorage::sample()), None).await;
+        let response = app.get("/system/storage", None).await;
+        assert_ne!(response.status(), StatusCode::OK);
+        assert!(!body(response).await.contains("storage-card"));
+    }
+
+    #[tokio::test]
+    async fn without_an_inventory_the_section_is_left_out() {
+        let host = Host::new(&[("0.1.0", schema())]).await;
+        let (app, _) = app_on(&host, FakeReleases::default(), "0.1.0").await;
+        let browser = app.sign_in().await;
+        let html = body(app.get("/system", Some(&browser.cookie)).await).await;
+        assert!(!html.contains("storage-card"), "{html}");
+        let response = app.get("/system/storage", Some(&browser.cookie)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}

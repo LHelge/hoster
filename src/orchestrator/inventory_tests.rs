@@ -216,6 +216,37 @@ async fn unknown_sizes_leave_totals_incomplete_and_volumes_are_listed() {
     );
 }
 
+#[test]
+fn byte_totals_add_and_the_images_total_counts_every_state_and_shared_once() {
+    let total = |bytes, complete| ByteTotal { bytes, complete };
+    assert_eq!(total(1, true) + total(2, true), total(3, true));
+    assert_eq!(total(1, true) + total(2, false), total(3, false));
+    assert_eq!(
+        total(u64::MAX, true) + total(1, true),
+        total(u64::MAX, true)
+    );
+    assert_eq!(
+        std::iter::empty::<ByteTotal>().sum::<ByteTotal>(),
+        ByteTotal::ZERO
+    );
+    let totals = StorageTotals {
+        in_use: total(100, true),
+        kept: total(20, true),
+        not_kept: total(3, true),
+        not_hosters: total(4, true),
+        shared: total(50, true),
+        volumes: total(1_000, true),
+        reclaimable: total(7, true),
+    };
+    // Volumes and the reclaimable bytes are not images of their own.
+    assert_eq!(totals.images(), total(177, true));
+    let incomplete = StorageTotals {
+        not_hosters: total(4, false),
+        ..totals
+    };
+    assert_eq!(incomplete.images(), total(177, false));
+}
+
 fn disk_usage_reads(h: &Harness) -> usize {
     h.runtime
         .calls()
