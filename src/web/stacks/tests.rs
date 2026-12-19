@@ -202,6 +202,12 @@ pub struct FakeStacks {
     pub updates: Mutex<BTreeMap<String, StackUpdates>>,
     /// What the check after a Start or Restart answers.
     pub service_check: Mutex<CheckOutcome>,
+    /// What a read of the image inventory answers (ADR-0078 §7); no volumes by default.
+    pub inventory: Mutex<Result<ImageInventory, InventoryError>>,
+    /// Whether the inventory's cache holds that answer (when it is `Ok`); empty by default.
+    pub inventory_cached: Mutex<bool>,
+    /// How many times the inventory was read (not merely looked up in the cache).
+    pub inventory_reads: Mutex<usize>,
 }
 
 impl Default for FakeStacks {
@@ -228,6 +234,13 @@ impl Default for FakeStacks {
             check: Mutex::new(CheckReport::default()),
             updates: Mutex::new(BTreeMap::new()),
             service_check: Mutex::new(CheckOutcome::Passed),
+            inventory: Mutex::new(Ok(ImageInventory {
+                read_at: Timestamp::now(),
+                images: Vec::new(),
+                volumes: Vec::new(),
+            })),
+            inventory_cached: Mutex::new(false),
+            inventory_reads: Mutex::new(0),
         }
     }
 }
@@ -826,6 +839,18 @@ impl StackControl for FakeStacks {
         self.acted(by);
         self.earlier_volumes.lock().unwrap().retain(|v| v != volume);
         Ok(*self.volume_deletion.lock().unwrap())
+    }
+
+    fn cached_inventory(&self) -> Option<Arc<ImageInventory>> {
+        if !*self.inventory_cached.lock().unwrap() {
+            return None;
+        }
+        self.inventory.lock().unwrap().clone().ok().map(Arc::new)
+    }
+
+    async fn inventory(&self) -> Result<Arc<ImageInventory>, InventoryError> {
+        *self.inventory_reads.lock().unwrap() += 1;
+        self.inventory.lock().unwrap().clone().map(Arc::new)
     }
 
     async fn rollback(
@@ -1851,7 +1876,7 @@ async fn the_danger_zone_names_what_goes_and_lists_the_volumes() {
     );
     assert!(
         danger.contains(
-            r#"<li><code>hoster-notes-data</code> <span class="muted">→ api:/data</span></li>"#
+            r#"<li><code>hoster-notes-data</code> <span class="muted">→ api:/data</span> <span class="volume-size" data-volume-size="hoster-notes-data">—</span></li>"#
         ),
         "{danger}"
     );
@@ -1870,7 +1895,7 @@ async fn the_danger_zone_names_what_goes_and_lists_the_volumes() {
     *app.stacks.earlier_volumes.lock().unwrap() = vec!["hoster-notes-pgdata".into()];
     let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
     assert!(
-        html.contains(r#"<li><code>hoster-notes-pgdata</code> <span class="muted">from an earlier revision</span></li>"#),
+        html.contains(r#"<li><code>hoster-notes-pgdata</code> <span class="muted">from an earlier revision</span> <span class="volume-size" data-volume-size="hoster-notes-pgdata">—</span></li>"#),
         "{html}"
     );
 
@@ -2604,6 +2629,185 @@ async fn deleting_a_kept_volume_needs_the_csrf_token_and_its_name_typed() {
     assert!(!html.contains("hoster-notes-old"), "{html}");
 }
 
+/// An inventory whose volumes are `data` (3 GiB, mounted), `old` (512 MiB, kept) and `prev`
+/// (podman reports no size); `byhand` is missing from it.
+fn sized_inventory() -> ImageInventory {
+    const MIB: u64 = 1024 * 1024;
+    let volume = |name: &str, size: Option<u64>| crate::runtime::VolumeUsage {
+        name: name.into(),
+        labels: Default::default(),
+        size,
+    };
+    ImageInventory {
+        read_at: Timestamp::now(),
+        images: Vec::new(),
+        volumes: vec![
+            volume("hoster-notes-data", Some(3 * 1024 * MIB)),
+            volume("hoster-notes-old", Some(512 * MIB)),
+            volume("hoster-notes-prev", None),
+            volume("hoster-other-data", Some(MIB)),
+        ],
+    }
+}
+
+/// The size of `volume` as the overview marks it up.
+fn size_of(volume: &str, size: &str) -> String {
+    format!(r#"<span class="volume-size" data-volume-size="{volume}">{size}</span>"#)
+}
+
+#[tokio::test]
+async fn the_overview_shows_cached_volume_sizes_without_reading_them() {
+    let app = kept_volumes_app().await;
+    *app.stacks.inventory.lock().unwrap() = Ok(sized_inventory());
+    *app.stacks.inventory_cached.lock().unwrap() = true;
+    let browser = app.sign_in().await;
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    // A known size on the Volumes card and on both lists of the danger zone.
+    let data = size_of("hoster-notes-data", "3.0 GiB");
+    assert!(
+        html.contains(&format!(
+            r#"<li><code>hoster-notes-data</code> <span class="muted">→ api:/data</span> {data}</li>"#
+        )),
+        "{html}"
+    );
+    let danger = danger_of(&html);
+    assert_eq!(danger.matches(&data).count(), 2, "{danger}");
+    // The kept volume's delete row says what deleting it frees.
+    let old = size_of("hoster-notes-old", "512 MiB");
+    assert!(
+        danger.contains(&format!(
+            r#"Type <strong class="mono">hoster-notes-old</strong> to delete it <span class="muted">· {old}</span></label>"#
+        )),
+        "{danger}"
+    );
+    assert!(
+        danger.contains(&format!(
+            r#"<li><code>hoster-notes-old</code> <span class="muted">from an earlier revision</span> {old}</li>"#
+        )),
+        "{danger}"
+    );
+    // Unknown (podman reports no size) and missing (podman does not report the volume) are `—`.
+    for volume in ["hoster-notes-prev", "hoster-notes-byhand"] {
+        assert_eq!(
+            danger.matches(&size_of(volume, "—")).count(),
+            2,
+            "{volume} in {danger}"
+        );
+    }
+    // Sizes were in the cache: nothing to load, and podman was not asked.
+    assert!(!html.contains("/volumes/sizes"), "{html}");
+    assert_eq!(*app.stacks.inventory_reads.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn without_cached_sizes_the_overview_loads_them_after_it_renders() {
+    let app = kept_volumes_app().await;
+    *app.stacks.inventory.lock().unwrap() = Ok(sized_inventory());
+    let browser = app.sign_in().await;
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    // The overview did not wait on podman: every size is `—` and loads once the page is shown.
+    assert_eq!(*app.stacks.inventory_reads.lock().unwrap(), 0);
+    assert!(
+        html.contains(&format!(
+            r#"<span class="muted">→ api:/data</span> {}</li>"#,
+            size_of("hoster-notes-data", "—")
+        )),
+        "{html}"
+    );
+    assert!(!html.contains("GiB"), "{html}");
+    assert!(
+        html.contains(
+            r#"<div class="volume-sizes" hx-get="/stacks/notes/volumes/sizes" hx-trigger="load" hx-swap="outerHTML"></div>"#
+        ),
+        "{html}"
+    );
+
+    // The fragment replaces each size out of band, by the volume's name: known, unknown and
+    // missing from podman's report. The placeholder is replaced by one that loads nothing.
+    let response = app
+        .get("/stacks/notes/volumes/sizes", Some(&browser.cookie))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let fragment = body(response).await;
+    assert_eq!(*app.stacks.inventory_reads.lock().unwrap(), 1);
+    let oob = |volume: &str, size: &str| {
+        format!(
+            r#"<span class="volume-size" data-volume-size="{volume}" hx-swap-oob="outerHTML:[data-volume-size='{volume}']">{size}</span>"#
+        )
+    };
+    for (volume, size) in [
+        ("hoster-notes-data", "3.0 GiB"),
+        ("hoster-notes-old", "512 MiB"),
+        ("hoster-notes-prev", "—"),
+        ("hoster-notes-byhand", "—"),
+    ] {
+        assert!(
+            fragment.contains(&oob(volume, size)),
+            "{volume} in {fragment}"
+        );
+    }
+    // Only the stack's own volumes.
+    assert!(!fragment.contains("hoster-other-data"), "{fragment}");
+    assert_eq!(fragment.matches("<span").count(), 4, "{fragment}");
+    assert!(
+        fragment.starts_with(r#"<div class="volume-sizes"></div>"#),
+        "{fragment}"
+    );
+    assert!(!fragment.contains("hx-get"), "{fragment}");
+    assert!(!fragment.contains("card-error"), "{fragment}");
+}
+
+#[tokio::test]
+async fn volume_sizes_that_cannot_be_read_say_why_inline() {
+    let app = kept_volumes_app().await;
+    *app.stacks.inventory.lock().unwrap() =
+        Err(InventoryError::Interrupted("shutting down".into()));
+    let browser = app.sign_in().await;
+    // The cache holds nothing for a failed read, so the overview loads the sizes.
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    assert!(
+        html.contains(r#"hx-get="/stacks/notes/volumes/sizes""#),
+        "{html}"
+    );
+    // A 200, as htmx swaps no error, with the error in place of the placeholder.
+    let response = app
+        .get("/stacks/notes/volumes/sizes", Some(&browser.cookie))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let fragment = body(response).await;
+    assert!(
+        fragment.contains(
+            r#"<p class="card-foot card-error" role="status">Cannot read the volumes' sizes: reading podman&#39;s images and volumes stopped: shutting down</p>"#
+        ),
+        "{fragment}"
+    );
+    assert!(!fragment.contains("hx-swap-oob"), "{fragment}");
+}
+
+#[tokio::test]
+async fn volume_sizes_need_a_session_and_a_stack() {
+    let app = kept_volumes_app().await;
+    let response = app.get("/stacks/notes/volumes/sizes", None).await;
+    assert_ne!(response.status(), StatusCode::OK);
+    assert!(!body(response).await.contains("volume-size"));
+    assert_eq!(*app.stacks.inventory_reads.lock().unwrap(), 0);
+
+    let browser = app.sign_in().await;
+    let response = app
+        .get("/stacks/missing/volumes/sizes", Some(&browser.cookie))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_stack_without_volumes_loads_no_sizes() {
+    let app = TestApp::new().await;
+    let browser = app.sign_in().await;
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    assert!(!html.contains("/volumes/sizes"), "{html}");
+    assert!(!html.contains("volume-size"), "{html}");
+}
+
 #[tokio::test]
 async fn each_refused_volume_delete_says_why() {
     let app = kept_volumes_app().await;
@@ -2702,7 +2906,7 @@ async fn the_overview_serves_when_a_revision_in_force_no_longer_parses() {
     assert!(!danger.contains("/volumes/delete"), "{danger}");
     assert!(
         danger.contains(
-            r#"<p><code>hoster-notes-old</code> <span class="muted">revision 3 no longer parses, so whether it mounts this volume is not known; it is not deleted here</span></p>"#
+            r#"<p><code>hoster-notes-old</code> <span class="muted">revision 3 no longer parses, so whether it mounts this volume is not known; it is not deleted here</span> <span class="volume-size" data-volume-size="hoster-notes-old">—</span></p>"#
         ),
         "{danger}"
     );
@@ -3356,7 +3560,7 @@ async fn the_overview_shows_kpis_responses_by_status_routes_and_volumes() {
     // The volumes card names where the active revision mounts each volume.
     assert!(
         html.contains(
-            r#"<li><code>hoster-notes-data</code> <span class="muted">→ api:/data</span></li>"#
+            r#"<li><code>hoster-notes-data</code> <span class="muted">→ api:/data</span> <span class="volume-size" data-volume-size="hoster-notes-data">—</span></li>"#
         ),
         "{html}"
     );

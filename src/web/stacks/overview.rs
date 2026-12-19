@@ -15,6 +15,13 @@
 //! are kept from earlier revisions, each volume gets a row of its own below: a kept one a form
 //! to delete it once its name is typed (`volumes.rs`, ADR-0077 §7), the others why not.
 //!
+//! Each volume is shown with its size on disk (ADR-0078 §7), on the Volumes card and on both
+//! lists of the danger zone, so the operator sees what deleting one frees. The overview never
+//! waits on podman's `system df` for it: it takes the sizes from the orchestrator's image
+//! inventory when the cache holds one, and otherwise shows `—` and loads them after the page
+//! has rendered from [`VolumeSizes`](super::volumes::VolumeSizes). A volume podman does not
+//! report a size for stays `—`.
+//!
 //! The tiles, the responses by status and the routes card are built in `figures.rs`; the services
 //! table, which lists the stack's containers too, in `services.rs`; its CPU and Memory cells,
 //! which the same stream keeps live after each resource sampler tick (ADR-0066 §9), in
@@ -43,9 +50,10 @@ use self::services::{ServiceRow, ServiceTable};
 pub(in crate::web) use self::usage::UsageFeed;
 use super::frame::{StackHeader, Tab};
 use super::list::{StackCard, TrafficWindow};
+use super::volumes::VolumeSizes;
 use super::{Outcome, Stacks, UpdatesCard, When};
 use crate::orchestrator::{
-    InForce, ServiceState, StackSecret, StackStatus, StackVolume, VolumeStanding,
+    ImageInventory, InForce, ServiceState, StackSecret, StackStatus, StackVolume, VolumeStanding,
 };
 use crate::runtime::VolumeMount;
 use crate::stack::{ConfigFile, ContainerPath, FileSource, Ownership, Stack};
@@ -55,7 +63,7 @@ use crate::web::auth::{Auth, Session};
 use crate::web::containers::Containers;
 use crate::web::events::{RecentEvents, StackFeed};
 use crate::web::pages::{Layout, Page, Section, Shell};
-use crate::web::ui::Kpi;
+use crate::web::ui::{Bytes, Kpi};
 
 impl Stacks {
     /// `GET /stacks/{name}`: one stack, with its containers and the deploy and remove forms.
@@ -74,6 +82,9 @@ impl Stacks {
             Err(outcome) => return outcome.page(layout),
         };
         let feed = StackFeed::new(stacks.clone(), &name);
+        // Only a cached inventory: a read of podman's disk usage can take seconds, so without
+        // one the sizes are loaded after the page has rendered (ADR-0078 §7).
+        let inventory = stacks.0.cached_inventory();
         let (volumes, secrets, events, updates, actions) = tokio::join!(
             stacks.0.stack_volumes(&name),
             stacks.0.secrets(&name),
@@ -122,7 +133,8 @@ impl Stacks {
                 events,
                 &Readings::of(&stats).await,
                 actions,
-            ),
+            )
+            .sized(inventory.as_deref()),
         })
         .into_response()
     }
@@ -248,6 +260,9 @@ pub struct StackView {
     /// The named volumes of every revision that exist or are in force, which removing with
     /// `delete_volumes` deletes.
     volumes: Vec<VolumeView>,
+    /// Where the volumes' sizes are loaded from after the page has rendered, when the cache
+    /// held none (ADR-0078 §7).
+    sizes_url: Option<String>,
     /// The config files of the active revision (ADR-0057), service by service.
     files: Vec<FileRow>,
     /// The KPI tiles.
@@ -332,6 +347,23 @@ impl StackView {
 }
 
 impl StackView {
+    /// The overview with the volumes' sizes from `inventory`, the orchestrator's cached one;
+    /// without one the sizes are `—` and the page loads them once it has rendered.
+    fn sized(mut self, inventory: Option<&ImageInventory>) -> Self {
+        match inventory {
+            Some(inventory) => {
+                for volume in &mut self.volumes {
+                    volume.size = VolumeSize::of(&volume.name, inventory);
+                }
+            }
+            None if !self.volumes.is_empty() => {
+                self.sizes_url = Some(VolumeSizes::url(&self.name));
+            }
+            None => {}
+        }
+        self
+    }
+
     /// The overview of `status`, whose revisions declare `volumes`, with its
     /// `containers` (or why they cannot be listed), `events` as its Recent events card and the
     /// figures of `readings`. `secrets` are the stack's, when the store could be read, for the
@@ -363,6 +395,7 @@ impl StackView {
             rejections: status.rejections.iter().map(RejectionView::from).collect(),
             routes: StackCard::routes(status),
             volumes: VolumeView::all(status, volumes),
+            sizes_url: None,
             files: stack
                 .as_ref()
                 .map(|stack| FileRow::all(stack, secrets))
@@ -466,12 +499,14 @@ impl std::fmt::Display for FileSize {
     }
 }
 
-/// A named volume of the stack: its podman name, where the active revision mounts it, and
-/// whether the danger zone may delete it on its own.
+/// A named volume of the stack: its podman name, where the active revision mounts it, its size
+/// and whether the danger zone may delete it on its own.
 #[derive(Debug, PartialEq, Eq)]
-struct VolumeView {
+pub(super) struct VolumeView {
     /// `hoster-<stack>-<volume>` (ADR-0030).
-    name: String,
+    pub(super) name: String,
+    /// Its size on disk, `—` until it is read or when podman does not report it.
+    size: VolumeSize,
     /// `service:/path`, for every service of the active revision that mounts it; empty for a
     /// volume only an earlier revision declared.
     mounts: Vec<String>,
@@ -482,12 +517,13 @@ impl VolumeView {
     /// The `volumes` of `status`'s revisions, by name, with where its active revision mounts
     /// each. The active revision adds none when it does not parse (it did when it was applied,
     /// so only a newer hoster could refuse it).
-    fn all(status: &StackStatus, volumes: Vec<StackVolume>) -> Vec<Self> {
+    pub(super) fn all(status: &StackStatus, volumes: Vec<StackVolume>) -> Vec<Self> {
         let mut views: BTreeMap<String, Self> = volumes
             .into_iter()
             .map(|volume| {
                 let view = Self {
                     name: volume.name.clone(),
+                    size: VolumeSize::default(),
                     mounts: Vec::new(),
                     standing: volume.standing,
                 };
@@ -500,6 +536,7 @@ impl VolumeView {
                     .entry(mount.volume().to_owned())
                     .or_insert_with(|| Self {
                         name: mount.volume().to_owned(),
+                        size: VolumeSize::default(),
                         mounts: Vec::new(),
                         standing: VolumeStanding::InForce(InForce::Active(
                             status.revision.revision,
@@ -539,6 +576,25 @@ impl VolumeView {
                 "not labelled by hoster (restored by hand?), so it is not deleted here".to_owned()
             }
         }
+    }
+}
+
+/// A volume's size as the overview shows it (ADR-0078 §7): `4.2 GiB`, or `—` when it is unknown
+/// or not read yet (ADR-0066). In the markup it is the target the sizes loaded after the page
+/// replace, found by the volume's name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct VolumeSize(Option<u64>);
+
+impl VolumeSize {
+    /// The size of volume `name` in `inventory`; unknown when podman did not report it.
+    pub(super) fn of(name: &str, inventory: &ImageInventory) -> Self {
+        Self(inventory.volume(name).and_then(|volume| volume.size))
+    }
+}
+
+impl std::fmt::Display for VolumeSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Bytes::from(self.0).fmt(f)
     }
 }
 
@@ -609,16 +665,19 @@ mod tests {
             [
                 VolumeView {
                     name: "hoster-notes-cache".into(),
+                    size: VolumeSize::default(),
                     mounts: vec!["storage:/cache".into()],
                     standing: active.clone(),
                 },
                 VolumeView {
                     name: "hoster-notes-data".into(),
+                    size: VolumeSize::default(),
                     mounts: vec!["api:/data".into(), "storage:/srv".into()],
                     standing: active,
                 },
                 VolumeView {
                     name: "hoster-notes-old".into(),
+                    size: VolumeSize::default(),
                     mounts: Vec::new(),
                     standing: VolumeStanding::Kept,
                 },
@@ -636,6 +695,7 @@ mod tests {
     fn a_volume_that_is_not_deletable_says_why() {
         let view = |standing| VolumeView {
             name: "hoster-notes-old".into(),
+            size: VolumeSize::default(),
             mounts: Vec::new(),
             standing,
         };
