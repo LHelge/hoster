@@ -168,7 +168,7 @@ By default a green step means hoster **accepted** the deploy, not that it went l
 |---|---|
 | goes `Live` | succeeds |
 | goes `LiveWithWarnings` | succeeds, with a warning naming the reason |
-| goes live having kept services you stopped stopped (`skipped`) | succeeds, with a notice naming them: their new image is deployed, not started, until you start them in hoster |
+| goes live having kept services you stopped stopped (`skipped`) | succeeds, with a notice naming them: their new image is deployed, not started, until you start them in hoster ([[overview#stopping-starting-and-restarting-a-service|Stopping a service]]) |
 | ends `Failed` (for example a failed health check; the old containers keep serving), `Rejected` or `Superseded` (a newer deploy of the stack replaced it in the queue) | fails, with the state and hoster's reason |
 | is still running at `timeout` | fails, naming the last state; the deployment carries on in hoster |
 

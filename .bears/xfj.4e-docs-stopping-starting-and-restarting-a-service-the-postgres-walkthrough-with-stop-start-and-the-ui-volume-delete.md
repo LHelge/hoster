@@ -1,10 +1,10 @@
 ---
 id: xfj.4e
 title: "Docs: stopping, starting and restarting a service; the Postgres walkthrough with stop/start and the UI volume delete"
-status: open
+status: done
 priority: P2
 created: "2026-12-18T23:08:22.409315992Z"
-updated: "2026-12-18T23:08:22.409315992Z"
+updated: "2026-12-19T03:49:57.632371649Z"
 tags:
   - docs
 depends_on:
@@ -12,6 +12,7 @@ depends_on:
   - xfj.xg
   - xfj.ss
   - xfj.vv
+attempts: 1
 ---
 
 ## Summary
@@ -28,10 +29,10 @@ The user guides in `site/content/wiki/` describe the three features, and the Pos
 - Link the pages with `[[slug#anchor|text]]`; the events table of the event log, wherever the wiki lists kinds, gets the new ones.
 
 ## Acceptance
-- [ ] `aphid build` in `site/` passes (no broken `[[…]]` link)
-- [ ] The Postgres walkthrough no longer mentions lost writes or `podman volume rm`, and every step names a control that exists in the UI as built
-- [ ] Every behaviour stated matches ADR-0077; nothing documents an option the owner rejected
-- [ ] No file outside `site/content/wiki/` changes (no `Cargo.toml` version, no `site/content/blog/` post)
+- [x] `aphid build` in `site/` passes (no broken `[[…]]` link)
+- [x] The Postgres walkthrough no longer mentions lost writes or `podman volume rm`, and every step names a control that exists in the UI as built
+- [x] Every behaviour stated matches ADR-0077; nothing documents an option the owner rejected
+- [x] No file outside `site/content/wiki/` changes (no `Cargo.toml` version, no `site/content/blog/` post), except `spec.md`, included at the orchestrator's request (its Stack row and a behavioural guarantee)
 
 ## References
 - ADR-0077 (all sections); ADR-0030; ADR-0076 §5

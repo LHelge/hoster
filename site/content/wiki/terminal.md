@@ -55,9 +55,12 @@ A session ends, and the page says why, when:
   code.
 - **you close the tab**, navigate away, or the connection drops.
 - **you press End session**, or someone presses **End** on the System page.
-- **the container stops**: it crashes or is stopped, or a deploy replaces it. The page then says
-  "container stopped", or "replaced by g8" when a newer generation of the service runs. A deploy
-  never waits for a terminal, but it warns you first. Where hoster knows which services the
+- **the container stops**: it crashes, you press **stop** or **restart** on its service's row
+  (or stop a service it depends on, which stops it along), or a deploy replaces it. The page then
+  says "container stopped", or "replaced by g8" when a newer generation of the service runs. The
+  confirmations of Stop and Restart name the terminals that will end
+  ([[overview#stopping-starting-and-restarting-a-service|Stopping a service]]), and a terminal cannot be opened in a stopped service: its
+  container does not run. A deploy never waits for a terminal, but it warns you first. Where hoster knows which services the
   deploy replaces, it names the terminals that will end ("1 terminal open in db will end."):
   in the apply preview, the **Re-resolve tags** preview, an image update's preview, the
   overview's **Deploy** card, and the Environment tab's confirmations when you save or delete a
@@ -102,7 +105,8 @@ A detached job is not ended with the session (see above), so closing the tab or 
 stops only `tail`; open a terminal again to look at the file. It still stops with the
 container.
 
-A deploy of the service or a hoster restart ends the session and the job with it. Don't start a
+A deploy of the service, its Stop or Restart, or a hoster restart ends the session and the job
+with it. Don't start a
 long job just before a release or an update.
 
 ## A database service should use `init`
@@ -146,8 +150,10 @@ Every stack runs as the same `hoster` user under rootless podman. A shell as tha
 reach hoster's database, the key that decrypts every secret, every stack's volumes and the
 podman socket, so a stolen admin login would become the whole server. A terminal inside one
 container reaches only that container: its processes, its files, its volumes and its network.
-Anything on the host itself (removing a volume, `podman volume export`) still needs a login on
-the host as the `hoster` user (`sudo -iu hoster`, see [[install]]).
+A volume kept from an earlier revision is deleted in the stack's danger zone
+([[backup#volumes|Volumes]]), but the rest of the host's own work (exporting or importing a
+volume, removing one the stack file still mounts) needs a login on the host as the `hoster` user
+(`sudo -iu hoster`, see [[install]]).
 
 # Moving files
 

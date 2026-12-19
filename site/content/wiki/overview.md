@@ -49,15 +49,76 @@ above the page on a phone. The colours follow your system's light or dark mode.
 | Page | What you see and do |
 |---|---|
 | **Dashboard** | Traffic over the range you pick (1h, 6h, 24h, 7d or 30d; 24h by default): requests, 5xx rate and p50/p95 latency, each with its change against the period before, and charts of the responses by status and of p50/p95 over time. Stack and certificate figures; warnings; every stack with its status, healthy services, requests per minute, latency, error shares and a sparkline over the range, restarts and last deploy; the certificates closest to expiry; the recent events. The page updates live. |
-| **Events** | Everything hoster has recorded in the last 30 days, newest first: deploys and their outcome, container restarts, crash loops and health changes, certificates issued, renewed or failing, and operator and system actions (stacks applied or removed, secrets set or deleted by name, terminals opened and closed with their command but never what was typed or shown, files downloaded or uploaded, hoster started, updated or rolled back). Filter by kind, severity and stack, including stacks you have removed. Reached from the dashboard's and each stack's Recent events card. |
-| **Stacks** | Every stack as a card with its services, routes and last hour of traffic (requests per minute, p95, 5xx share and a sparkline), filterable by status. **New stack** applies a stack file, with a plan and pre-flight checks before you confirm. |
-| **Stack** | One stack under four tabs that share a header with **Redeploy** and **Re-resolve tags**. **Overview**: the last hour of traffic (requests per minute and the busiest minute, p50, p95, 5xx rate, the requests in flight now, and the responses by status), the services with their containers, generations, uptime and ports, a **terminal** into each running container and its **files** to download or upload ([[terminal]]), routes, volumes, deploying explicit digests, applying a new revision of the stack file (with a diff), refused webhook attempts, the stack's recent events, and removing the stack at the bottom. **Logs**: the stored records of every service, merged in time order with a service column and hoster's own records about the stack, over 5 minutes to 7 days with older and newer pages, and a link to each container's live log; its source switch also shows the **access log** (one row per request to the stack's routes, filtered by service, status, path and duration; client addresses and paths are kept for 7 days) and the deployment events. **Environment**: the environment variables and the secrets, whose values are write-only. **Deployments**: the history, with each step and failure reasons; "Redeploy this one" or "Roll back to this one" is the rollback. |
+| **Events** | Everything hoster has recorded in the last 30 days, newest first: deploys and their outcome, container restarts, crash loops and health changes, certificates issued, renewed or failing, and operator and system actions (stacks applied or removed, secrets set or deleted by name, terminals opened and closed with their command but never what was typed or shown, files downloaded or uploaded, services stopped, started or restarted, a service still stopped a day after its stop, kept volumes deleted, hoster started, updated or rolled back). Filter by kind, severity and stack, including stacks you have removed. Reached from the dashboard's and each stack's Recent events card. |
+| **Stacks** | Every stack as a card with its services, routes and last hour of traffic (requests per minute, p95, 5xx share and a sparkline), filterable by status, including the stacks with a stopped service. **New stack** applies a stack file, with a plan and pre-flight checks before you confirm. |
+| **Stack** | One stack under four tabs that share a header with **Redeploy** and **Re-resolve tags**. **Overview**: the last hour of traffic (requests per minute and the busiest minute, p50, p95, 5xx rate, the requests in flight now, and the responses by status), the services with their containers, generations, uptime and ports, buttons to **stop**, **start** and **restart** each ([[overview#stopping-starting-and-restarting-a-service|below]]), a **terminal** into each running container and its **files** to download or upload ([[terminal]]), routes, volumes, deploying explicit digests, applying a new revision of the stack file (with a diff), refused webhook attempts, the stack's recent events, and at the bottom the danger zone: removing the stack, and deleting a volume kept from an earlier revision ([[backup#volumes|Volumes]]). **Logs**: the stored records of every service, merged in time order with a service column and hoster's own records about the stack, over 5 minutes to 7 days with older and newer pages, and a link to each container's live log; its source switch also shows the **access log** (one row per request to the stack's routes, filtered by service, status, path and duration; client addresses and paths are kept for 7 days) and the deployment events. **Environment**: the environment variables and the secrets, whose values are write-only. **Deployments**: the history, with each step and failure reasons; "Redeploy this one" or "Roll back to this one" is the rollback. |
 | **Certificates** | Hosts, issuer, expiry, the last ACME error and the DNS check, per host or for all at once; retry the failing ones. A host's row expands to its certificate: names, key type, validity, serial, fingerprint and chain, with **Renew now** to replace it before it is due (not within 48 hours of its issue). |
 | **Settings** | General, notifications, registries (credentials for private images), deploy webhook, reverse proxy and certificates. The instance name, [[notifications|mail notifications]] and registries are edited here; the rest shows the effective `hoster.toml`. |
 | **System** | The running and previous versions, the host (and the data directory's disk usage when it is on a different filesystem from podman's storage); check for updates, read the release notes and update; the open terminals, each with an **End** button. |
 
 There is no separate containers page: a container, its logs, its terminal and its files are on
 its stack's pages. The admin UI offers no shell on the host ([[terminal#why-there-is-no-shell-on-the-host|why]]).
+
+## Stopping, starting and restarting a service
+
+Each row of a stack overview's services card has buttons for its service: **restart** and
+**stop** while it runs, **start** while it is stopped, none before it was first deployed
+([ADR-0077](https://github.com/LHelge/hoster/blob/main/docs/adr/0077-stopped-services-in-place-restart-and-single-volume-delete.md)). While a deployment of the stack runs or is queued, all three are disabled and the card
+says they wait until it has finished; hoster refuses them meanwhile rather than queueing them.
+Once begun, an action runs to its end, even if you close the tab. There is no pause, and no
+button that stops or starts a whole stack at once: stop its services one by one.
+
+**Stop** stops the service's container and keeps it, exited. The service stays stopped until you
+press **start**: across hoster restarts, self-updates and reboots. The reconciler leaves it
+alone, and if the container is started some other way (`podman start` by hand), the reconciler's
+next pass stops it again. While it is stopped its routes answer a plain `503`, without
+`Retry-After`, since a stop has no known end.
+
+- **Its dependents stop too.** Stopping a service also stops every service that
+  [[stack-format#2-2-service|depends on]] it, directly or through another, dependents
+  first. Each of them stays stopped until you start it. The confirmation names them, the routes
+  that will answer 503, and any open [[terminal]] in them, which ends; a terminal cannot be
+  opened in a stopped service.
+- **Where it shows.** The row says who stopped the service and when. The stack shows "N stopped"
+  beside its condition, which the other services decide; only a stack whose services are all
+  stopped has the condition "stopped". The Stacks page's **stopped** filter lists every stack with a stopped service.
+- **It is not a problem.** A stopped service does not count among the dashboard's problems, and
+  the stop sends no mail. An open crash-loop or health problem of the service ends with the stop,
+  without a recovery mail. If it is still stopped 24 hours after the stop, hoster mails one
+  reminder, once ([[notifications#which-events-send-mail|notifications]]).
+
+**A deploy while a service is stopped** deploys it and keeps it stopped, whatever started the
+deploy: CI's webhook, the poller, an image update, an apply, a redeploy or a rollback. hoster
+pulls the new image and creates the new container, but does not start or check it; the other
+services deploy as always. The deployment's page lists the service as "Skipped as stopped", its
+row reads "g9 deployed while stopped, never started", and the deployment goes live, so CI stays
+green and prints a notice ([[deploying-from-ci#2-3-deploy-with-hoster-s-action|the action]]). If
+the stopped service's container cannot be created (an unset secret, a volume error), the whole
+deployment fails. A revision in which a running or new service depends on a stopped one is
+rejected, at apply and for a redeploy or rollback alike: "api depends on db, which is stopped;
+start db or apply without the edge".
+
+**Start** starts the service's current container and checks it within its `start_period`, as a
+deployment does. After a deploy while it was stopped, that is the new image, started for the
+first time, so a bad image shows only here. Start is refused while one of the service's own
+dependencies is stopped ("db is stopped; start it first"), and it never starts the dependents:
+start the services one by one, dependencies first. If the check does not pass, the page says so
+as a warning and nothing rolls back: the service runs, and the health monitor and the reconciler
+look after it. To go back to the earlier image, roll back to the earlier deployment on the
+**Deployments** tab; the service is no longer stopped, so the rollback starts and checks it like
+any other.
+
+**Restart** stops the running container and starts the same container again, then checks it.
+Its routes answer `503` with `Retry-After` in the short gap. A restart is not counted as a crash
+and resets the service's restart backoff; the services that depend on it keep running. A check
+that does not pass is a warning, as for Start, and nothing rolls back. A stopped service cannot
+be restarted ("start it instead"). Restart keeps the container, its image and its
+configuration; a new container comes only with a deploy that changes the service (a new image,
+an applied change, a secret), which for a start-first service has no gap at all.
+
+Stop, start and restart are recorded on the **Events** page (`service_stopped`,
+`service_started`, `service_restarted`, and the reminder's `service_still_stopped`), with who did
+it and, for Start and Restart, how the check went.
 
 ## Resource usage
 

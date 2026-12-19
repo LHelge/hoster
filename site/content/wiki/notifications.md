@@ -19,7 +19,7 @@ started with, so a change can take up to about five minutes to reach it.
 Before you rely on it, know what it does not do:
 
 - **Nothing is sent when hoster or the host is down.** hoster sends the mail itself, so a dead
-  VPS, a stopped service or a broken network sends nothing. You still need an external uptime
+  VPS, a stopped `hoster` service or a broken network sends nothing. You still need an external uptime
   check for that.
 - **One recipient.** Use a mailing list or a forwarding address if several people should get
   the mail.
@@ -99,9 +99,10 @@ The test counts as a delivery: its result shows as the **Last delivery** at the 
 | --- | --- |
 | **Problems** | A deployment failed or was rolled back; a service entered a crash loop; a service became unhealthy; a certificate failed; a host's DNS does not point at this server; hoster rolled itself back. |
 | **Recoveries** | A crash loop ended; a service is healthy again; a certificate was issued or renewed for a host whose problem was mailed; a stack deployed successfully after its failed deploy was mailed. |
+| **Reminder** | A service you stopped is still stopped 24 hours after its stop ([[overview#stopping-starting-and-restarting-a-service|Stopping a service]]). Once per stop and service, never repeated; starting the service first cancels it. A stop that took dependents along reminds of each of them. |
 | **Always** | hoster was updated. |
 | **Only with "Also notify on successes"** | Every successful deploy and every issued or renewed certificate. |
-| **Never** | Deploys starting, container restarts, stacks applied or removed, secrets set or deleted, terminals opened or closed, files downloaded from or uploaded to a container, hoster starting, and delivery failures. A deploy you cancelled, or one that ended because you removed its stack, is not mailed either. |
+| **Never** | Deploys starting, container restarts, stacks applied or removed, secrets set or deleted, terminals opened or closed, files downloaded from or uploaded to a container, services stopped, started or restarted, kept volumes deleted, hoster starting, and delivery failures. A deploy you cancelled, or one that ended because you removed its stack, is not mailed either. |
 
 A recovery is mailed only if its problem was. A crash loop that you never heard about (because
 it happened before notifications were on, or its mail was dropped) does not send a "recovered"
@@ -131,6 +132,11 @@ hoster sends one mail when a problem starts and one when it ends, not one per at
   never sent; the held-back events are on the Events page.
 - **Removing a stack** ends its open problems without a mail, and a **successful deploy** of a
   stack ends its crash-loop and health problems: the containers they were about are gone.
+- **Stopping a service** ends its crash-loop and health problems without a recovery mail and
+  without further reminders, and so for each service the stop took along. A problem after you
+  start it again is a new one. A stopped service is not a problem itself: only the one reminder
+  above is mailed about it. While notifications are switched off no reminder is sent, and
+  switching them on does not send the ones that fell due meanwhile.
 
 A service whose health flaps sends a problem and a recovery mail per flap, until the hourly cap
 holds it back.
