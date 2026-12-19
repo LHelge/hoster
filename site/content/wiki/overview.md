@@ -54,12 +54,12 @@ above the page on a phone. The colours follow your system's light or dark mode.
 | Page | What you see and do |
 |---|---|
 | **Dashboard** | Traffic over the range you pick (1h, 6h, 24h, 7d or 30d; 24h by default): requests, 5xx rate and p50/p95 latency, each with its change against the period before, and charts of the responses by status and of p50/p95 over time. Stack and certificate figures; warnings; every stack with its status, healthy services, requests per minute, latency, error shares and a sparkline over the range, restarts and last deploy; the certificates closest to expiry; the recent events. The page updates live. |
-| **Events** | Everything hoster has recorded in the last 30 days, newest first: deploys and their outcome, container restarts, crash loops and health changes, certificates issued, renewed or failing, and operator and system actions (stacks applied or removed, secrets set or deleted by name, terminals opened and closed with their command but never what was typed or shown, files downloaded or uploaded, services stopped, started or restarted, a service still stopped a day after its stop, kept volumes deleted, hoster started, updated or rolled back). Filter by kind, severity and stack, including stacks you have removed. Reached from the dashboard's and each stack's Recent events card. |
+| **Events** | Everything hoster has recorded in the last 30 days, newest first: deploys and their outcome, container restarts, crash loops and health changes, certificates issued, renewed or failing, and operator and system actions (stacks applied or removed, secrets set or deleted by name, terminals opened and closed with their command but never what was typed or shown, files downloaded or uploaded, services stopped, started or restarted, a service still stopped a day after its stop, kept volumes deleted, images removed or pruned from the System page, hoster started, updated or rolled back). Filter by kind, severity and stack, including stacks you have removed. Reached from the dashboard's and each stack's Recent events card. |
 | **Stacks** | Every stack as a card with its services, routes and last hour of traffic (requests per minute, p95, 5xx share and a sparkline), filterable by status, including the stacks with a stopped service. **New stack** applies a stack file, with a plan and pre-flight checks before you confirm. |
 | **Stack** | One stack under four tabs that share a header with **Redeploy** and **Re-resolve tags**. **Overview**: the last hour of traffic (requests per minute and the busiest minute, p50, p95, 5xx rate, the requests in flight now, and the responses by status), the services with their containers, generations, uptime and ports, buttons to **stop**, **start** and **restart** each ([[overview#stopping-starting-and-restarting-a-service|below]]), a **terminal** into each running container and its **files** to download or upload ([[terminal]]), routes, volumes, deploying explicit digests, applying a new revision of the stack file (with a diff), refused webhook attempts, the stack's recent events, and at the bottom the danger zone: removing the stack, and deleting a volume kept from an earlier revision ([[backup#volumes|Volumes]]). **Logs**: the stored records of every service, merged in time order with a service column and hoster's own records about the stack, over 5 minutes to 7 days with older and newer pages, and a link to each container's live log; its source switch also shows the **access log** (one row per request to the stack's routes, filtered by service, status, path and duration; client addresses and paths are kept for 7 days) and the deployment events. **Environment**: the environment variables and the secrets, whose values are write-only. **Deployments**: the history, with each step and failure reasons; "Redeploy this one" or "Roll back to this one" is the rollback. |
 | **Certificates** | Hosts, issuer, expiry, the last ACME error and the DNS check, per host or for all at once; retry the failing ones. A host's row expands to its certificate: names, key type, validity, serial, fingerprint and chain, with **Renew now** to replace it before it is due (not within 48 hours of its issue). |
 | **Settings** | General, notifications, registries (credentials for private images), deploy webhook, reverse proxy and certificates. The instance name, [[notifications|mail notifications]] and registries are edited here; the rest shows the effective `hoster.toml`. |
-| **System** | The running and previous versions, the host (and the data directory's disk usage when it is on a different filesystem from podman's storage); check for updates, read the release notes and update; the open terminals, each with an **End** button. |
+| **System** | The running and previous versions, the host (and the data directory's disk usage when it is on a different filesystem from podman's storage); check for updates, read the release notes and update; the open terminals, each with an **End** button; **Images & storage**: what podman's store holds, every image with what uses or keeps it, and removing the unused ones ([[overview#images-and-storage|below]]). |
 
 There is no separate containers page: a container, its logs, its terminal and its files are on
 its stack's pages. The admin UI offers no shell on the host ([[terminal#why-there-is-no-shell-on-the-host|why]]).
@@ -143,6 +143,67 @@ cache the kernel would reclaim first. Where the service sets `limits.cpus` or `l
 with a meter in the same colours. A container of another generation (draining or starting
 during a deploy) shows its own figures without a meter, and a service with no container shows
 `—`. The figures update every 10 seconds while the page is open.
+
+## Images and storage
+
+The System page's **Images & storage** section shows what podman's store takes up and what each
+image is there for
+([ADR-0078](https://github.com/LHelge/hoster/blob/main/docs/adr/0078-images-and-storage-on-the-system-page.md)).
+It loads after the rest of the page, since podman can take a few seconds to count a large store.
+
+- **The storage bar** shows volumes, images and logs as parts of the filesystem podman keeps its
+  storage on. If hoster's state directory (where the log store lives) is on another filesystem,
+  the logs' size is shown beside the bar instead.
+- **The image table** lists every image in podman's store, hoster's or not: its reference
+  (`<none>` for an image without one), its state, its size (and how much of it is in layers other
+  images share), when it was created, and its short digest. "Created" is when the image was
+  built, as podman reports it, not when it was pulled.
+- **Sizes** come from podman's `system df`. hoster reads them at most once a minute, and again
+  right after a removal; the section says when they were read. `—` means a size is unknown,
+  and `≥` in front of a size means it is a lower bound.
+
+**What each state means.** Every image is in exactly one of four states, checked in this order:
+
+| State | Meaning |
+|---|---|
+| **in use** | A container uses it, running or not, managed by hoster or not. The row names the stack and service, or counts the other containers. |
+| **kept** | hoster pulled it and a service keeps it: as its current image, the one being deployed, or one of its last 3 successful ones. The row names the services. |
+| **not kept** | hoster pulled it and no service keeps it any more. The daily cleanup removes it. |
+| **not hoster's** | hoster has no record of pulling it: pulled by hand on the host, pulled before hoster recorded its pulls, or a dangling `<none>` image left by a build or a re-tag. |
+
+**Why images are kept.** For each service, hoster keeps its current image and the images of its
+last 3 successful deployments, so that rolling back to one of them
+([[overview#the-admin-ui|Deployments tab]]) works without the registry
+([ADR-0041](https://github.com/LHelge/hoster/blob/main/docs/adr/0041-rollback-and-garbage-collection.md)). An image hoster
+did not record pulling, but which a service still keeps for such a rollback, shows "kept by …"
+and is protected like any other kept image.
+
+**The daily cleanup** removes, once a day, only images hoster pulled that no service keeps (the
+"not kept" ones). It never removes an image hoster did not pull: those go only when you remove or
+prune them here.
+
+**Removing images.** Images in use and kept images are never removed from here.
+
+- **remove**, on each image that is neither in use nor kept, removes that one image after a
+  confirmation that names it and its size.
+- **prune unused · N images · size**, at the top of the section, first lists every image it will
+  remove and the total it frees, and asks you to confirm. It then runs the daily cleanup's pass
+  now, and after that removes every image hoster did not pull that no container uses.
+
+Using a removed image again pulls it from its registry. **An image you pulled by hand for later
+use is lost when you prune**, since nothing uses it yet; check the list before you confirm.
+
+Neither is forced: if podman refuses because a container uses the image, the refusal is shown.
+While a deployment runs, **remove** is refused and **prune** is deferred; try again once it has
+finished. The result lists what was removed (with the bytes freed), what was not (with podman's
+reason) and what was deferred. Each removal and each prune is an event on the **Events** page,
+under the "operator & system" filter, naming who did it; they send no mail.
+
+**Volume sizes.** A stack's overview shows each volume's size on its **Volumes** card and in the
+danger zone, next to a kept volume's delete prompt too, so you see what deleting it frees
+([[backup#volumes|Deleting a kept volume]]). The sizes load after the page; `—` shows while they
+load, when podman reports no size for a volume (one without a mount point, say), and with
+JavaScript off.
 
 ## Traffic history
 

@@ -107,7 +107,9 @@ file nor the revision last deployed declares can be deleted there; for any other
 why instead. hoster never forces the delete: it refuses while a deployment of the stack runs or
 is queued, and while a container still uses the volume, naming it (a stopped service's kept
 container counts). Removing the whole stack can still delete all of its volumes at once, behind
-the stack's name.
+the stack's name. The Volumes card and the danger zone show each volume's size, so you see what deleting it
+frees; podman's whole store, images included, is on the System page
+([[overview#images-and-storage|Images and storage]]).
 
 # Restoring
 
