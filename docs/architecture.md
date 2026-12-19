@@ -25,6 +25,7 @@ The library behaviour this design depends on was checked against crate sources a
 | Resource limits, `ShmSize`, `Tmpfs`, `Init`, `OOMKilled` (ADR-0059) | podman **6.1.4** (runc 1.5.2, rootless, cgroup v2, systemd 262); delegation and crun in a throwaway Debian 13 systemd container (systemd 257, podman 5.4.2, crun 1.21); catatonit packages of Debian 13, Ubuntu 22.04/24.04 and Fedora 43; checked 2026-11-10 | live, through the compat and libpod APIs, the CLI and systemctl | See §1.8. |
 | Container stats, storage root (ADR-0066) | podman **6.1.4** (rootless, cgroup v2), compat API `/v1.44`, bollard 0.21.1, checked 2026-11-12 | live through the compat API (curl) and the podman-gated `stats_and_storage_root_on_real_podman` test; bollard's stats types in crate source | See §1.9. |
 | TTY exec, WebSocket fallback, archive transfer (ADR-0076) | podman **6.2.1** (crun 1.31, rootless, overlay), bollard 0.22.0, Pingora 0.9.1, Chromium 158; the client under the unit's sandbox via `systemd-run --user`; checked 2026-12-18 | live through bollard, the compat API (curl), throwaway proxy tests and headless Chromium | See §1.10 and `docs/spikes/terminal-exec.md`. |
+| Disk usage, `system df` (ADR-0078) | podman **6.2.1** (rootless, overlay), compat API `/v1.44` and unversioned, bollard 0.22.0 (source); podman **5.4.2** from its source (`pkg/api/handlers/compat/system.go`, `pkg/domain/infra/abi/system.go`), checked 2026-12-19 | live through the compat API (curl) and the podman-gated `disk_usage_on_real_podman` test | See §1.11. |
 
 ### 1.1 Pingora 0.9.1
 
@@ -388,6 +389,35 @@ included) through `systemd-run --user`. The spike, with commands and the cases n
   bit, `linkTarget` resolved, `isDir` of the target), 404 for a missing path and, with the
   header, for a dangling link. `/dev/null` reports `mode` 69206454 (`ModeDevice |
   ModeCharDevice | 0666`); its `GET` is not a tar. On a stopped container `HEAD` answers 500.
+
+### 1.11 Disk usage through `system df` (podman 6.2.1, 5.4.2)
+
+- **Two layouts, and bollard reads only the new one.** Compat `GET /system/df` answers either
+  the old layout `{LayersSize, Images, Containers, Volumes, BuildCache}` or Docker's API 1.52
+  one, `{ImageUsage: {Items, …}, VolumeUsage: {Items, …}, …}`, with the same entries. Podman
+  6.2.1 serves the new layout unversioned and the old one under the `/v1.44` hoster negotiates;
+  podman 5.4.2's handler has no version branch and always serves the old one. bollard 0.22's
+  `Docker::df` decodes only the new layout, so against the negotiated version every field
+  comes back `None`. hoster therefore reads `/v<negotiated>/system/df` with a raw HTTP/1.0
+  `GET` over the socket (podman then sends the body plainly, up to the end of the connection)
+  and decodes either layout itself (`SystemDf` in `src/runtime/podman.rs`).
+- **Images.** One entry per tag: the same `Id` (bare hex, no `sha256:`) repeats. `RepoTags` is
+  the bare tag (`["18"]`, `["<none>"]`) without the repository, and `RepoDigests` is always
+  `null` (5.4.2's handler sets it to `nil` too). `Size`, `SharedSize` (computed, unlike the image
+  list's `shared-size=true`, which answers 0), `Created` (Unix seconds) and `Containers` (every
+  container using it, running or not, managed or not) are reliable. The names therefore come
+  from the image list (`GET /images/json?all=true`, full `RepoTags`/`RepoDigests`, `Id` with
+  `sha256:`), matched by ID; on a live store both listed the same 355 images.
+- **Volumes.** `UsageData.Size` is computed by walking the volume's directory (libpod
+  `directory.Size`), so for local volumes it is a real byte count, `0` for an empty one; 6.2.1
+  and 5.4.2 agree. Podman never reports `-1`: on an error sizing one volume the whole `df` fails
+  (500), and a volume without a mount point (another driver, not mounted) is left out of the
+  report. hoster still reads a negative size, or a missing one, as unknown. `RefCount` is the
+  number of containers using it. `Labels`, `Driver` and `Mountpoint` come back empty, so the
+  labels come from the volume list (`GET /volumes`).
+- **Cost.** On a rootless store of 355 images (about 30 GB of layers) and 103 volumes, `df` took
+  about 0.3 s; it walks every volume, so a large volume makes it slower. Not cached by the
+  runtime (ADR-0078 §7 caches it for 60 s).
 
 ## 2. Component overview
 

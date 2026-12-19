@@ -20,9 +20,9 @@ use tokio::sync::{Semaphore, mpsc};
 use super::exec::Argv;
 use super::{
     ContainerId, ContainerInfo, ContainerRuntime, ContainerSpec, ContainerState, ContainerStats,
-    EngineInfo, ExecOutcome, ExecOutput, LeftoverTerminal, LogLine, LogOptions, NetworkSpec,
-    ObjectKind, Operation, RuntimeError, ShProbe, TerminalEnding, TerminalSession, TerminalSpec,
-    VolumeSpec,
+    DiskUsage, EngineInfo, ExecOutcome, ExecOutput, ImageId, ImageUsage, LeftoverTerminal, LogLine,
+    LogOptions, NetworkSpec, ObjectKind, Operation, RuntimeError, ShProbe, TerminalEnding,
+    TerminalSession, TerminalSpec, VolumeSpec, VolumeUsage,
 };
 use super::{Download, FileName, MountedVolume, TransferPath, Upload, Uploaded};
 use crate::stack::PinnedImage;
@@ -85,6 +85,16 @@ struct State {
     next_exec: u64,
     /// Every upload that reached a running container, in order.
     uploads: Vec<FakeUpload>,
+    /// The size and shared size of pulled images whose reference contains the pattern; the
+    /// last matching pattern applies ([`FakeRuntime::set_image_size`]).
+    image_sizes: Vec<(String, Option<u64>, Option<u64>)>,
+    /// Containers outside the fake that use pulled images whose reference contains the
+    /// pattern ([`FakeRuntime::set_image_users`]); the last matching pattern applies.
+    image_users: Vec<(String, u32)>,
+    /// Images the fake did not pull ([`FakeRuntime::add_image`]), by ID.
+    other_images: BTreeMap<ImageId, ImageUsage>,
+    /// Volume sizes by name ([`FakeRuntime::set_volume_size`]); 0 bytes unless set.
+    volume_sizes: BTreeMap<String, Option<u64>>,
 }
 
 /// One scripted exec result.
@@ -344,6 +354,40 @@ impl FakeRuntime {
     /// Every image present, by its `registry/repository@digest` reference.
     pub fn images(&self) -> Vec<String> {
         self.lock().images.iter().cloned().collect()
+    }
+
+    /// The ID [`ContainerRuntime::disk_usage`] gives the pulled image `image`: a hash of its
+    /// reference, so each pulled reference is its own image.
+    pub fn image_id(image: &PinnedImage) -> ImageId {
+        use sha2::Digest;
+        let hash = sha2::Sha256::digest(image.to_string().as_bytes());
+        ImageId::from(hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    /// Makes pulled images whose reference contains `pattern` report `size` and `shared_size`
+    /// in [`ContainerRuntime::disk_usage`] (`None`: unknown). Without it both are 0.
+    pub fn set_image_size(&self, pattern: &str, size: Option<u64>, shared_size: Option<u64>) {
+        self.lock()
+            .image_sizes
+            .push((pattern.to_owned(), size, shared_size));
+    }
+
+    /// Makes `count` containers that the fake does not hold (not hoster's, say) use pulled
+    /// images whose reference contains `pattern`, on top of the fake's own containers.
+    pub fn set_image_users(&self, pattern: &str, count: u32) {
+        self.lock().image_users.push((pattern.to_owned(), count));
+    }
+
+    /// Adds an image the fake did not pull, e.g. one pulled by hand or a dangling one, as
+    /// [`ContainerRuntime::disk_usage`] reports it (its container count as given); replaces
+    /// one with the same ID.
+    pub fn add_image(&self, image: ImageUsage) {
+        self.lock().other_images.insert(image.id.clone(), image);
+    }
+
+    /// Makes the volume `name` report `size` bytes (`None`: unknown) while it exists.
+    pub fn set_volume_size(&self, name: &str, size: Option<u64>) {
+        self.lock().volume_sizes.insert(name.to_owned(), size);
     }
 
     /// The names of the containers started so far, in order, forgetting them.
@@ -952,6 +996,71 @@ impl ContainerRuntime for FakeRuntime {
         })
     }
 
+    /// Every pulled image ([`FakeRuntime::image_id`], by its digest reference, untagged, created
+    /// at an unknown time; sizes from [`FakeRuntime::set_image_size`], users counted from the
+    /// fake's containers and [`FakeRuntime::set_image_users`]), every image from
+    /// [`FakeRuntime::add_image`], and every volume with its size.
+    async fn disk_usage(&self) -> Result<DiskUsage, RuntimeError> {
+        let mut state = self.lock();
+        state.enter(Operation::DiskUsage)?;
+        let mut images = state.other_images.clone();
+        for reference in &state.images {
+            let image: PinnedImage = reference.parse().expect("pulled by a pinned reference");
+            let (size, shared_size) = state
+                .image_sizes
+                .iter()
+                .rev()
+                .find(|(pattern, ..)| reference.contains(pattern.as_str()))
+                .map_or((Some(0), Some(0)), |(_, size, shared)| (*size, *shared));
+            let own = state
+                .containers
+                .values()
+                .filter(|c| c.spec.image.to_string() == *reference)
+                .count();
+            let others = state
+                .image_users
+                .iter()
+                .rev()
+                .find(|(pattern, _)| reference.contains(pattern.as_str()))
+                .map_or(0, |(_, count)| *count);
+            let id = Self::image_id(&image);
+            images.insert(
+                id.clone(),
+                ImageUsage {
+                    id,
+                    repo_tags: Vec::new(),
+                    repo_digests: vec![format!(
+                        "{}/{}@{}",
+                        image.registry(),
+                        image.repository(),
+                        image.digest()
+                    )],
+                    size,
+                    shared_size,
+                    created: None,
+                    containers: Some(u32::try_from(own).unwrap_or(u32::MAX) + others),
+                },
+            );
+        }
+        let volumes = state
+            .volumes
+            .values()
+            .map(|volume| VolumeUsage {
+                name: volume.name.clone(),
+                labels: volume.labels.clone(),
+                size: state
+                    .volume_sizes
+                    .get(&volume.name)
+                    .copied()
+                    .unwrap_or(Some(0)),
+            })
+            .collect();
+        Ok(DiskUsage {
+            images: images.into_values().collect(),
+            volumes,
+        })
+    }
+
     async fn list_managed(&self) -> Result<Vec<ContainerInfo>, RuntimeError> {
         let mut state = self.lock();
         state.enter(Operation::ListManaged)?;
@@ -1141,6 +1250,71 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn disk_usage_lists_pulled_and_added_images_and_volumes() {
+        let runtime = ready().await;
+        runtime.create_container(&spec("a")).await.unwrap();
+        runtime.set_image_size("ghcr.io/me/notes", Some(5_000), Some(1_000));
+        runtime.set_image_users("notes", 2);
+        let stray = ImageUsage {
+            id: ImageId::from("sha256:0000aaaa"),
+            repo_tags: vec!["docker.io/library/alpine:3.20".into()],
+            repo_digests: Vec::new(),
+            size: None,
+            shared_size: None,
+            created: Some(SystemTime::UNIX_EPOCH),
+            containers: Some(0),
+        };
+        runtime.add_image(stray.clone());
+        let volume = VolumeSpec {
+            name: "hoster-notes-data".into(),
+            labels: Labels::from([(label::STACK.into(), "notes".into())]),
+        };
+        runtime.ensure_volume(&volume).await.unwrap();
+        let empty = VolumeSpec {
+            name: "empty".into(),
+            labels: Labels::new(),
+        };
+        runtime.ensure_volume(&empty).await.unwrap();
+        runtime.set_volume_size("hoster-notes-data", None);
+
+        let usage = runtime.disk_usage().await.unwrap();
+        let pulled = ImageUsage {
+            id: FakeRuntime::image_id(&image()),
+            repo_tags: Vec::new(),
+            repo_digests: vec![image().to_string()],
+            size: Some(5_000),
+            shared_size: Some(1_000),
+            created: None,
+            containers: Some(3),
+        };
+        assert_eq!(usage.images, vec![stray, pulled]);
+        assert_eq!(
+            usage.volumes,
+            vec![
+                VolumeUsage {
+                    name: "empty".into(),
+                    labels: Labels::new(),
+                    size: Some(0),
+                },
+                VolumeUsage {
+                    name: "hoster-notes-data".into(),
+                    labels: volume.labels.clone(),
+                    size: None,
+                },
+            ]
+        );
+
+        runtime.fail_next(
+            Operation::DiskUsage,
+            RuntimeError::Api {
+                operation: Operation::DiskUsage,
+                message: "boom".into(),
+            },
+        );
+        assert!(runtime.disk_usage().await.is_err());
     }
 
     #[tokio::test]

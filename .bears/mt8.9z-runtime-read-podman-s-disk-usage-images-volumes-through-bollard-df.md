@@ -1,12 +1,13 @@
 ---
 id: mt8.9z
 title: "Runtime: read podman's disk usage (images, volumes) through bollard df"
-status: open
+status: done
 priority: P3
 created: "2026-12-19T10:14:38.127854755Z"
-updated: "2026-12-19T10:14:38.127854755Z"
+updated: "2026-12-19T10:43:43.077895901Z"
 tags:
   - runtime
+attempts: 1
 ---
 
 ## Summary
@@ -20,11 +21,11 @@ Return a typed snapshot (e.g. `DiskUsage { images: Vec<ImageUsage>, volumes: Vec
 `df` can take seconds on a large store; this call does no caching (the inventory task caches it).
 
 ## Acceptance Criteria
-- [ ] `ContainerRuntime` gains the call, documented like the others (what fails how)
-- [ ] Podman implementation, with sizes as bytes and unknown sizes kept as unknown
-- [ ] Fake implementation and setters for the tests of the following tasks
-- [ ] Live podman test (gated like the existing ones) that pulls an image, creates a volume and finds both with a size
-- [ ] Check what podman 5.4 (the minimum, ADR-0057) returns for volume sizes and note it in docs/architecture.md §1
+- [x] `ContainerRuntime` gains the call, documented like the others (what fails how)
+- [x] Podman implementation, with sizes as bytes and unknown sizes kept as unknown
+- [x] Fake implementation and setters for the tests of the following tasks
+- [x] Live podman test (gated like the existing ones) that pulls an image, creates a volume and finds both with a size
+- [x] Check what podman 5.4 (the minimum, ADR-0057) returns for volume sizes and note it in docs/architecture.md §1
 
 ## References
 - ADR-0002 (bollard), ADR-0066 (storage root via `DockerRootDir`)

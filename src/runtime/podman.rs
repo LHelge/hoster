@@ -1,7 +1,7 @@
 //! [`PodmanRuntime`]: the rootless podman socket through bollard's Docker-compatible client
 //! (ADR-0002, docs/architecture.md §1.3).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -24,13 +24,15 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
-    ListContainersOptionsBuilder, ListNetworksOptionsBuilder, LogsOptions, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder, RemoveVolumeOptions,
-    StatsOptionsBuilder, StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    ListContainersOptionsBuilder, ListImagesOptionsBuilder, ListNetworksOptionsBuilder,
+    ListVolumesOptions, LogsOptions, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    RemoveImageOptionsBuilder, RemoveVolumeOptions, StatsOptionsBuilder,
+    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use bollard::{API_DEFAULT_VERSION, Docker, body_full};
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
+use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,9 +43,9 @@ use super::exec::{Argv, ExecProcess, OutputTail};
 use super::files::{Layout, PathStat, StatPath, UploadFailure};
 use super::{
     ContainerId, ContainerInfo, ContainerRuntime, ContainerSpec, ContainerState, ContainerStats,
-    EngineInfo, ExecGuard, ExecOutcome, ExecOutput, LogLine, LogOptions, LogStream, NetworkSpec,
-    ObjectKind, Operation, PortBinding, PublishedPort, RunningExec, RuntimeError, VolumeSpec,
-    label,
+    DiskUsage, EngineInfo, ExecGuard, ExecOutcome, ExecOutput, ImageId, ImageUsage, Labels,
+    LogLine, LogOptions, LogStream, NetworkSpec, ObjectKind, Operation, PortBinding, PublishedPort,
+    RunningExec, RuntimeError, VolumeSpec, VolumeUsage, label,
 };
 use super::{Download, FileName, MountedVolume, TransferPath, Upload, Uploaded};
 use super::{LeftoverTerminal, ShProbe, TerminalEnding, TerminalSession, TerminalSpec};
@@ -807,6 +809,163 @@ impl PodmanRuntime {
             .map(|(_, value)| value.trim());
         PathStat::from_response(path, status, header).map_err(failed)
     }
+
+    /// `GET <path>` under the negotiated compat API version, a raw HTTP/1.0 call over the
+    /// podman socket next to bollard, for a route whose answer bollard cannot decode
+    /// ([`SystemDf`]). HTTP/1.0 makes podman send the body plainly, up to the end of the
+    /// connection. Bounded by the socket timeout; a status other than 2xx fails with podman's
+    /// answer.
+    async fn raw_get(&self, path: &str, operation: Operation) -> Result<Vec<u8>, RuntimeError> {
+        let failed = |message: String| RuntimeError::Api { operation, message };
+        let request = format!(
+            "GET /v{}{path} HTTP/1.0\r\nHost: d\r\n\r\n",
+            self.docker.client_version()
+        );
+        let exchange = async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            std::io::Result::Ok(response)
+        };
+        let timeout = Duration::from_secs(Self::TIMEOUT_SECS);
+        let response = match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => return Err(failed(format!("GET {path}: {err}"))),
+            Err(_) => return Err(failed(format!("GET {path}: podman did not answer in time"))),
+        };
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| failed(format!("GET {path}: podman's answer is not HTTP")))?;
+        let (head, body) = (&response[..split], response[split + 4..].to_vec());
+        let status = String::from_utf8_lossy(head)
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| failed(format!("GET {path}: podman's answer is not HTTP")))?;
+        if !(200..300).contains(&status) {
+            let body = String::from_utf8_lossy(&body);
+            return Err(failed(format!(
+                "GET {path}: HTTP {status}: {}",
+                body.trim()
+            )));
+        }
+        Ok(body)
+    }
+}
+
+/// podman's compat `system df` report, the parts hoster reads. Podman answers in the layout of
+/// the API version asked for: before 1.52 (every version podman 5.4 serves, and the 1.44 that
+/// 6.x negotiates) `Images` and `Volumes`; from 1.52 `ImageUsage.Items` and
+/// `VolumeUsage.Items` with the same entries. bollard 0.22's `df` decodes only the newer
+/// layout, so this reads either (architecture §1.11).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SystemDf {
+    images: Option<Vec<DfImage>>,
+    volumes: Option<Vec<DfVolume>>,
+    image_usage: Option<DfItems<DfImage>>,
+    volume_usage: Option<DfItems<DfVolume>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DfItems<T> {
+    items: Option<Vec<T>>,
+}
+
+/// One image entry; podman repeats an image once per tag.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DfImage {
+    id: String,
+    size: Option<i64>,
+    shared_size: Option<i64>,
+    /// Seconds since the epoch.
+    created: Option<i64>,
+    containers: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DfVolume {
+    name: String,
+    labels: Option<HashMap<String, String>>,
+    usage_data: Option<DfVolumeData>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DfVolumeData {
+    size: Option<i64>,
+}
+
+/// What the image and volume lists say that `system df` does not: each image's repo tags and
+/// repo digests, by ID, and each volume's labels, by name.
+#[derive(Debug, Default)]
+struct Listed {
+    images: HashMap<ImageId, (Vec<String>, Vec<String>)>,
+    volumes: HashMap<String, Labels>,
+}
+
+impl SystemDf {
+    /// The report as hoster's [`DiskUsage`], each image once, with the names and labels in
+    /// `listed` (an object missing there, e.g. created between the reads, keeps df's labels and
+    /// has no names). A negative figure is podman's "unknown" and becomes `None`.
+    fn into_usage(self, listed: &Listed) -> DiskUsage {
+        let figure = |value: Option<i64>| value.and_then(|v| u64::try_from(v).ok());
+        let images = self
+            .images
+            .into_iter()
+            .flatten()
+            .chain(self.image_usage.and_then(|u| u.items).into_iter().flatten())
+            .map(|image| {
+                let id = ImageId::from(image.id);
+                let (repo_tags, repo_digests) = listed.images.get(&id).cloned().unwrap_or_default();
+                let usage = ImageUsage {
+                    repo_tags,
+                    repo_digests,
+                    size: figure(image.size),
+                    shared_size: figure(image.shared_size),
+                    created: figure(image.created)
+                        .filter(|&seconds| seconds > 0)
+                        .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)),
+                    containers: figure(image.containers).and_then(|n| u32::try_from(n).ok()),
+                    id: id.clone(),
+                };
+                (id, usage)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let volumes = self
+            .volumes
+            .into_iter()
+            .flatten()
+            .chain(
+                self.volume_usage
+                    .and_then(|u| u.items)
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|volume| {
+                let labels = match listed.volumes.get(&volume.name) {
+                    Some(labels) => labels.clone(),
+                    None => volume.labels.unwrap_or_default().into_iter().collect(),
+                };
+                let usage = VolumeUsage {
+                    labels,
+                    size: figure(volume.usage_data.and_then(|data| data.size)),
+                    name: volume.name.clone(),
+                };
+                (volume.name, usage)
+            })
+            .collect::<BTreeMap<_, _>>();
+        DiskUsage {
+            images: images.into_values().collect(),
+            volumes: volumes.into_values().collect(),
+        }
+    }
 }
 
 impl ContainerRuntime for PodmanRuntime {
@@ -1171,6 +1330,58 @@ impl ContainerRuntime for PodmanRuntime {
             cgroup_driver: info.cgroup_driver.map(|d| d.to_string()).and_then(named),
             storage_root: info.docker_root_dir.and_then(named).map(PathBuf::from),
         })
+    }
+
+    /// compat `GET /system/df` for the sizes, and the image and volume lists for the images'
+    /// names and the volumes' labels, all read at the same time. df alone names an image by
+    /// its bare tag (`18`, without the repository) once per tag, never gives its digests, and
+    /// leaves every volume's labels empty (architecture §1.11).
+    async fn disk_usage(&self) -> Result<DiskUsage, RuntimeError> {
+        let failed = |message: String| RuntimeError::Api {
+            operation: Operation::DiskUsage,
+            message,
+        };
+        let report = async {
+            let body = self.raw_get("/system/df", Operation::DiskUsage).await?;
+            serde_json::from_slice::<SystemDf>(&body)
+                .map_err(|err| failed(format!("cannot read podman's disk usage report: {err}")))
+        };
+        let images = async {
+            let options = ListImagesOptionsBuilder::new().all(true).build();
+            self.docker
+                .list_images(Some(options))
+                .await
+                .map_err(|err| failed(format!("cannot list images: {err}")))
+        };
+        let volumes = async {
+            self.docker
+                .list_volumes(None::<ListVolumesOptions>)
+                .await
+                .map_err(|err| failed(format!("cannot list volumes: {err}")))
+        };
+        let (report, images, volumes) = tokio::try_join!(report, images, volumes)?;
+        let named = |names: Vec<String>| {
+            names
+                .into_iter()
+                .filter(|name| !name.contains("<none>"))
+                .collect::<Vec<_>>()
+        };
+        let listed = Listed {
+            images: images
+                .into_iter()
+                .map(|image| {
+                    let names = (named(image.repo_tags), named(image.repo_digests));
+                    (ImageId::from(image.id), names)
+                })
+                .collect(),
+            volumes: volumes
+                .volumes
+                .into_iter()
+                .flatten()
+                .map(|volume| (volume.name, volume.labels.into_iter().collect()))
+                .collect(),
+        };
+        Ok(report.into_usage(&listed))
     }
 
     /// Creates an exec session through the compat API, starts it attached and collects its
@@ -2912,6 +3123,94 @@ mod tests {
         assert_eq!(ContainerStats::reported(no_memory), None);
     }
 
+    /// Both layouts podman answers `system df` in (architecture §1.11), trimmed from real
+    /// answers of podman 6.2.1: the image named once per tag, by its bare tag and without
+    /// digests, a size podman does not know as `-1`.
+    #[test]
+    fn disk_usage_reads_both_df_layouts_and_keeps_unknown_sizes_unknown() {
+        let images = r#"[
+            {"Containers":2,"Created":1787618476,"Id":"a663","Labels":{},"ParentId":"",
+             "RepoDigests":null,"RepoTags":["18"],"SharedSize":81070080,"Size":463764499},
+            {"Containers":2,"Created":1787618476,"Id":"a663","Labels":{},"ParentId":"",
+             "RepoDigests":null,"RepoTags":["latest"],"SharedSize":81070080,"Size":463764499},
+            {"Containers":-1,"Created":0,"Id":"160e","Labels":null,"ParentId":"",
+             "RepoDigests":null,"RepoTags":["<none>"],"SharedSize":-1,"Size":155799506}
+        ]"#;
+        let volumes = r#"[
+            {"Driver":"","Labels":{"hoster.stack":"notes"},"Mountpoint":"","Name":"hoster-notes-data",
+             "Options":null,"Scope":"local","UsageData":{"RefCount":1,"Size":68301619}},
+            {"Driver":"","Labels":{"made":"by hand"},"Mountpoint":"","Name":"elsewhere","Options":null,
+             "Scope":"local","UsageData":{"RefCount":0,"Size":-1}},
+            {"Name":"bare"}
+        ]"#;
+        let old = format!(
+            r#"{{"LayersSize":1,"Images":{images},"Containers":[],"Volumes":{volumes},"BuildCache":[]}}"#
+        );
+        let new = format!(
+            r#"{{"ImageUsage":{{"Items":{images},"TotalSize":1}},"VolumeUsage":{{"Items":{volumes}}},
+                "ContainerUsage":{{"Items":[]}},"BuildCacheUsage":{{"Items":null}}}}"#
+        );
+        let listed = Listed {
+            images: HashMap::from([(
+                ImageId::from("sha256:a663"),
+                (
+                    vec!["docker.io/library/postgres:18".to_owned()],
+                    vec!["docker.io/library/postgres@sha256:4ef4".to_owned()],
+                ),
+            )]),
+            // df's own labels are empty; the volume list's count.
+            volumes: HashMap::from([(
+                "hoster-notes-data".to_owned(),
+                Labels::from([("hoster.managed".into(), "true".into())]),
+            )]),
+        };
+        let expected = DiskUsage {
+            images: vec![
+                ImageUsage {
+                    id: ImageId::from("160e"),
+                    repo_tags: vec![],
+                    repo_digests: vec![],
+                    size: Some(155_799_506),
+                    shared_size: None,
+                    created: None,
+                    containers: None,
+                },
+                ImageUsage {
+                    id: ImageId::from("a663"),
+                    repo_tags: vec!["docker.io/library/postgres:18".into()],
+                    repo_digests: vec!["docker.io/library/postgres@sha256:4ef4".into()],
+                    size: Some(463_764_499),
+                    shared_size: Some(81_070_080),
+                    created: Some(UNIX_EPOCH + Duration::from_secs(1_787_618_476)),
+                    containers: Some(2),
+                },
+            ],
+            volumes: vec![
+                VolumeUsage {
+                    name: "bare".into(),
+                    labels: Labels::new(),
+                    size: None,
+                },
+                VolumeUsage {
+                    name: "elsewhere".into(),
+                    labels: Labels::from([("made".into(), "by hand".into())]),
+                    size: None,
+                },
+                VolumeUsage {
+                    name: "hoster-notes-data".into(),
+                    labels: Labels::from([("hoster.managed".into(), "true".into())]),
+                    size: Some(68_301_619),
+                },
+            ],
+        };
+        for body in [old, new] {
+            let report: SystemDf = serde_json::from_str(&body).unwrap();
+            assert_eq!(report.into_usage(&listed), expected, "{body}");
+        }
+        let empty: SystemDf = serde_json::from_str(r#"{"Images":null,"Volumes":null}"#).unwrap();
+        assert_eq!(empty.into_usage(&Listed::default()), DiskUsage::default());
+    }
+
     #[test]
     fn stats_of_a_stopped_or_missing_container_are_typed() {
         let server = |status_code, message: &str| BollardError::DockerResponseServerError {
@@ -3107,6 +3406,13 @@ mod tests {
             .build();
         for network in runtime.docker.list_networks(Some(options)).await.unwrap() {
             let _ = runtime.docker.remove_network(&network.name.unwrap()).await;
+        }
+        let options = bollard::query_parameters::ListVolumesOptionsBuilder::new()
+            .filters(&filter)
+            .build();
+        let volumes = runtime.docker.list_volumes(Some(options)).await.unwrap();
+        for volume in volumes.volumes.unwrap_or_default() {
+            let _ = runtime.remove_volume(&volume.name).await;
         }
         // Only images a test committed carry a test stack's label.
         let options = bollard::query_parameters::ListImagesOptionsBuilder::new()
@@ -3834,6 +4140,59 @@ mod tests {
             assert_eq!(ContainerStats::reported(body), None);
             runtime.remove(&id).await.unwrap();
             assert_eq!(runtime.stats(&id).await.unwrap(), None, "removed");
+        })
+        .await;
+    }
+
+    /// The disk usage report finds a pulled image by its digest, with a size and the container
+    /// using it, and a stack volume with its labels and the bytes written into it.
+    #[tokio::test]
+    async fn disk_usage_on_real_podman() {
+        with_stack(|runtime, stack| async move {
+            runtime
+                .ensure_network(&NetworkSpec::for_stack(&stack))
+                .await
+                .unwrap();
+            let image = run_image();
+            runtime.pull_image(&image).await.expect("pull busybox");
+            let mount = VolumeMount::named(&stack, "data", "/data").unwrap();
+            runtime.ensure_volume(mount.spec()).await.unwrap();
+            let mut spec = spec_for(stack.as_ref(), "sleeper");
+            spec.command = Some(argv(&["sleep", "600"]));
+            spec.stop_timeout = Duration::from_secs(1);
+            spec.volumes.push(mount.clone());
+            let id = runtime.create_container(&spec).await.unwrap();
+            runtime.start(&id).await.unwrap();
+            let (code, output) = sh(
+                &runtime,
+                &id,
+                "head -c 300000 /dev/urandom > /data/blob && sync",
+            )
+            .await;
+            assert_eq!(code, 0, "{output}");
+
+            let usage = runtime.disk_usage().await.unwrap();
+            let digest = format!("@{}", image.digest());
+            let found = usage
+                .images
+                .iter()
+                .find(|i| i.repo_digests.iter().any(|d| d.ends_with(&digest)))
+                .unwrap_or_else(|| panic!("busybox by {digest} in {:#?}", usage.images));
+            assert!(found.size.is_some_and(|size| size > 0), "{found:?}");
+            assert!(found.shared_size.is_some(), "{found:?}");
+            assert!(found.containers.is_some_and(|n| n >= 1), "{found:?}");
+            assert!(found.created.is_some(), "{found:?}");
+            assert!(!found.id.as_ref().starts_with("sha256:"), "{found:?}");
+            let volume = usage
+                .volumes
+                .iter()
+                .find(|v| v.name == mount.volume())
+                .unwrap_or_else(|| panic!("{} in {:#?}", mount.volume(), usage.volumes));
+            assert_eq!(volume.labels, mount.spec().labels);
+            assert!(
+                volume.size.is_some_and(|size| size >= 300_000),
+                "{volume:?}"
+            );
         })
         .await;
     }
