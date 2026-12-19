@@ -150,13 +150,18 @@ jobs:
 
       # ADR-0017 end to end: hoster's orchestrator and proxy in-process against real podman,
       # deploying under continuous load (src/e2e_tests.rs). ADR-0057: config files written into
-      # real containers, as root and as another user (src/runtime/podman.rs).
-      - name: End-to-end deploy under load, and config files
+      # real containers, as root and as another user (src/runtime/podman.rs). ADR-0041 and
+      # ADR-0078: an image in use is refused, removal by ID takes every tag, and podman's disk
+      # usage report is read as hoster expects.
+      - name: End-to-end deploy under load, config files, and images
         env:
           TEST_HOSTER_PODMAN: "1"
         run: >-
           cargo nextest run --profile ci --locked --no-capture
           e2e_tests config_files_reach_the_container a_refused_config_file_leaves_no_container
+          removing_an_image_by_id_on_real_podman
+          removing_an_image_a_container_uses_is_in_use_on_real_podman
+          disk_usage_on_real_podman
 
   systemd:
     name: systemd unit and sysctl drop-in
