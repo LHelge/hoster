@@ -68,6 +68,7 @@ mod reconcile;
 mod routes;
 mod stack_secrets;
 mod updates;
+mod volumes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -137,6 +138,7 @@ use reconcile::Reconciler;
 pub use reconcile::{RestartPolicy, RestartStats};
 use routes::Routes;
 pub use stack_secrets::{SecretChange, StackSecret};
+pub use volumes::{InForce, StackVolume, VolumeDeletion, VolumeStanding};
 
 /// The registry lookups the orchestrator needs: a third-party image's tag resolved to the
 /// digest the registry serves for it (ADR-0025), and whether a webhook's digest is in its
@@ -289,6 +291,44 @@ pub enum OrchestratorError {
     },
     #[error("deleting the volumes of stack {stack} needs the stack's name typed as confirmation")]
     VolumeConfirmation { stack: String },
+    /// Deleting one kept volume was refused: its podman name was not typed (ADR-0077 §7).
+    #[error("deleting volume {volume} needs its name typed as confirmation")]
+    VolumeNameConfirmation { volume: String },
+    /// No revision of the stack declares the volume: it is not the stack's to delete.
+    #[error("no revision of stack {stack} declares a volume {volume}")]
+    UnknownVolume { stack: String, volume: String },
+    /// The volume is declared by a revision in force, so it is not deleted on its own
+    /// (ADR-0077 §7).
+    #[error("volume {volume} is declared by {revision}; deploy a revision without it first")]
+    VolumeInForce { volume: String, revision: InForce },
+    /// podman does not have the volume labelled for the stack (ADR-0063): it is another
+    /// stack's, or hoster did not label it.
+    #[error(
+        "volume {volume} is not labelled for stack {stack} ({}), so hoster does not delete it",
+        .owner.as_ref().map_or_else(
+            || "hoster did not label it".to_owned(),
+            |owner| format!("it belongs to stack {owner}")
+        )
+    )]
+    ForeignVolume {
+        stack: String,
+        volume: String,
+        owner: Option<String>,
+    },
+    /// The volume was not deleted: a container, running or not, mounts it, and hoster never
+    /// forces a delete (ADR-0077 §7). `containers` are their names, as far as podman said.
+    #[error(
+        "volume {volume} is in use by {}; it is not deleted while a container mounts it",
+        if .containers.is_empty() {
+            "a container".to_owned()
+        } else {
+            format!("container {}", .containers.join(", "))
+        }
+    )]
+    VolumeInUse {
+        volume: String,
+        containers: Vec<String>,
+    },
     #[error(
         "no {} update of {} is on offer any more: the stack changed since the last check, or the \
          update was applied",
@@ -568,6 +608,18 @@ impl<R: ContainerRuntime> Acting<'_, R> {
     pub async fn remove(&self, request: RemoveStack) -> Result<RemoveOutcome> {
         self.orchestrator
             .remove_by(request, Some(self.operator))
+            .await
+    }
+
+    /// See [`Orchestrator::delete_volume`].
+    pub async fn delete_volume(
+        &self,
+        stack: &str,
+        volume: &str,
+        confirmation: &str,
+    ) -> Result<VolumeDeletion> {
+        self.orchestrator
+            .delete_volume_by(stack, volume, confirmation, Some(self.operator))
             .await
     }
 
@@ -2744,5 +2796,7 @@ mod stopped_deploy_tests;
 mod tests;
 #[cfg(test)]
 mod updates_tests;
+#[cfg(test)]
+mod volumes_tests;
 #[cfg(test)]
 mod zero_downtime_tests;

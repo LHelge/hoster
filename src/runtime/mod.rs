@@ -163,10 +163,20 @@ pub trait ContainerRuntime: Send + Sync + 'static {
     /// Removes a container, killing it first if it is still running.
     fn remove(&self, id: &ContainerId) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
-    /// Removes a named volume and its data. Fails with [`RuntimeError::NotFound`] when there is
-    /// no such volume and [`RuntimeError::InUse`] while a container mounts it. Only stack removal
-    /// with an explicit confirmation calls this (ADR-0030).
+    /// Removes a named volume and its data. Not forced: fails with [`RuntimeError::NotFound`]
+    /// when there is no such volume and [`RuntimeError::InUse`], naming the containers, while a
+    /// container (running or not) mounts it. Only an operator's explicit confirmation leads
+    /// here: removing a stack with its volumes or deleting a removed stack's kept volumes
+    /// (ADR-0030), and deleting one kept volume of a live stack (ADR-0077 §7).
     fn remove_volume(&self, name: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// The named volume `name` with its labels, or [`RuntimeError::NotFound`] when there is no
+    /// such volume. Read before deleting one kept volume, which must be labelled for its stack
+    /// (ADR-0063, ADR-0077 §7).
+    fn inspect_volume(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<VolumeSpec, RuntimeError>> + Send;
 
     /// The current state of one container.
     fn inspect(
@@ -683,6 +693,16 @@ impl VolumeSpec {
         }
     }
 
+    /// Whether this existing volume is labelled for `stack`, or else whose it is (`None`: hoster
+    /// did not label it). Only a volume labelled for its stack is deleted on its own (ADR-0063,
+    /// ADR-0077 §7).
+    pub fn labelled_for(&self, stack: &str) -> Result<(), Option<String>> {
+        match self.labels.get(label::STACK) {
+            Some(owner) if owner == stack => Ok(()),
+            owner => Err(owner.cloned()),
+        }
+    }
+
     /// Whether an existing volume of this name, with `labels`, may be used. One that hoster
     /// labelled for another stack may not: `hoster-<stack>-<volume>` is ambiguous when names
     /// contain `-` (stack `a-b`, volume `c` and stack `a`, volume `b-c`), and one stack must
@@ -949,6 +969,7 @@ pub enum Operation {
     Stop,
     Remove,
     RemoveVolume,
+    InspectVolume,
     Inspect,
     ListManaged,
     Logs,
@@ -978,6 +999,7 @@ impl fmt::Display for Operation {
             Self::Stop => "stop container",
             Self::Remove => "remove container",
             Self::RemoveVolume => "remove volume",
+            Self::InspectVolume => "inspect volume",
             Self::Inspect => "inspect container",
             Self::ListManaged => "list containers",
             Self::Logs => "read logs",
@@ -1035,8 +1057,15 @@ pub enum RuntimeError {
     NotFound { kind: ObjectKind, name: String },
     #[error("{kind} {name} already exists")]
     Conflict { kind: ObjectKind, name: String },
+    /// Not forced: a container (running or not) still uses the object. `users` are the
+    /// containers podman names in its refusal, by id, as it gives them; empty when it names none
+    /// (it does for a volume).
     #[error("{kind} {name} is in use")]
-    InUse { kind: ObjectKind, name: String },
+    InUse {
+        kind: ObjectKind,
+        name: String,
+        users: Vec<String>,
+    },
     /// A container that must be running is stopping or stopped (podman's "container state
     /// improper"). Compat inspect may still say `running` while it stops.
     #[error("container {name} is stopping or stopped")]

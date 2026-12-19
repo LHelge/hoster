@@ -9,7 +9,9 @@ use http_body_util::BodyExt as _;
 
 use super::*;
 use crate::health::HealthStats;
-use crate::orchestrator::{PinChange, RestartStats, ServiceState, ServiceStatus, Wave};
+use crate::orchestrator::{
+    InForce, PinChange, RestartStats, ServiceState, ServiceStatus, VolumeStanding, Wave,
+};
 use crate::runtime::VolumeMount;
 use crate::stack::Stack;
 use crate::store::{ContentHash, RevisionId, StackRevision};
@@ -123,6 +125,8 @@ pub enum Call {
     DeleteSecret(String, String),
     Cancel(String, DeploymentId),
     Rollback(String, DeploymentId),
+    /// A kept volume deleted: the stack and the volume's podman name.
+    DeleteVolume(String, String),
 }
 
 /// The value the secret fakes hold; it must never appear in a page.
@@ -172,8 +176,17 @@ pub struct FakeStacks {
     pub rejections: Mutex<Vec<WebhookRejection>>,
     /// The `ui_events` the deployment streams follow.
     pub events: broadcast::Sender<UiEvent>,
-    /// Volumes only earlier revisions declared, by podman name (`hoster-<stack>-<volume>`).
+    /// Volumes only earlier revisions declared, by podman name (`hoster-<stack>-<volume>`);
+    /// kept, unless `volume_standings` says otherwise. Deleting one takes it off.
     pub earlier_volumes: Mutex<Vec<String>>,
+    /// How an earlier volume stands when it is not simply kept, by podman name.
+    pub volume_standings: Mutex<BTreeMap<String, VolumeStanding>>,
+    /// The containers that mount the kept volumes: a delete is refused as in use while set.
+    pub volume_users: Mutex<Vec<String>>,
+    /// Whether a volume delete is refused as a deployment is active.
+    pub volumes_busy: Mutex<bool>,
+    /// What a volume delete that is not refused answers.
+    pub volume_deletion: Mutex<VolumeDeletion>,
     /// Who did each operator action (apply, re-resolve, remove, secrets), in order.
     pub operators: Mutex<Vec<Operator>>,
     /// The event log, in any order.
@@ -199,6 +212,10 @@ impl Default for FakeStacks {
             rejections: Mutex::new(Vec::new()),
             events: broadcast::channel(16).0,
             earlier_volumes: Mutex::new(Vec::new()),
+            volume_standings: Mutex::new(BTreeMap::new()),
+            volume_users: Mutex::new(Vec::new()),
+            volumes_busy: Mutex::new(false),
+            volume_deletion: Mutex::new(VolumeDeletion::Deleted),
             operators: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             check: Mutex::new(CheckReport::default()),
@@ -564,24 +581,96 @@ impl StackControl for FakeStacks {
             .find(|d| d.state.is_redeployable()))
     }
 
-    async fn volumes(&self, stack: &str) -> Result<BTreeSet<String>, OrchestratorError> {
+    async fn stack_volumes(&self, stack: &str) -> Result<Vec<StackVolume>, OrchestratorError> {
         let status = self
             .current(stack)
             .ok_or_else(|| OrchestratorError::UnknownStack(stack.into()))?;
         let prefix = format!("hoster-{stack}-");
-        let mut volumes: BTreeSet<String> = self
+        let standings = self.volume_standings.lock().unwrap().clone();
+        let mut volumes: BTreeMap<String, VolumeStanding> = self
             .earlier_volumes
             .lock()
             .unwrap()
             .iter()
             .filter(|volume| volume.starts_with(&prefix))
-            .cloned()
+            .map(|volume| {
+                let standing = standings
+                    .get(volume)
+                    .cloned()
+                    .unwrap_or(VolumeStanding::Kept);
+                (volume.clone(), standing)
+            })
             .collect();
         if let Ok(definition) = status.revision.toml.parse::<Stack>() {
-            volumes
-                .extend(VolumeMount::of(&definition).map(|(_, mount)| mount.volume().to_owned()));
+            let active = VolumeStanding::InForce(InForce::Active(status.revision.revision));
+            for (_, mount) in VolumeMount::of(&definition) {
+                volumes.insert(mount.volume().to_owned(), active.clone());
+            }
         }
-        Ok(volumes)
+        Ok(volumes
+            .into_iter()
+            .map(|(name, standing)| StackVolume { name, standing })
+            .collect())
+    }
+
+    /// Refuses as the orchestrator does, by the volume's standing.
+    async fn delete_volume(
+        &self,
+        stack: &str,
+        volume: &str,
+        confirmation: &str,
+        by: &Operator,
+    ) -> Result<VolumeDeletion, OrchestratorError> {
+        if confirmation != volume {
+            return Err(OrchestratorError::VolumeNameConfirmation {
+                volume: volume.into(),
+            });
+        }
+        let standing = self
+            .stack_volumes(stack)
+            .await?
+            .into_iter()
+            .find(|v| v.name == volume)
+            .map(|v| v.standing)
+            .ok_or_else(|| OrchestratorError::UnknownVolume {
+                stack: stack.into(),
+                volume: volume.into(),
+            })?;
+        match standing {
+            VolumeStanding::Kept => {}
+            VolumeStanding::InForce(revision) => {
+                return Err(OrchestratorError::VolumeInForce {
+                    volume: volume.into(),
+                    revision,
+                });
+            }
+            VolumeStanding::NotLabelled { owner } => {
+                return Err(OrchestratorError::ForeignVolume {
+                    stack: stack.into(),
+                    volume: volume.into(),
+                    owner,
+                });
+            }
+            VolumeStanding::Unknown { revision } => {
+                return Err(OrchestratorError::Unsupported(format!(
+                    "revision {revision} no longer parses"
+                )));
+            }
+        }
+        if *self.volumes_busy.lock().unwrap() {
+            return Err(OrchestratorError::StackBusy(stack.into()));
+        }
+        let users = self.volume_users.lock().unwrap().clone();
+        if !users.is_empty() {
+            return Err(OrchestratorError::VolumeInUse {
+                volume: volume.into(),
+                containers: users,
+            });
+        }
+        self.record(Call::DeleteVolume(stack.into(), volume.into()));
+        self.acted(by);
+        self.earlier_volumes.lock().unwrap().retain(|v| v != volume);
+        Ok(*self.volume_deletion.lock().unwrap())
     }
 
     async fn rollback(
@@ -2112,6 +2201,263 @@ async fn the_live_check_lists_problems_by_line() {
         .unwrap();
     assert_eq!(app.send(request).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(app.stacks.calls().len(), 3);
+}
+
+/// The danger zone of notes, whose api mounts `data` and whose earlier revisions declared
+/// `old` (kept), `prev` (the last deployed revision's) and `byhand` (not labelled by hoster).
+fn danger_of(html: &str) -> &str {
+    &html[html
+        .find(r#"class="card danger-zone""#)
+        .expect("a danger zone")..]
+}
+
+async fn kept_volumes_app() -> TestApp {
+    let app = TestApp::new().await;
+    let toml = format!("{NOTES}\n[services.api.volumes]\ndata = \"/data\"\n");
+    app.stacks.stacks.lock().unwrap()[0].revision = revision("notes", 3, &toml);
+    *app.stacks.earlier_volumes.lock().unwrap() = vec![
+        "hoster-notes-old".into(),
+        "hoster-notes-prev".into(),
+        "hoster-notes-byhand".into(),
+    ];
+    *app.stacks.volume_standings.lock().unwrap() = BTreeMap::from([
+        (
+            "hoster-notes-prev".into(),
+            VolumeStanding::InForce(InForce::Committed(2)),
+        ),
+        (
+            "hoster-notes-byhand".into(),
+            VolumeStanding::NotLabelled { owner: None },
+        ),
+    ]);
+    app
+}
+
+#[tokio::test]
+async fn the_danger_zone_offers_a_delete_only_for_kept_volumes() {
+    let app = kept_volumes_app().await;
+    let browser = app.sign_in().await;
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    let danger = danger_of(&html);
+    let deletes = &danger[danger.find("Delete a kept volume").expect("the deletes")..];
+    assert_eq!(
+        deletes
+            .matches(r#"hx-post="/stacks/notes/volumes/delete""#)
+            .count(),
+        1,
+        "{deletes}"
+    );
+    assert!(
+        deletes.contains(r#"<input type="hidden" name="volume" value="hoster-notes-old">"#),
+        "{deletes}"
+    );
+    assert!(
+        deletes.contains(r#"Type <strong class="mono">hoster-notes-old</strong> to delete it"#),
+        "{deletes}"
+    );
+    assert!(
+        deletes.contains(r##"hx-target="#volume-result""##),
+        "{deletes}"
+    );
+    assert!(
+        deletes.contains(r#"<div id="volume-result" class="card-result" aria-live="polite">"#),
+        "{deletes}"
+    );
+    for (volume, reason) in [
+        ("hoster-notes-data", "the current stack file mounts it"),
+        (
+            "hoster-notes-prev",
+            "revision 2, the one last deployed, still mounts it",
+        ),
+        ("hoster-notes-byhand", "not labelled by hoster"),
+    ] {
+        let row = format!(r#"<p><code>{volume}</code> <span class="muted">{reason}"#);
+        assert!(deletes.contains(&row), "{row} in {deletes}");
+        assert!(
+            !deletes.contains(&format!(r#"name="volume" value="{volume}""#)),
+            "{volume} has no delete"
+        );
+    }
+    // The volumes card's count links here.
+    assert!(
+        html.contains(
+            r##"+ 3 from earlier revisions, listed in the <a href="#danger">danger zone</a>"##
+        ),
+        "{html}"
+    );
+
+    // With no volume kept from an earlier revision there are no delete rows.
+    app.stacks.earlier_volumes.lock().unwrap().clear();
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    assert!(!html.contains("Delete a kept volume"), "{html}");
+    assert!(!html.contains("/volumes/delete"), "{html}");
+}
+
+#[tokio::test]
+async fn deleting_a_kept_volume_needs_the_csrf_token_and_its_name_typed() {
+    let app = kept_volumes_app().await;
+    let browser = app.sign_in().await;
+    let form = encoded(&[
+        ("volume", "hoster-notes-old"),
+        ("confirm", "hoster-notes-old"),
+    ]);
+    let request = Request::post("/stacks/notes/volumes/delete")
+        .header(header::COOKIE, &browser.cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, FORM)
+        .body(Body::from(form.clone()))
+        .unwrap();
+    assert_eq!(app.send(request).await.status(), StatusCode::FORBIDDEN);
+
+    for typed in ["", "notes", "hoster-notes-ol"] {
+        let response = app
+            .send(post(
+                "/stacks/notes/volumes/delete",
+                &browser,
+                FORM,
+                encoded(&[("volume", "hoster-notes-old"), ("confirm", typed)]),
+            ))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{typed}"
+        );
+        assert!(
+            body(response)
+                .await
+                .contains("Type the volume&#39;s name, hoster-notes-old, to delete it."),
+            "{typed}"
+        );
+    }
+    assert!(app.stacks.calls().is_empty(), "nothing deleted");
+
+    let response = app
+        .send(post("/stacks/notes/volumes/delete", &browser, FORM, form))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(
+        html.contains("Deleted volume hoster-notes-old and its data."),
+        "{html}"
+    );
+    assert!(html.contains(r##"href="/stacks/notes#danger""##), "{html}");
+    assert_eq!(
+        app.stacks.calls(),
+        [Call::DeleteVolume(
+            "notes".into(),
+            "hoster-notes-old".into()
+        )]
+    );
+    assert_eq!(app.stacks.operators(), [Operator::from("octocat")]);
+
+    // The page after the delete no longer lists it.
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    assert!(!html.contains("hoster-notes-old"), "{html}");
+}
+
+#[tokio::test]
+async fn each_refused_volume_delete_says_why() {
+    let app = kept_volumes_app().await;
+    let browser = app.sign_in().await;
+    let delete = |volume: &'static str| {
+        post(
+            "/stacks/notes/volumes/delete",
+            &browser,
+            FORM,
+            encoded(&[("volume", volume), ("confirm", volume)]),
+        )
+    };
+    for (volume, status, message) in [
+        (
+            "hoster-notes-data",
+            StatusCode::CONFLICT,
+            "Volume hoster-notes-data is declared by the active revision 3; deploy a revision \
+             without it first.",
+        ),
+        (
+            "hoster-notes-prev",
+            StatusCode::CONFLICT,
+            "Volume hoster-notes-prev is declared by revision 2, the one last deployed; deploy a \
+             revision without it first.",
+        ),
+        (
+            "hoster-notes-byhand",
+            StatusCode::CONFLICT,
+            "Volume hoster-notes-byhand is not labelled for stack notes (hoster did not label \
+             it), so hoster does not delete it.",
+        ),
+        (
+            "hoster-other-data",
+            StatusCode::NOT_FOUND,
+            "No revision of stack notes declares a volume hoster-other-data.",
+        ),
+    ] {
+        let response = app.send(delete(volume)).await;
+        assert_eq!(response.status(), status, "{volume}");
+        let html = body(response).await;
+        assert!(html.contains(message), "{message} in {html}");
+    }
+
+    *app.stacks.volume_users.lock().unwrap() = vec!["hoster-notes-storage-g1".into()];
+    let response = app.send(delete("hoster-notes-old")).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body(response).await.contains(
+        "Volume hoster-notes-old is in use by container hoster-notes-storage-g1; it is not \
+             deleted while a container mounts it."
+    ));
+    app.stacks.volume_users.lock().unwrap().clear();
+    *app.stacks.volumes_busy.lock().unwrap() = true;
+    let response = app.send(delete("hoster-notes-old")).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        body(response)
+            .await
+            .contains("Stack notes has an active deployment.")
+    );
+    assert!(app.stacks.calls().is_empty(), "nothing deleted");
+
+    // A volume already gone is no error.
+    *app.stacks.volumes_busy.lock().unwrap() = false;
+    *app.stacks.volume_deletion.lock().unwrap() = VolumeDeletion::AlreadyGone;
+    let response = app.send(delete("hoster-notes-old")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(
+        html.contains("Volume hoster-notes-old was already gone; nothing was deleted."),
+        "{html}"
+    );
+    assert!(html.contains("flash-info"), "{html}");
+}
+
+#[tokio::test]
+async fn the_overview_serves_when_a_revision_in_force_no_longer_parses() {
+    let app = kept_volumes_app().await;
+    app.stacks.stacks.lock().unwrap()[0].revision = revision("notes", 3, "version = 99\n");
+    *app.stacks.volume_standings.lock().unwrap() = BTreeMap::from(
+        [
+            "hoster-notes-old",
+            "hoster-notes-prev",
+            "hoster-notes-byhand",
+        ]
+        .map(|v| (v.to_owned(), VolumeStanding::Unknown { revision: 3 })),
+    );
+    let browser = app.sign_in().await;
+    let response = app.get("/stacks/notes", Some(&browser.cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    let danger = danger_of(&html);
+    assert!(
+        danger.contains(r#"hx-post="/stacks/notes/remove""#),
+        "{danger}"
+    );
+    assert!(!danger.contains("/volumes/delete"), "{danger}");
+    assert!(
+        danger.contains(
+            r#"<p><code>hoster-notes-old</code> <span class="muted">revision 3 no longer parses, so whether it mounts this volume is not known; it is not deleted here</span></p>"#
+        ),
+        "{danger}"
+    );
 }
 
 #[tokio::test]

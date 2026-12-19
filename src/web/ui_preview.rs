@@ -2711,6 +2711,33 @@ async fn ui_preview() {
         "Stack: removal without the name typed",
         &Session::inject(&stack, "remove-result", &remove),
     );
+    // Deleting shop's kept volume: refused without its name typed, then deleted.
+    let shop = session.get("/stacks/shop", StatusCode::OK).await;
+    let refused = session
+        .post(
+            "/stacks/shop/volumes/delete",
+            &[("volume", "hoster-shop-redis"), ("confirm", "redis")],
+        )
+        .await;
+    preview.write(
+        "states/stack-volume-delete-refused.html",
+        "Stack: kept volume delete without its name typed",
+        &Session::inject(&shop, "volume-result", &refused),
+    );
+    let deleted = session
+        .post(
+            "/stacks/shop/volumes/delete",
+            &[
+                ("volume", "hoster-shop-redis"),
+                ("confirm", "hoster-shop-redis"),
+            ],
+        )
+        .await;
+    preview.write(
+        "states/stack-volume-deleted.html",
+        "Stack: kept volume deleted",
+        &Session::inject(&shop, "volume-result", &deleted),
+    );
     app.runtime.fail_always(
         Operation::ListManaged,
         RuntimeError::Unreachable {

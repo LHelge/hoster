@@ -22,9 +22,10 @@
 //! The list at `/stacks`, as cards with a status filter, is in `list.rs`; a stack's overview tab
 //! is in `overview.rs`, under the header and tab bar every stack page shares (`frame.rs`), and
 //! its logs tab in `logs.rs`. The deployment history, live progress and "redeploy this one" are
-//! in `deployments.rs`.
+//! in `deployments.rs`. Deleting one kept volume from the danger zone (ADR-0077 §7) is in
+//! `volumes.rs`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -44,7 +45,8 @@ use super::terminals::Terminals;
 use crate::orchestrator::{
     ApplyOutcome, ApplyPreview, CheckReport, DeployOutcome, Operator, Orchestrator,
     OrchestratorError, RemoveOutcome, RemoveStack, SecretChange, StackSecret, StackStatus,
-    StackUpdates, UiEvent, UpdateChoice, UpdatePreview, WebhookDeploy, WebhookRead,
+    StackUpdates, StackVolume, UiEvent, UpdateChoice, UpdatePreview, VolumeDeletion, WebhookDeploy,
+    WebhookRead,
 };
 use crate::runtime::ContainerRuntime;
 use crate::secrets::{Redactor, SecretError, SecretValue};
@@ -151,8 +153,17 @@ pub trait StackControl: Send + Sync + 'static {
         query: &DeploymentLogQuery,
     ) -> Result<DeploymentLogPage, OrchestratorError>;
 
-    /// See [`Orchestrator::volumes`].
-    async fn volumes(&self, stack: &str) -> Result<BTreeSet<String>, OrchestratorError>;
+    /// See [`Orchestrator::stack_volumes`].
+    async fn stack_volumes(&self, stack: &str) -> Result<Vec<StackVolume>, OrchestratorError>;
+
+    /// See [`Orchestrator::delete_volume`]; done `by` the signed-in operator.
+    async fn delete_volume(
+        &self,
+        stack: &str,
+        volume: &str,
+        confirmation: &str,
+        by: &Operator,
+    ) -> Result<VolumeDeletion, OrchestratorError>;
 
     /// See [`Orchestrator::rollback`].
     async fn rollback(
@@ -317,8 +328,18 @@ impl<R: ContainerRuntime> StackControl for Arc<Orchestrator<R>> {
         Orchestrator::deployment_log(self, query).await
     }
 
-    async fn volumes(&self, stack: &str) -> Result<BTreeSet<String>, OrchestratorError> {
-        Orchestrator::volumes(self, stack).await
+    async fn stack_volumes(&self, stack: &str) -> Result<Vec<StackVolume>, OrchestratorError> {
+        Orchestrator::stack_volumes(self, stack).await
+    }
+
+    async fn delete_volume(
+        &self,
+        stack: &str,
+        volume: &str,
+        confirmation: &str,
+        by: &Operator,
+    ) -> Result<VolumeDeletion, OrchestratorError> {
+        self.by(by).delete_volume(stack, volume, confirmation).await
     }
 
     async fn rollback(
@@ -924,9 +945,10 @@ impl From<OrchestratorError> for Outcome {
     fn from(err: OrchestratorError) -> Self {
         use OrchestratorError as E;
         let status = match &err {
-            E::UnknownStack(_) | E::UnknownService(_) | E::UnknownDeployment(_) => {
-                StatusCode::NOT_FOUND
-            }
+            E::UnknownStack(_)
+            | E::UnknownService(_)
+            | E::UnknownDeployment(_)
+            | E::UnknownVolume { .. } => StatusCode::NOT_FOUND,
             E::Secret(SecretError::InvalidName { .. }) => StatusCode::UNPROCESSABLE_ENTITY,
             E::Forbidden { .. } => StatusCode::FORBIDDEN,
             E::ForeignDigest { .. }
@@ -939,6 +961,7 @@ impl From<OrchestratorError> for Outcome {
             | E::Unsupported(_)
             | E::Undelegated(_)
             | E::VolumeConfirmation { .. }
+            | E::VolumeNameConfirmation { .. }
             | E::Edit(_) => StatusCode::UNPROCESSABLE_ENTITY,
             E::StackBusy(_)
             | E::Removing(_)
@@ -949,7 +972,10 @@ impl From<OrchestratorError> for Outcome {
             | E::DependencyStopped { .. }
             | E::ServiceStopped { .. }
             | E::StoppedDependency(_)
-            | E::NoContainer { .. } => StatusCode::CONFLICT,
+            | E::NoContainer { .. }
+            | E::VolumeInForce { .. }
+            | E::ForeignVolume { .. }
+            | E::VolumeInUse { .. } => StatusCode::CONFLICT,
             E::Runtime(_) => StatusCode::BAD_GATEWAY,
             E::Cancelled(_) => StatusCode::SERVICE_UNAVAILABLE,
             E::Secret(_) | E::Store(_) | E::Ports(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1072,6 +1098,7 @@ mod list;
 mod logs;
 mod overview;
 mod updates;
+mod volumes;
 
 use apply::{ApplyFailed, ApplyPage, Attempt, BaseRevision, LiveCheck, PreviewView, ReresolveView};
 pub use deployments::DeploymentView;

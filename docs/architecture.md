@@ -1318,8 +1318,14 @@ certs/<host>/meta.json     # not_after, issued_at, CA directory, ARI cert id
     stack's slot (§5.6), so it is refused while a deployment is active and no deployment can start
     mounting the volume meanwhile. It is never forced: podman's "in use" (an old generation's
     leftover, or a stopped service's kept container, §5.6) is refused, naming the volume and the
-    container. A volume already gone is reported as such, not as an error. It writes one
-    `volume_deleted` event (§11).
+    container (podman's 409 names container ids, `RuntimeError::InUse::users`, which hoster
+    names by its own containers' names). A volume already gone is reported as such, not as an
+    error. It writes one `volume_deleted` event (§11). `Orchestrator::delete_volume` does it, run
+    to its end once begun as Stop and Start are; `Orchestrator::stack_volumes` tells the danger
+    zone each volume's standing (in force, kept, not labelled for the stack, or unknown while a
+    stored revision in force no longer parses, when none is deleted), reading a kept
+    one's labels with `ContainerRuntime::inspect_volume` and leaving out one that no longer
+    exists. The form posts to `POST /stacks/{name}/volumes/delete`.
 - **Service discovery.** Each container joins its stack network with the alias `<service>`, so
   `http://storage:9000` works inside the stack through netavark/aardvark-dns. During a deploy's
   overlap window, the alias resolves to both generations.

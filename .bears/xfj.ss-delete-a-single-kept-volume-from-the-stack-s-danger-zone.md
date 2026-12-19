@@ -1,10 +1,10 @@
 ---
 id: xfj.ss
 title: Delete a single kept volume from the stack's danger zone
-status: open
+status: done
 priority: P2
 created: "2026-12-18T22:27:20.341645657Z"
-updated: "2026-12-18T23:08:05.151863260Z"
+updated: "2026-12-19T02:20:21.953783149Z"
 tags:
   - orchestrator
   - runtime
@@ -12,6 +12,7 @@ tags:
   - ui
 depends_on:
   - xfj.89
+attempts: 1
 ---
 
 ## Summary
@@ -27,10 +28,10 @@ A volume kept from an earlier revision (ADR-0030) can today only be deleted toge
 - The whole-stack removal with "also delete these volumes" is unchanged.
 
 ## Acceptance
-- [ ] Orchestrator tests with the fake runtime: a kept volume is deleted and the event written; a volume of the active revision, of the committed-but-not-active revision, of another stack, an unlabelled or unknown name, and a wrong confirmation are each refused with their own error and nothing is deleted; "in use" is reported and nothing is forced; refused while a deployment is active; an already missing volume is not an error
-- [ ] Web tests (`src/web/stacks/tests.rs`): the danger zone shows a delete form only for kept volumes; the POST needs the CSRF token and the typed name; success and each refusal render their message; the page after a delete no longer lists the volume
-- [ ] `TEST_HOSTER_PODMAN=1`: create a stack with a volume, apply a revision without it, delete the kept volume and see it gone from `podman volume ls`; with a container still mounting it the delete is refused and the volume stays
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Orchestrator tests with the fake runtime: a kept volume is deleted and the event written; a volume of the active revision, of the committed-but-not-active revision, of another stack, an unlabelled or unknown name, and a wrong confirmation are each refused with their own error and nothing is deleted; "in use" is reported and nothing is forced; refused while a deployment is active; an already missing volume is not an error
+- [x] Web tests (`src/web/stacks/tests.rs`): the danger zone shows a delete form only for kept volumes; the POST needs the CSRF token and the typed name; success and each refusal render their message; the page after a delete no longer lists the volume
+- [x] `TEST_HOSTER_PODMAN=1`: create a stack with a volume, apply a revision without it, delete the kept volume and see it gone from `podman volume ls`; with a container still mounting it the delete is refused and the volume stays
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §5, §7; ADR-0030; ADR-0063; ADR-0055

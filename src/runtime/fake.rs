@@ -514,6 +514,7 @@ impl ContainerRuntime for FakeRuntime {
             return Err(RuntimeError::InUse {
                 kind: ObjectKind::Network,
                 name: name.to_owned(),
+                users: Vec::new(),
             });
         }
         state.networks.remove(name);
@@ -575,6 +576,7 @@ impl ContainerRuntime for FakeRuntime {
             return Err(RuntimeError::InUse {
                 kind: ObjectKind::Image,
                 name: reference,
+                users: Vec::new(),
             });
         }
         state.images.remove(&reference);
@@ -694,18 +696,34 @@ impl ContainerRuntime for FakeRuntime {
                 name: name.to_owned(),
             });
         }
-        if state
+        let users: Vec<String> = state
             .containers
-            .values()
-            .any(|c| c.spec.volumes.iter().any(|v| v.volume() == name))
-        {
+            .iter()
+            .filter(|(_, c)| c.spec.volumes.iter().any(|v| v.volume() == name))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if !users.is_empty() {
             return Err(RuntimeError::InUse {
                 kind: ObjectKind::Volume,
                 name: name.to_owned(),
+                users,
             });
         }
         state.volumes.remove(name);
         Ok(())
+    }
+
+    async fn inspect_volume(&self, name: &str) -> Result<VolumeSpec, RuntimeError> {
+        let mut state = self.lock();
+        state.enter(Operation::InspectVolume)?;
+        state
+            .volumes
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::NotFound {
+                kind: ObjectKind::Volume,
+                name: name.to_owned(),
+            })
     }
 
     async fn inspect(&self, id: &ContainerId) -> Result<ContainerInfo, RuntimeError> {

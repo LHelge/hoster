@@ -612,7 +612,6 @@ impl<'a> OperatorEvents<'a> {
     /// The kept volume `volume` (its podman name) of the stack was deleted on its own
     /// (ADR-0077 §7). Deleting the kept volumes of a removed stack is
     /// [`volumes_deleted`](Self::volumes_deleted).
-    #[allow(dead_code, reason = "written by the volume delete of xfj.ss")]
     pub(super) fn volume_deleted(&self, volume: &str) -> NewEvent {
         self.event(
             EventKind::VolumeDeleted,

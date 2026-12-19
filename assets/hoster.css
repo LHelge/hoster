@@ -1899,6 +1899,13 @@ td.row-actions { text-align: right; white-space: nowrap; }
 .danger-row { display: flex; gap: 8px; }
 .danger-row input { flex: 1; min-width: 0; min-height: 44px; font: 13px/1.4 var(--mono); }
 .danger-row button.danger { min-height: 44px; }
+/* One row per volume of the stack, below the removal (ADR-0077 §7): a kept one's delete form,
+   the others why they are not deleted here. */
+.danger-volumes { display: flex; flex-direction: column; gap: 14px; padding: 18px; border-top: 1px solid color-mix(in srgb, var(--fail) 25%, var(--border)); }
+.volume-deletes { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.volume-deletes p { margin: 0; font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
+.volume-deletes .muted { color: var(--muted); }
+.volume-deletes strong { overflow-wrap: anywhere; }
 
 /* Updates card (ADR-0061 §9): one row per offer, its Update button at the end. */
 .update-list, .update-errors { display: flex; flex-direction: column; gap: 8px; margin: 0; list-style: none; }
