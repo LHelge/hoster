@@ -61,6 +61,7 @@ fn deployment(id: i64, state: DeploymentState) -> Deployment {
         updated_at: Timestamp::now(),
         committed_at: None,
         finished_at: state.is_terminal().then(Timestamp::now),
+        skipped: Vec::new(),
     }
 }
 

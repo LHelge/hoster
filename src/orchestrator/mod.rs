@@ -136,7 +136,7 @@ pub use gc::GcSettings;
 use machine::Event;
 pub use notes::NoteKind;
 use plan::{Plan, SecretVersions};
-pub use plan::{PlanError, Wave};
+pub use plan::{PlanError, StoppedDependency, Wave};
 use reconcile::Reconciler;
 pub use reconcile::{RestartPolicy, RestartStats};
 use routes::Routes;
@@ -262,6 +262,10 @@ pub enum OrchestratorError {
         service: String,
         stopped: Vec<String>,
     },
+    /// A revision in which a service that is not stopped would depend on a stopped one
+    /// (ADR-0077 §2): refused at apply, its preview and a rollback, and in `Validating`.
+    #[error(transparent)]
+    StoppedDependency(StoppedDependency),
     /// The service's current generation has no container to start; a redeploy recreates it.
     #[error(
         "the current generation of service {service} has no container; redeploy it to recreate it"
@@ -306,6 +310,7 @@ impl From<PlanError> for OrchestratorError {
         match err {
             PlanError::UnknownService(service) => Self::UnknownService(service),
             PlanError::Digest { service, message } => Self::Digest { service, message },
+            PlanError::StoppedDependency(edge) => Self::StoppedDependency(edge),
         }
     }
 }
@@ -383,6 +388,9 @@ pub struct ApplyPreview {
     pub changed: Vec<String>,
     /// The order the redeploy starts them in (ADR-0056 Decision 2).
     pub start_order: Vec<Wave>,
+    /// The changed services the redeploy would deploy without starting them, because the
+    /// operator stopped them (ADR-0077 §3), in name order. They are in no start wave.
+    pub kept_stopped: Vec<String>,
 }
 
 /// The reply to [`Orchestrator::update_preview`]: what applying some updates would do.
@@ -971,6 +979,11 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             pins,
             changed: prepared.changed,
             start_order: prepared.plan.start_order(),
+            kept_stopped: prepared
+                .plan
+                .kept_stopped()
+                .map(ToString::to_string)
+                .collect(),
         })
     }
 
@@ -1025,6 +1038,15 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             );
             errors.push(at(path, message));
         }
+        let stopped = self.marked(stack.name.as_ref()).await?;
+        errors.extend(
+            StoppedDependency::find(stack, &stopped)
+                .into_iter()
+                .map(|edge| {
+                    let path = services.key(edge.service.as_ref()).key("depends_on");
+                    at(path, edge.to_string())
+                }),
+        );
         if let Err(undelegated) = self.settings.machine.check_limits(stack) {
             let message = undelegated.to_string();
             errors.extend(undelegated.uses().into_iter().map(|(name, limit)| {
@@ -1543,13 +1565,23 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         }
         self.check_routes(&definition).await?;
         self.check_host(&definition)?;
+        // Before any tag is resolved: no running or new service may depend on a stopped one
+        // (ADR-0077 §2).
+        let stopped = self.marked(definition.name.as_ref()).await?;
+        if let Some(edge) = StoppedDependency::find(&definition, &stopped)
+            .into_iter()
+            .next()
+        {
+            return Err(OrchestratorError::StoppedDependency(edge));
+        }
         let mut warnings = parsed.warnings;
         warnings.extend(self.limit_warnings(&definition, toml));
         warnings.sort_by_key(|d| d.location);
         let images = self.resolve_images(&definition).await?;
         let running = self.store.services(definition.name.as_ref()).await?;
         let secrets = self.secret_versions(&definition).await?;
-        let plan = Plan::new(&definition, &images, &DigestSet::new(), &running, &secrets)?;
+        let plan = Plan::new(&definition, &images, &DigestSet::new(), &running, &secrets)?
+            .keeping_stopped(&definition, &stopped)?;
         let changed = plan
             .changes
             .iter()
@@ -1821,13 +1853,23 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         }
         .ok_or_else(|| refuse("its stack revision is gone"))?;
         let pins = self.store.revision_images(old.id).await?;
+        // No running or new service may depend on a stopped one (ADR-0077 §2): refused before
+        // anything is stored; `Validating` checks again.
+        let old_definition: Stack = old.toml.parse()?;
+        let stopped = self.marked(stack).await?;
+        if let Some(edge) = StoppedDependency::find(&old_definition, &stopped)
+            .into_iter()
+            .next()
+        {
+            return Err(OrchestratorError::StoppedDependency(edge));
+        }
         let latest = self.store.latest_revision(stack).await?;
         let revision = match latest {
             Some(latest) if latest.id == old.id => latest,
             _ => {
                 // The old revision becomes the active one again, so it must pass the same
                 // checks as an apply: another stack may have claimed its routes since.
-                self.check_routes(&old.toml.parse::<Stack>()?).await?;
+                self.check_routes(&old_definition).await?;
                 self.store
                     .add_pinned_revision(stack, &old.toml, &pins)
                     .await?
@@ -2663,6 +2705,8 @@ mod reconcile_tests;
 mod routes_tests;
 #[cfg(test)]
 mod stack_secrets_tests;
+#[cfg(test)]
+mod stopped_deploy_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

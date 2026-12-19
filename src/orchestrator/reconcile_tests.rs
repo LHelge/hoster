@@ -59,6 +59,20 @@ async fn container(
     generation: u32,
     deployment: DeploymentId,
 ) -> ContainerId {
+    let id = created(h, stack, service, generation, deployment).await;
+    h.runtime.start(&id).await.unwrap();
+    id
+}
+
+/// Creates `hoster-<stack>-<service>-g<generation>` as deployment `deployment` would have, and
+/// does not start it: what a deployment does for a stopped service (ADR-0077 §3).
+async fn created(
+    h: &Harness,
+    stack: &str,
+    service: &str,
+    generation: u32,
+    deployment: DeploymentId,
+) -> ContainerId {
     let generation = ServiceGeneration {
         stack: name(stack),
         service: name(service),
@@ -73,14 +87,20 @@ async fn container(
         .await
         .unwrap();
     let spec = ContainerSpec::new(&generation, deployment, image);
-    let id = h.runtime.create_container(&spec).await.unwrap();
-    h.runtime.start(&id).await.unwrap();
-    id
+    h.runtime.create_container(&spec).await.unwrap()
 }
 
 /// What a crash left behind: a deployment of api at digest 3 that reached `state`, with the
-/// work of every state before it done. Returns it with its reserved port.
+/// work of every state before it done. Returns it with its reserved port. When the operator
+/// stopped api, its new container was created and not started (ADR-0077 §3).
 async fn interrupted(h: &Harness, state: DeploymentState) -> (Deployment, u16) {
+    let api_stopped = h
+        .store
+        .stopped_services("notes")
+        .await
+        .unwrap()
+        .iter()
+        .any(|mark| mark.service == "api");
     let revision = h.store.latest_revision("notes").await.unwrap().unwrap();
     let record = h
         .store
@@ -112,6 +132,9 @@ async fn interrupted(h: &Harness, state: DeploymentState) -> (Deployment, u16) {
     for &step in &path[..=reached] {
         h.store.transition(record.id, step, None).await.unwrap();
         match step {
+            S::Starting if api_stopped => {
+                created(h, "notes", "api", generation, record.id).await;
+            }
             S::Starting => {
                 container(h, "notes", "api", generation, record.id).await;
             }
@@ -319,6 +342,75 @@ async fn interrupted_after_the_commit_keeps_the_new_generation() {
         assert_eq!(api_ports, [(3, port)], "{state}");
         let after = h.store.deployment(deployment.id).await.unwrap().unwrap();
         assert_eq!(after.state, S::Live);
+    }
+}
+
+/// ADR-0077 §3, §5.4: a restart in any state of a deployment that deploys a stopped service
+/// ends with the service still stopped, at its old pointer before the commit and at its new
+/// one after it.
+#[tokio::test]
+async fn an_interrupted_deployment_keeps_a_stopped_service_stopped() {
+    for state in [
+        S::Validating,
+        S::Pulling,
+        S::Starting,
+        S::HealthChecking,
+        S::Replacing,
+        S::Switching,
+        S::Draining,
+        S::CleaningUp,
+    ] {
+        let h = bootstrapped().await;
+        h.orchestrator.stop_service("notes", "api").await.unwrap();
+        let (deployment, _) = interrupted(&h, state).await;
+        h.runtime.take_starts();
+
+        let again = restarted(&h, RestartPolicy::default());
+        let report = again.recover().await.unwrap();
+        again.restore_routes().await.unwrap();
+        let committed = deployment.committed_at.is_some();
+        let outcome = if committed { S::Live } else { S::Failed };
+        assert_eq!(report.recovered, [(deployment.id, outcome)], "{state}");
+
+        // api is never started, its mark stays, and it is at the pointer the commit decides.
+        let starts = h.runtime.take_starts();
+        assert!(
+            !starts.iter().any(|name| name.contains("-api-")),
+            "{state}: {starts:?}"
+        );
+        let marks = h.store.stopped_services("notes").await.unwrap();
+        assert_eq!(marks.len(), 1, "{state}");
+        assert_eq!(marks[0].service, "api", "{state}");
+        let (current, gone) = if committed {
+            ("hoster-notes-api-g3", "hoster-notes-api-g2")
+        } else {
+            ("hoster-notes-api-g2", "hoster-notes-api-g3")
+        };
+        let names = h.container_names();
+        assert!(!names.contains(&gone.to_owned()), "{state}: {names:?}");
+        let api = h.container(current);
+        assert!(!api.state.is_running(), "{state}: {api:?}");
+        if committed {
+            assert_eq!(api.state, ContainerState::Created, "{state}");
+            assert!(report.kept_stopped.contains(&current.to_owned()), "{state}");
+        }
+        assert_eq!(
+            h.generations().await[0],
+            ("api".into(), if committed { 3 } else { 2 }),
+            "{state}"
+        );
+        // A later pass leaves it so, and the other services run.
+        let report = again.reconcile().await.unwrap();
+        assert!(report.started.is_empty(), "{state}: {report:?}");
+        assert!(!h.container(current).state.is_running(), "{state}");
+        assert!(
+            h.container("hoster-notes-storage-g1").state.is_running(),
+            "{state}"
+        );
+        assert!(
+            h.container("hoster-notes-web-g2").state.is_running(),
+            "{state}"
+        );
     }
 }
 

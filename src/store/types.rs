@@ -385,6 +385,9 @@ pub struct Deployment {
     pub committed_at: Option<Timestamp>,
     /// When the deployment reached a terminal state.
     pub finished_at: Option<Timestamp>,
+    /// The services it deploys without starting them, because the operator stopped them
+    /// (ADR-0077 §3), in name order: CI's `skipped` (ADR-0070). Empty for most deployments.
+    pub skipped: Vec<String>,
 }
 
 impl Deployment {

@@ -190,6 +190,10 @@ pub enum Phase {
     /// A stop-first service with a previous generation: replaced in `Replacing`, one at a time
     /// in dependency order, behind a 503 gap.
     Replace,
+    /// A service the operator stopped (ADR-0077 §3), whatever its update strategy: created in
+    /// `Starting` and committed, but never started or probed, and in no start wave, hold or
+    /// replacement. Nothing that is not stopped depends on it ([`StoppedDependency`]).
+    Stopped,
 }
 
 /// One service a deployment recreates.
@@ -236,6 +240,44 @@ pub enum PlanError {
     UnknownService(String),
     #[error("service {service}: {message}")]
     Digest { service: String, message: String },
+    #[error(transparent)]
+    StoppedDependency(#[from] StoppedDependency),
+}
+
+/// A service that is not stopped (it runs, or is new to the stack) and would depend on one the
+/// operator stopped (ADR-0077 §2): a revision with such an edge is rejected, at apply and in
+/// `Validating`, so that every dependent of a stopped service stays stopped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{service} depends on {dependency}, which is stopped; start {dependency} or apply without the \
+     edge"
+)]
+pub struct StoppedDependency {
+    pub service: Name,
+    pub dependency: Name,
+}
+
+impl StoppedDependency {
+    /// Every `depends_on` edge of `stack` from a service not in `stopped` to one in it, by
+    /// service then dependency name. Direct edges suffice: a service between the two is either
+    /// stopped itself, or its own edge is found.
+    pub fn find(stack: &Stack, stopped: &BTreeSet<Name>) -> Vec<Self> {
+        stack
+            .services
+            .iter()
+            .filter(|(name, _)| !stopped.contains(*name))
+            .flat_map(|(service, definition)| {
+                definition
+                    .depends_on
+                    .iter()
+                    .filter(|dependency| stopped.contains(*dependency))
+                    .map(|dependency| Self {
+                        service: service.clone(),
+                        dependency: dependency.clone(),
+                    })
+            })
+            .collect()
+    }
 }
 
 /// The comparison of a deployment's target with the stack's current pointers.
@@ -249,6 +291,8 @@ pub struct Plan {
     pub removed: Vec<ServicePointer>,
     /// CI-built services that have never received a digest (no webhook yet).
     pub awaiting: Vec<Name>,
+    /// The services of the stack the operator stopped (ADR-0077 §3), changed or not.
+    stopped: BTreeSet<Name>,
     /// Every service of the stack, each after its dependencies, name as tie-break.
     order: Vec<Name>,
     /// Each held-back service with the replace-phase services it waits for, even
@@ -328,28 +372,7 @@ impl Plan {
                 }),
             }
         }
-        let replaced: BTreeSet<Name> = plan
-            .changes
-            .iter()
-            .filter(|c| c.update == UpdateStrategy::StopFirst && c.previous.is_some())
-            .map(|c| c.service.clone())
-            .collect();
-        for change in &mut plan.changes {
-            let behind: BTreeSet<Name> = stack
-                .transitive_dependencies(&change.service)
-                .into_iter()
-                .filter(|d| replaced.contains(*d))
-                .cloned()
-                .collect();
-            change.phase = if replaced.contains(&change.service) {
-                Phase::Replace
-            } else if behind.is_empty() {
-                Phase::Start
-            } else {
-                plan.held_back.insert(change.service.clone(), behind);
-                Phase::HeldBack
-            };
-        }
+        plan.classify(stack);
         plan.order = stack.dependency_order().into_iter().cloned().collect();
         plan.removed = running
             .values()
@@ -357,6 +380,75 @@ impl Plan {
             .map(|p| (*p).clone())
             .collect();
         Ok(plan)
+    }
+
+    /// Sorts the changes into their phases (ADR-0056 Decision 2): a stopped service is
+    /// [`Phase::Stopped`], a stop-first one with a previous generation is replaced, and a
+    /// start-phase one depending on a replaced one, even transitively, is held back.
+    fn classify(&mut self, stack: &Stack) {
+        let stopped = &self.stopped;
+        let replaced: BTreeSet<Name> = self
+            .changes
+            .iter()
+            .filter(|c| {
+                c.update == UpdateStrategy::StopFirst
+                    && c.previous.is_some()
+                    && !stopped.contains(&c.service)
+            })
+            .map(|c| c.service.clone())
+            .collect();
+        self.held_back.clear();
+        for change in &mut self.changes {
+            let behind: BTreeSet<Name> = stack
+                .transitive_dependencies(&change.service)
+                .into_iter()
+                .filter(|d| replaced.contains(*d))
+                .cloned()
+                .collect();
+            change.phase = if stopped.contains(&change.service) {
+                Phase::Stopped
+            } else if replaced.contains(&change.service) {
+                Phase::Replace
+            } else if behind.is_empty() {
+                Phase::Start
+            } else {
+                self.held_back.insert(change.service.clone(), behind);
+                Phase::HeldBack
+            };
+        }
+    }
+
+    /// This plan with `stopped`, the services of `stack` the operator stopped (ADR-0077 §2,
+    /// §3): each changed one is deployed without being started ([`Phase::Stopped`]). Refused
+    /// with the first [`StoppedDependency`] when a service that is not stopped would depend on
+    /// one that is. Marks of services `stack` no longer has are ignored.
+    pub fn keeping_stopped(
+        mut self,
+        stack: &Stack,
+        stopped: &BTreeSet<Name>,
+    ) -> Result<Self, PlanError> {
+        let stopped: BTreeSet<Name> = stopped
+            .iter()
+            .filter(|s| stack.services.contains_key(*s))
+            .cloned()
+            .collect();
+        if let Some(edge) = StoppedDependency::find(stack, &stopped).into_iter().next() {
+            return Err(edge.into());
+        }
+        self.stopped = stopped;
+        self.classify(stack);
+        Ok(self)
+    }
+
+    /// Whether the operator stopped `service` (see [`keeping_stopped`](Self::keeping_stopped)).
+    pub fn is_stopped(&self, service: &Name) -> bool {
+        self.stopped.contains(service)
+    }
+
+    /// The changed services the deployment deploys without starting them, because the operator
+    /// stopped them (ADR-0077 §3), in name order.
+    pub fn kept_stopped(&self) -> impl Iterator<Item = &Name> {
+        self.phase(Phase::Stopped).map(|c| &c.service)
     }
 
     /// Whether the deployment would change nothing.
@@ -388,7 +480,7 @@ impl Plan {
         self.order.iter().filter_map(|name| {
             self.changes
                 .iter()
-                .find(|c| c.service == *name && c.phase != Phase::Start)
+                .find(|c| c.service == *name && matches!(c.phase, Phase::Replace | Phase::HeldBack))
         })
     }
 
@@ -1224,6 +1316,107 @@ depends_on = ["app"]
             plan.start_order(),
             [Wave::Start(BTreeMap::from([(name("app"), Vec::new())]))]
         );
+    }
+
+    /// ADR-0077 §2, §3: a changed service the operator stopped is in no start wave, hold or
+    /// replacement, whatever its strategy, and nothing that is not stopped may depend on it.
+    #[test]
+    fn stopped_services_are_kept_out_of_the_start_order() {
+        const STOPPED: &str = r#"
+version = 1
+name = "shop"
+
+[services.app]
+image = "docker.io/acme/app:1"
+depends_on = ["db"]
+
+[services.db]
+image = "docker.io/library/postgres:17"
+update = "stop-first"
+
+[services.web]
+image = "docker.io/acme/web:1"
+"#;
+        let name = |n: &str| n.parse::<Name>().unwrap();
+        let s = stack(STOPPED);
+        let pins: DigestSet = ["app", "db", "web"]
+            .into_iter()
+            .map(|n| (n.to_owned(), digest(1)))
+            .collect();
+        let none = SecretVersions::new();
+        let running: Vec<ServicePointer> = ["app", "db", "web"]
+            .into_iter()
+            .map(|n| pointer(&s, n, 2, 1))
+            .collect();
+        let plan = || Plan::new(&s, &pins, &DigestSet::new(), &running, &none).unwrap();
+
+        // db and app stopped: db is not replaced, app is not held back behind it.
+        let stopped = BTreeSet::from([name("db"), name("app")]);
+        let kept = plan().keeping_stopped(&s, &stopped).unwrap();
+        let phases: Vec<(&str, Phase)> = kept
+            .changes
+            .iter()
+            .map(|c| (c.service.as_ref(), c.phase))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("app", Phase::Stopped),
+                ("db", Phase::Stopped),
+                ("web", Phase::Start)
+            ]
+        );
+        assert_eq!(
+            kept.kept_stopped().collect::<Vec<_>>(),
+            [&name("app"), &name("db")]
+        );
+        assert!(kept.is_stopped(&name("db")) && !kept.is_stopped(&name("web")));
+        assert_eq!(kept.replacing().count(), 0);
+        assert_eq!(kept.held_back_for(&name("app")).count(), 0);
+        assert_eq!(
+            kept.start_order(),
+            [Wave::Start(BTreeMap::from([(name("web"), Vec::new())]))]
+        );
+        assert_eq!(kept.target(), plan().target(), "the same target");
+
+        // db stopped alone leaves app, which runs, depending on it.
+        let err = plan()
+            .keeping_stopped(&s, &BTreeSet::from([name("db")]))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "app depends on db, which is stopped; start db or apply without the edge"
+        );
+        assert_eq!(
+            StoppedDependency::find(&s, &BTreeSet::from([name("db")])),
+            [StoppedDependency {
+                service: name("app"),
+                dependency: name("db"),
+            }]
+        );
+        // A dependent stopped on its own is fine, and marks of services not in the stack are
+        // ignored.
+        let app_only = plan()
+            .keeping_stopped(&s, &BTreeSet::from([name("app"), name("gone")]))
+            .unwrap();
+        assert_eq!(app_only.kept_stopped().collect::<Vec<_>>(), [&name("app")]);
+        assert_eq!(
+            app_only
+                .replacing()
+                .map(|c| c.service.as_ref())
+                .collect::<Vec<_>>(),
+            ["db"]
+        );
+        // What a stopped service already has is no change.
+        let same: Vec<ServicePointer> = ["app", "db", "web"]
+            .into_iter()
+            .map(|n| pointer(&s, n, 1, 1))
+            .collect();
+        let noop = Plan::new(&s, &pins, &DigestSet::new(), &same, &none)
+            .unwrap()
+            .keeping_stopped(&s, &stopped)
+            .unwrap();
+        assert!(noop.is_noop());
     }
 
     /// Hashes recorded before `health.exec` and `depends_on` existed (ADR-0056): adding them

@@ -978,6 +978,37 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces the services deployment `id` skips as stopped (ADR-0077 §3): what its plan
+    /// deploys without starting. Set when the plan is accepted, so the deployment's page names
+    /// them while it runs, and set again when a queued deployment is re-planned.
+    pub async fn set_skipped(&self, id: DeploymentId, skipped: &[String]) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let done = sqlx::query!(
+            "UPDATE deployments SET updated_at = ? WHERE id = ?",
+            Timestamp::now(),
+            id,
+        )
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::UnknownDeployment(id));
+        }
+        sqlx::query!("DELETE FROM deployment_skipped WHERE deployment_id = ?", id)
+            .execute(&mut *tx)
+            .await?;
+        for service in skipped {
+            sqlx::query!(
+                "INSERT INTO deployment_skipped (deployment_id, service) VALUES (?, ?)",
+                id,
+                service,
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Takes the stack's next generation for a deployment (its `Validating` step, §5.1). A
     /// removed stack hands out none, so a deployment that slipped past its removal is rejected
     /// before it creates anything.
@@ -1380,6 +1411,12 @@ impl Store {
         .into_iter()
         .map(|t| (t.service, t.digest))
         .collect();
+        let skipped = sqlx::query_scalar!(
+            "SELECT service FROM deployment_skipped WHERE deployment_id = ? ORDER BY service",
+            id,
+        )
+        .fetch_all(&mut *conn)
+        .await?;
         let provenance = match (
             row.source_repository,
             row.source_sha,
@@ -1413,6 +1450,7 @@ impl Store {
             updated_at: row.updated_at,
             committed_at: row.committed_at,
             finished_at: row.finished_at,
+            skipped,
         }))
     }
 

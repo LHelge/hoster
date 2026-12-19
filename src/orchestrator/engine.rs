@@ -112,6 +112,8 @@ pub(super) struct Run {
     target: Target,
     /// The target digest set the deployment's record holds.
     recorded: DigestSet,
+    /// The services the deployment's record says it skips as stopped (ADR-0077 §3).
+    skipped: Vec<String>,
     state: DeploymentState,
     /// Set by `CheckRunning`; a deployment without a plan is rejected in `Validating`.
     plan: std::result::Result<Plan, String>,
@@ -152,6 +154,7 @@ impl Run {
             id: record.id,
             target,
             recorded: record.target,
+            skipped: record.skipped,
             state: DeploymentState::Received,
             plan: Err("not checked yet".into()),
             generation: 0,
@@ -215,7 +218,8 @@ impl Run {
             .changes
             .iter()
             .filter(|c| {
-                !started.contains(&c.service)
+                c.phase != Phase::Stopped
+                    && !started.contains(&c.service)
                     && definition
                         .transitive_dependencies(&c.service)
                         .contains(service)
@@ -419,22 +423,28 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         }
     }
 
+    /// The plan of `target` against the stack's current pointers and its stopped services
+    /// (ADR-0077 §2, §3): refused when a service that is not stopped would depend on one that
+    /// is, which rejects the deployment in `Validating`, a rollback's or redeploy's included.
     async fn current_plan(&self, target: &Target) -> Result<Plan> {
         let running = self.store.services(target.stack().as_ref()).await?;
         let secrets = self.secret_versions(target.definition()).await?;
-        if target.rollback_of.is_none() {
-            return Ok(target.plan(&running, &secrets)?);
-        }
-        self.check_host(target.definition())?;
-        let containers = self.runtime.list_managed().await?;
-        Ok(Plan::with_presence(
-            target.definition(),
-            &target.pins,
-            &target.requested,
-            &running,
-            &secrets,
-            |pointer| !generation_of(&containers, target.stack(), pointer).is_empty(),
-        )?)
+        let stopped = self.marked(target.stack().as_ref()).await?;
+        let plan = if target.rollback_of.is_none() {
+            target.plan(&running, &secrets)?
+        } else {
+            self.check_host(target.definition())?;
+            let containers = self.runtime.list_managed().await?;
+            Plan::with_presence(
+                target.definition(),
+                &target.pins,
+                &target.requested,
+                &running,
+                &secrets,
+                |pointer| !generation_of(&containers, target.stack(), pointer).is_empty(),
+            )?
+        };
+        Ok(plan.keeping_stopped(target.definition(), &stopped)?)
     }
 
     /// `Received`: (re)compares the target with the current pointers (§5.2). A queued
@@ -451,6 +461,15 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     Ok(()) => run.recorded = target,
                     Err(err) => {
                         tracing::error!(deployment = %run.id, %err, "cannot record the target")
+                    }
+                }
+            }
+            let skipped: Vec<String> = plan.kept_stopped().map(ToString::to_string).collect();
+            if skipped != run.skipped {
+                match self.store.set_skipped(run.id, &skipped).await {
+                    Ok(()) => run.skipped = skipped,
+                    Err(err) => {
+                        tracing::error!(deployment = %run.id, %err, "cannot record the skipped services")
                     }
                 }
             }
@@ -609,6 +628,8 @@ impl<R: ContainerRuntime> Orchestrator<R> {
     /// `Starting`: the stack network, then the start phase's first wave: every start-phase
     /// service with no start-phase dependency (ADR-0056 Decision 2). Records which unchanged
     /// services run, and fails when an unchanged dependency of a changed service does not.
+    /// The changed services the operator stopped are created first and never started
+    /// (ADR-0077 §3); their dependencies are not checked, since they do not start.
     async fn start_new(&self, run: &mut Run) -> Event {
         let network = NetworkSpec::for_stack(run.target.stack());
         if let Err(err) = self.runtime.ensure_network(&network).await {
@@ -619,16 +640,23 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             Err(err) => return Event::Failed(err.to_string()),
         };
         let stack = run.target.stack().clone();
+        // A stopped service is never started again, even should its container run.
         run.running_at_start = run
             .plan()
             .unchanged
             .iter()
             .filter(|p| is_running(&containers, &stack, p))
             .filter_map(|p| p.service.parse().ok())
+            .filter(|s| !run.plan().is_stopped(s))
             .collect();
         let mut notes = Vec::new();
         let mut unchanged = BTreeMap::new();
-        for change in &run.plan().changes {
+        for change in run
+            .plan()
+            .changes
+            .iter()
+            .filter(|c| c.phase != Phase::Stopped)
+        {
             for dependency in change
                 .depends_on
                 .iter()
@@ -662,6 +690,17 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         }
         for note in notes {
             self.note_run(run, &note).await;
+        }
+        let kept: Vec<Change> = run.plan().phase(Phase::Stopped).cloned().collect();
+        for change in &kept {
+            if let Some(interruption) = self.interruption(run.target.stack().as_ref(), run.id) {
+                return Event::Failed(interruption.to_string());
+            }
+            self.note_run(run, &Note::CreatingStopped(&change.service).to_string())
+                .await;
+            if let Err(reason) = self.create_stopped(run, change).await {
+                return run.failed(&change.service, reason);
+            }
         }
         run.waves = run.plan().start_waves();
         let ready = run.waves.ready();
@@ -717,7 +756,13 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         let mut pending = JoinSet::new();
         // Which service each probe task checks, so a probe task that panicked still names it.
         let mut probing = BTreeMap::new();
-        let mut started = run.created.clone();
+        // What `Starting` started; a stopped service's container was only created.
+        let mut started: Vec<(Name, ContainerId)> = run
+            .created
+            .iter()
+            .filter(|(service, _)| !run.plan().is_stopped(service))
+            .cloned()
+            .collect();
         loop {
             for (service, id) in started.drain(..) {
                 let check = match self.check(run, &service) {
@@ -1091,8 +1136,11 @@ impl<R: ContainerRuntime> Orchestrator<R> {
     }
 
     /// `CleaningUp`: the previous generation of every changed service and every removed
-    /// service goes, with its ports.
+    /// service goes, with its ports; a stopped service's old container is exited already and
+    /// goes the same way. First it notes each service the deployment kept stopped (ADR-0077
+    /// §3).
     async fn clean_up(&self, run: &mut Run) -> Event {
+        self.note_kept_stopped(run).await;
         let containers = match self.runtime.list_managed().await {
             Ok(containers) => containers,
             Err(err) => return Event::CleanupFailed(err.to_string()),
@@ -1139,11 +1187,37 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         }
     }
 
+    /// One note per service the deployment deployed without starting it, with who stopped it
+    /// and when: `db: deployed, kept stopped (stopped by @octocat on …)`.
+    async fn note_kept_stopped(&self, run: &Run) {
+        let kept: Vec<Name> = run.plan().kept_stopped().cloned().collect();
+        if kept.is_empty() {
+            return;
+        }
+        let marks = match self.store.stopped_services(&run.stack_name()).await {
+            Ok(marks) => marks,
+            Err(err) => {
+                tracing::warn!(deployment = %run.id, %err, "cannot read the stopped marks");
+                Vec::new()
+            }
+        };
+        for service in &kept {
+            let mark = marks.iter().find(|m| m.service == service.as_ref());
+            let note = Note::KeptStopped {
+                service,
+                by: mark.and_then(|m| m.stopped_by.as_deref()),
+                at: mark.map(|m| m.stopped_at),
+            };
+            self.note_run(run, &note.to_string()).await;
+        }
+    }
+
     /// `Aborting`: back to exactly how the stack was (ADR-0048). The new containers go in
     /// reverse creation order; the stopped stop-first containers start again in the dependency
     /// order of the last committed deployment's revision, order only: nothing waits for a
     /// container to run or pass, and what does not come up is left to the reconciler
-    /// (ADR-0056 Decision 2.6).
+    /// (ADR-0056 Decision 2.6). A stopped service's new container goes like any other, and its
+    /// old one is never started: `Replacing` never stopped it (ADR-0077 §3).
     async fn abort(&self, run: &mut Run, reason: String) -> Event {
         let mut problems = Vec::new();
         for (_, id) in std::mem::take(&mut run.created).into_iter().rev() {
@@ -1197,9 +1271,6 @@ impl<R: ContainerRuntime> Orchestrator<R> {
 
     /// Creates and starts the new container of `change`; it is recorded in `run.created`
     /// as soon as it exists, so an abort removes it.
-    ///
-    /// Secrets are read from the store here, at create time, and go into the spec's redacted
-    /// `secrets` map only. Volumes are created first if they do not exist yet (ADR-0030).
     async fn create_and_start(
         &self,
         run: &mut Run,
@@ -1211,92 +1282,127 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             run.generation,
         );
         async {
-            let mut spec = run.spec(change)?;
-            let service = &run.target.definition.services[&change.service];
-            // Inline files come from the revision; a secret file's content is added below.
-            let mut files: BTreeMap<&ContainerPath, ContainerFile> = service
-                .files
-                .iter()
-                .filter_map(|(path, file)| match &file.source {
-                    FileSource::Inline(content) => Some((
-                        path,
-                        Self::container_file(path, file, content.as_str().into()),
-                    )),
-                    FileSource::Secret(_) => None,
-                })
-                .collect();
-            for SecretRef { secret, usage } in service.secret_refs() {
-                let value = match self.secrets.reveal(secret).await {
-                    Ok(Some((value, _))) => value,
-                    Ok(None) => {
-                        return Err(format!(
-                            "cannot create {}: secret `{secret}` (for {usage}) is not set",
-                            spec.name
-                        ));
-                    }
-                    Err(err) => return Err(format!("cannot create {}: {err}", spec.name)),
-                };
-                match usage {
-                    SecretUse::Env(env) => {
-                        run.secrets.push(value.clone());
-                        spec.secrets.insert(env.to_owned(), value);
-                    }
-                    SecretUse::File(path) => {
-                        // A secret can change after apply, so its size is checked here; the
-                        // stack file's own content was at apply (ADR-0057 §6).
-                        let len = value.expose().len();
-                        if len > ConfigFile::MAX_BYTES {
-                            return Err(format!(
-                                "cannot create {}: secret `{secret}` (for {usage}) is {len} \
-                                 bytes; a file holds at most {} KiB",
-                                spec.name,
-                                ConfigFile::MAX_BYTES / 1024
-                            ));
-                        }
-                        run.file_secrets.push(value.clone());
-                        files.insert(
-                            path,
-                            Self::container_file(path, &service.files[path], value),
-                        );
-                    }
-                }
-            }
-            // The service's OTLP token (ADR-0069 §4, §5), a secret like the ones above: kept
-            // out of `Debug` and redacted from probe output. Not hashed: it follows from the
-            // names the hash covers.
-            if !service.sets(ExporterEnv::HEADERS) {
-                let token = self
-                    .secrets
-                    .token_key()
-                    .token(run.target.stack(), &change.service);
-                let header = ExporterEnv::headers(&token);
-                run.secrets.push(SecretValue::from(token.to_string()));
-                spec.secrets.insert(ExporterEnv::HEADERS.to_owned(), header);
-            }
-            spec.files = files.into_values().collect();
-            for volume in &spec.volumes {
-                self.runtime
-                    .ensure_volume(volume.spec())
-                    .await
-                    .map_err(|err| format!("cannot create volume {}: {err}", volume.volume()))?;
-            }
-            let id = self
-                .runtime
-                .create_container(&spec)
-                .await
-                .map_err(|err| format!("cannot create {}: {err}", spec.name))?;
-            run.created.push((change.service.clone(), id.clone()));
-            self.created(&run.key(&change.service, run.generation));
+            let (id, name) = self.create(run, change).await?;
             self.runtime
                 .start(&id)
                 .await
-                .map_err(|err| format!("cannot start {}: {err}", spec.name))?;
+                .map_err(|err| format!("cannot start {name}: {err}"))?;
             self.follow_logs(&id);
-            tracing::info!(container = %spec.name, image = %change.image, "container started");
+            tracing::info!(container = %name, image = %change.image, "container started");
             Ok(id)
         }
         .instrument(span)
         .await
+    }
+
+    /// Creates the new container of `change`, a service the operator stopped, and leaves it
+    /// `Created`: Start starts it later (ADR-0077 §3). Recorded in `run.created` like any
+    /// other, so an abort removes it.
+    async fn create_stopped(&self, run: &mut Run, change: &Change) -> Result<ContainerId, String> {
+        let span = LogSpan::service(
+            run.target.stack().as_ref(),
+            change.service.as_ref(),
+            run.generation,
+        );
+        async {
+            let (id, name) = self.create(run, change).await?;
+            tracing::info!(
+                container = %name, image = %change.image,
+                "container created and not started: the service is stopped"
+            );
+            Ok(id)
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// Creates the new container of `change` and records it in `run.created`. Returns its id
+    /// and name.
+    ///
+    /// Secrets are read from the store here, at create time, and go into the spec's redacted
+    /// `secrets` map only. Volumes are created first if they do not exist yet (ADR-0030).
+    async fn create(
+        &self,
+        run: &mut Run,
+        change: &Change,
+    ) -> Result<(ContainerId, String), String> {
+        let mut spec = run.spec(change)?;
+        let service = &run.target.definition.services[&change.service];
+        // Inline files come from the revision; a secret file's content is added below.
+        let mut files: BTreeMap<&ContainerPath, ContainerFile> = service
+            .files
+            .iter()
+            .filter_map(|(path, file)| match &file.source {
+                FileSource::Inline(content) => Some((
+                    path,
+                    Self::container_file(path, file, content.as_str().into()),
+                )),
+                FileSource::Secret(_) => None,
+            })
+            .collect();
+        for SecretRef { secret, usage } in service.secret_refs() {
+            let value = match self.secrets.reveal(secret).await {
+                Ok(Some((value, _))) => value,
+                Ok(None) => {
+                    return Err(format!(
+                        "cannot create {}: secret `{secret}` (for {usage}) is not set",
+                        spec.name
+                    ));
+                }
+                Err(err) => return Err(format!("cannot create {}: {err}", spec.name)),
+            };
+            match usage {
+                SecretUse::Env(env) => {
+                    run.secrets.push(value.clone());
+                    spec.secrets.insert(env.to_owned(), value);
+                }
+                SecretUse::File(path) => {
+                    // A secret can change after apply, so its size is checked here; the
+                    // stack file's own content was at apply (ADR-0057 §6).
+                    let len = value.expose().len();
+                    if len > ConfigFile::MAX_BYTES {
+                        return Err(format!(
+                            "cannot create {}: secret `{secret}` (for {usage}) is {len} \
+                             bytes; a file holds at most {} KiB",
+                            spec.name,
+                            ConfigFile::MAX_BYTES / 1024
+                        ));
+                    }
+                    run.file_secrets.push(value.clone());
+                    files.insert(
+                        path,
+                        Self::container_file(path, &service.files[path], value),
+                    );
+                }
+            }
+        }
+        // The service's OTLP token (ADR-0069 §4, §5), a secret like the ones above: kept
+        // out of `Debug` and redacted from probe output. Not hashed: it follows from the
+        // names the hash covers.
+        if !service.sets(ExporterEnv::HEADERS) {
+            let token = self
+                .secrets
+                .token_key()
+                .token(run.target.stack(), &change.service);
+            let header = ExporterEnv::headers(&token);
+            run.secrets.push(SecretValue::from(token.to_string()));
+            spec.secrets.insert(ExporterEnv::HEADERS.to_owned(), header);
+        }
+        spec.files = files.into_values().collect();
+        for volume in &spec.volumes {
+            self.runtime
+                .ensure_volume(volume.spec())
+                .await
+                .map_err(|err| format!("cannot create volume {}: {err}", volume.volume()))?;
+        }
+        let id = self
+            .runtime
+            .create_container(&spec)
+            .await
+            .map_err(|err| format!("cannot create {}: {err}", spec.name))?;
+        run.created.push((change.service.clone(), id.clone()));
+        self.created(&run.key(&change.service, run.generation));
+        Ok((id, spec.name))
     }
 
     /// `file` as the runtime writes it at `path`, with its mode and owner resolved.
@@ -1362,7 +1468,8 @@ impl<R: ContainerRuntime> Orchestrator<R> {
 impl Run {
     /// The upstreams the swap took out of the table: what the stack served before it for every
     /// changed start-first or removed service. A stop-first service has nothing to drain: its
-    /// old container stopped when its gap opened.
+    /// old container stopped when its gap opened. Nor has a stopped service (ADR-0077 §3): its
+    /// old container served nothing since the stop.
     fn old_upstreams(&self) -> Vec<Arc<Upstream>> {
         let (Some(before), Ok(plan)) = (&self.served_before, &self.plan) else {
             return Vec::new();
@@ -1370,7 +1477,7 @@ impl Run {
         let retired: Vec<&str> = plan
             .changes
             .iter()
-            .filter(|c| c.phase != Phase::Replace)
+            .filter(|c| !matches!(c.phase, Phase::Replace | Phase::Stopped))
             .map(|c| c.service.as_ref())
             .chain(plan.removed.iter().map(|p| p.service.as_str()))
             .collect();

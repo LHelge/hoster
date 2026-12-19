@@ -215,6 +215,7 @@ impl Fixtures {
             finished_at: state
                 .is_terminal()
                 .then_some(created_at + Duration::from_secs(14)),
+            skipped: Vec::new(),
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO deployment_skipped (deployment_id, service) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "debbda868334188cc9bf5b057ecd10dc40761d77484511c99ac435ff53af50ae"
+}

@@ -316,3 +316,56 @@ async fn a_busy_stack_is_left_for_the_next_pass() {
             .is_empty()
     );
 }
+
+/// ADR-0077 §3: an update, one-click or automatic, deploys a stopped service without starting
+/// it, and the preview says so.
+#[tokio::test]
+async fn an_update_of_a_stopped_service_deploys_it_and_keeps_it_stopped() {
+    let h = harness().await;
+    let applied = h.apply(&with_policies("", "", "minor")).await;
+    h.finish(applied.deployment.as_ref().unwrap()).await;
+    // Stopping db takes server, which depends on it, along.
+    let stopped = h.orchestrator.stop_service("photos", "db").await.unwrap();
+    assert_eq!(stopped.stopped, ["db", "server"]);
+    h.runtime.take_starts();
+    h.found("db", &[(UpdateKind::Minor, "16.6")]).await;
+    h.resolver.digest.store(0xdd, Ordering::SeqCst);
+
+    let preview = h
+        .orchestrator
+        .update_preview("photos", &choices(&["db:minor"]))
+        .await
+        .unwrap();
+    // Every tag resolves to the new digest: server is redeployed and kept stopped as well, and
+    // ml, which runs, is the only one started.
+    assert_eq!(preview.preview.kept_stopped, ["db", "server"]);
+    assert_eq!(
+        preview.preview.start_order,
+        [Wave::Start(
+            [("ml".parse::<Name>().unwrap(), Vec::new())].into()
+        )]
+    );
+
+    let outcome = h.orchestrator.auto_update().await.unwrap().remove(0);
+    let deployment = h.finish(outcome.deployment.as_ref().unwrap()).await;
+    assert_eq!(deployment.state, S::Live, "{deployment:?}");
+    assert_eq!(deployment.source, DeploymentSource::AutoUpdate);
+    assert_eq!(deployment.skipped, ["db", "server"]);
+    assert_eq!(h.runtime.take_starts(), ["hoster-photos-ml-g2"]);
+    let db = h
+        .runtime
+        .containers()
+        .into_iter()
+        .find(|c| c.name == "hoster-photos-db-g2")
+        .expect("db's new container");
+    assert_eq!(db.state, crate::runtime::ContainerState::Created);
+    let marks: Vec<String> = h
+        .store
+        .stopped_services("photos")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.service)
+        .collect();
+    assert_eq!(marks, ["db", "server"]);
+}
