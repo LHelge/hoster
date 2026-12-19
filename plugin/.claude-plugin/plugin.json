@@ -1,0 +1,13 @@
+{
+  "name": "hoster",
+  "version": "0.15.0",
+  "description": "Set a project up on hoster: write its stack file and the GitHub Actions workflow that builds the image and deploys it by digest.",
+  "author": {
+    "name": "LHelge",
+    "url": "https://github.com/LHelge"
+  },
+  "homepage": "https://docs.hoster.lhelge.se",
+  "repository": "https://github.com/LHelge/hoster",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["hoster", "deployment", "podman", "github-actions", "self-hosting"]
+}

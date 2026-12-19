@@ -4,10 +4,11 @@
 #
 #   scripts/release.sh prepare X.Y.Z [--trailer 'Key: value']...
 #       From a clean main that matches origin/main: create release/vX.Y.Z, bump the version in
-#       Cargo.toml and Cargo.lock, commit `chore(release): vX.Y.Z`, push the branch and open a PR
-#       for it. `--trailer` adds a trailer to the commit message (repeatable), e.g. the
-#       Co-Authored-By line an agent's commits carry. The release notes are rendered by the
-#       release workflow from cliff.toml when the tag is pushed, so nothing here needs git-cliff.
+#       Cargo.toml, Cargo.lock and the agent skill's plugin.json, commit `chore(release): vX.Y.Z`,
+#       push the branch and open a PR for it. `--trailer` adds a trailer to the commit message
+#       (repeatable), e.g. the Co-Authored-By line an agent's commits carry. The release notes are
+#       rendered by the release workflow from cliff.toml when the tag is pushed, so nothing here
+#       needs git-cliff.
 #
 #   scripts/release.sh tag X.Y.Z [--yes]
 #       After that PR is rebase-merged and local main is pulled: create the annotated tag vX.Y.Z on
@@ -25,6 +26,9 @@ set -euo pipefail
 
 readonly remote=origin
 readonly branch=main
+# The agent skill's plugin manifest, which carries hoster's version: installed copies of the
+# plugin update when it changes.
+readonly plugin_manifest=plugin/.claude-plugin/plugin.json
 
 die() {
     echo "error: $*" >&2
@@ -138,7 +142,7 @@ on_exit() {
     [[ -z $release_body ]] || rm -f "$release_body"
     ((status != 0)) || return 0
     if [[ -n $undo_branch ]]; then
-        rm -f Cargo.toml.release-tmp
+        rm -f Cargo.toml.release-tmp "$plugin_manifest.release-tmp"
         if git switch --quiet --force "$branch" && git branch --quiet -D "$undo_branch"; then
             echo "rolled back: back on $branch, local branch $undo_branch deleted" >&2
         else
@@ -212,12 +216,20 @@ cmd_prepare() {
         # Rewrites hoster's own entry in Cargo.lock without touching any dependency.
         cargo update --workspace --quiet
         [[ $(package_version <Cargo.toml) == "$version" ]] || die "failed to bump Cargo.toml"
-        # Exactly one line (hoster's own version) in each of the two files, nothing else.
+        # The first "version" key of the plugin manifest, which has one key per line.
+        [[ -f $plugin_manifest ]] || die "there is no $plugin_manifest"
+        awk -v v="$version" '
+            !done && /^[ \t]*"version"[ \t]*:/ {
+                sub(/"version"[ \t]*:[ \t]*"[^"]*"/, "\"version\": \"" v "\""); done = 1
+            }
+            { print }' "$plugin_manifest" >"$plugin_manifest.release-tmp"
+        mv "$plugin_manifest.release-tmp" "$plugin_manifest"
+        # Exactly one line (hoster's own version) in each of the three files, nothing else.
         local changed
-        changed=$(git diff --numstat | sort -k3 | tr '\t\n' '  ')
-        [[ $changed == "1 1 Cargo.lock 1 1 Cargo.toml " ]] ||
+        changed=$(git diff --numstat | LC_ALL=C sort -k3 | tr '\t\n' '  ')
+        [[ $changed == "1 1 Cargo.lock 1 1 Cargo.toml 1 1 $plugin_manifest " ]] ||
             die "the version bump changed more than the version lines: $changed"
-        git add Cargo.toml Cargo.lock
+        git add Cargo.toml Cargo.lock "$plugin_manifest"
     fi
     git commit --quiet --allow-empty -m "chore(release): $tag" "${trailers[@]}"
 

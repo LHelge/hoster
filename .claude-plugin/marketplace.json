@@ -1,0 +1,16 @@
+{
+  "name": "hoster",
+  "description": "Agent skills for deploying projects to hoster, a single-binary deployment orchestrator for one VPS.",
+  "owner": {
+    "name": "LHelge",
+    "url": "https://github.com/LHelge"
+  },
+  "plugins": [
+    {
+      "name": "hoster",
+      "source": "./plugin",
+      "description": "Set a project up on hoster: write its stack file and the GitHub Actions workflow that builds the image and deploys it by digest.",
+      "category": "deployment"
+    }
+  ]
+}

@@ -59,7 +59,15 @@ export PATH="$tmp/bin:$PATH" STUB_DIR="$tmp"
 
 # The remote, seeded with a minimal hoster crate at 0.1.0 that was never released.
 git init --quiet --bare "$tmp/remote.git"
-mkdir -p "$tmp/seed/src" "$tmp/seed/scripts"
+mkdir -p "$tmp/seed/src" "$tmp/seed/scripts" "$tmp/seed/plugin/.claude-plugin"
+# The description's own "version" must survive the bump: only the key on line 3 changes.
+cat >"$tmp/seed/plugin/.claude-plugin/plugin.json" <<'EOF'
+{
+  "name": "hoster",
+  "version": "0.1.0",
+  "description": "Its \"version\": \"9.9.9\" is not the plugin's."
+}
+EOF
 cat >"$tmp/seed/Cargo.toml" <<'EOF'
 [package]
 name = "hoster"
@@ -201,8 +209,11 @@ if remote_sha "$rel" >/dev/null; then
     check "Cargo.toml bumped" "$(version_at origin/release/v0.2.0)" 0.2.0
     check "Cargo.lock bumped" \
         "$(git show origin/release/v0.2.0:Cargo.lock | grep -A1 '^name = "hoster"$' | tail -n1)" 'version = "0.2.0"'
-    check "only Cargo.toml and Cargo.lock change" \
-        "$(git diff --name-only main origin/release/v0.2.0 | sort | tr '\n' ' ')" "Cargo.lock Cargo.toml "
+    check "plugin.json bumped" \
+        "$(git show origin/release/v0.2.0:plugin/.claude-plugin/plugin.json | sed -n '3p')" '  "version": "0.2.0",'
+    check "only the three version lines change" \
+        "$(git diff --numstat main origin/release/v0.2.0 | LC_ALL=C sort -k3 | tr '\t\n' '  ')" \
+        "1 1 Cargo.lock 1 1 Cargo.toml 1 1 plugin/.claude-plugin/plugin.json "
 else
     fail "release branch not pushed"
 fi

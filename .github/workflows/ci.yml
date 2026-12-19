@@ -89,6 +89,18 @@ jobs:
           files: site/docs.stack.toml
           deny-warnings: true
 
+  # The agent skill app repositories install as a Claude Code plugin (plugin/, listed by
+  # .claude-plugin/marketplace.json). Its references and examples are copies of the wiki pages
+  # and of examples/, and its version is hoster's.
+  skill:
+    name: agent skill
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The copies are current and the version is hoster's
+        run: scripts/sync-skill.py --check
+
   # The documentation site (site/, published by release.yml). aphid fails the build on a broken
   # [[wiki-link]], so a moved or renamed page breaks the PR rather than the site.
   site:
