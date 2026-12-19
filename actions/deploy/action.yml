@@ -45,8 +45,10 @@ inputs:
   wait:
     description: >-
       `true` to follow the deployment until it is over and fail the step unless it goes live
-      (failed, rejected, superseded, or still running at `timeout`). Needs a hoster at least as
-      new as this action's release. Default `false`: the step succeeds once hoster accepts.
+      (failed, rejected, superseded, or still running at `timeout`). A deployment that went live
+      with services stopped in hoster kept stopped succeeds with a notice naming them. Needs a
+      hoster at least as new as this action's release. Default `false`: the step succeeds once
+      hoster accepts.
     required: false
     default: "false"
   timeout:

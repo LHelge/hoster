@@ -757,6 +757,8 @@ async fn the_token_a_deploy_used_reads_the_deployment_its_run_started() {
             body["url"],
             "https://admin.example.com/stacks/notes/deployments/8"
         );
+        // Nothing skipped: an empty `skipped`, always present (ADR-0077 §3).
+        assert_eq!(body["skipped"], json!([]));
     }
     // Reading never deployed anything.
     assert_eq!(app.stacks.calls().len(), 1);
@@ -779,6 +781,66 @@ async fn a_failed_deployment_reads_with_its_reason_and_a_running_one_as_not_term
     assert_eq!(body["state"], "HealthChecking");
     assert_eq!(body["terminal"], false);
     assert_eq!(body["finished_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_deployment_that_kept_stopped_services_stopped_is_live_and_names_them() {
+    let mut kept = from_run(8, DeploymentState::Live, "123456");
+    kept.skipped = vec!["cache".into(), "db".into()];
+    let plain = from_run(9, DeploymentState::Live, "123456");
+    // A failed one carries what it was to skip, as stored.
+    let mut failed = from_run(10, DeploymentState::Failed, "123456");
+    failed.skipped = vec!["db".into()];
+    failed.error = Some("api: health check failed after 30s".into());
+    let (app, signer) = app_with(vec![kept, plain, failed]).await;
+    let token = signer.sign(&claims("kept"));
+
+    let kept = json_body(app.send(read(Some(&token), "notes", "8")).await).await;
+    assert_eq!(kept["state"], "Live");
+    assert_eq!(kept["terminal"], true);
+    assert_eq!(kept["reason"], Value::Null);
+    assert_eq!(kept["skipped"], json!(["cache", "db"]));
+
+    // Additive: apart from `skipped`, the two answers have the same fields and values.
+    let plain = json_body(app.send(read(Some(&token), "notes", "9")).await).await;
+    assert_eq!(plain["skipped"], json!([]));
+    let fields = |body: &Value| {
+        let mut body = body.as_object().unwrap().clone();
+        body.remove("skipped");
+        body.remove("deployment_id");
+        body.remove("url");
+        body
+    };
+    assert_eq!(fields(&kept), fields(&plain));
+    let mut keys: Vec<&String> = plain.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "created_at",
+            "deployment_id",
+            "finished_at",
+            "reason",
+            "skipped",
+            "stack",
+            "state",
+            "terminal",
+            "url"
+        ]
+    );
+
+    let failed = json_body(app.send(read(Some(&token), "notes", "10")).await).await;
+    assert_eq!(failed["state"], "Failed");
+    assert_eq!(failed["skipped"], json!(["db"]));
+
+    // A foreign run still gets the one 404, skipped services or not.
+    let other = signer.sign(&with(claims("other-run"), "run_id", json!("999999")));
+    let response = app.send(read(Some(&other), "notes", "8")).await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        json_body(response).await,
+        json!({ "error": "no such deployment" })
+    );
 }
 
 #[tokio::test]

@@ -17,8 +17,8 @@
 //! `GET /hooks/deploy/{stack}/deployments/{id}` (ADR-0070) lets the same job follow the
 //! deployment it started: the token is verified the same way but its `jti` is neither checked
 //! nor used up, the caller must pass the stack's `[deploy]` rule, and only a deployment the
-//! caller's workflow run started is shown (`200` with its state); every other id is the same
-//! `404`. A refused read goes to the log only, not to the stack page.
+//! caller's workflow run started is shown (`200` with its state, and the stopped services it
+//! deploys without starting them as `skipped`, ADR-0077 §3); every other id is the same `404`. A refused read goes to the log only, not to the stack page.
 
 mod oidc;
 
@@ -380,6 +380,9 @@ impl Answer {
                 "created_at": time(deployment.created_at),
                 "finished_at": deployment.finished_at.map(time),
                 "url": format!("{origin}/stacks/{}/deployments/{id}", deployment.stack),
+                // The stopped services it deploys without starting them (ADR-0077 §3), as
+                // stored in every state: always present, usually empty.
+                "skipped": deployment.skipped,
             }),
         }
     }

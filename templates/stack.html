@@ -128,6 +128,9 @@
       {%- endfor %}
     </div>
     <p class="muted">Services left empty keep the digest they run.</p>
+    {%- if !deploy_stopped.is_empty() %}
+    <p class="muted deploy-stopped" role="note">Stopped services stay stopped: a digest for {{ deploy_stopped.join(", ") }} is deployed without being started.</p>
+    {%- endif %}
     {%- if let Some(note) = deploy_terminals %}
     <p class="muted deploy-terminals" role="note">Deploying a service ends its open terminals: {{ note }}</p>
     {%- endif %}

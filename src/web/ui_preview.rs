@@ -356,7 +356,9 @@ impl Fixtures {
         wiki_last.error = Some("health check of <app> timed out after 60 s".into());
         let mut cache = Self::service(
             "cache",
-            Self::stopped(4, 0xcc, "octocat", 3 * HOUR),
+            // Deployed again while stopped (ADR-0077 §3): generation 5 was created, never
+            // started.
+            Self::stopped(5, 0xcd, "octocat", 3 * HOUR),
             HealthStatus::Unknown,
             0,
             false,
@@ -410,12 +412,7 @@ impl Fixtures {
                 ],
                 active: None,
                 queued: None,
-                last: Some(Self::deployment(
-                    "blog",
-                    9,
-                    DeploymentState::LiveWithWarnings,
-                    5 * HOUR,
-                )),
+                last: Some(Self::blog_kept_stopped()),
                 flag: None,
                 stopped: 1,
                 rejections: Vec::new(),
@@ -503,6 +500,20 @@ impl Fixtures {
                 rejections: Vec::new(),
             },
         ]
+    }
+
+    /// blog's latest deployment: it went live after the operator stopped cache, so it deployed
+    /// cache without starting it (ADR-0077 §3).
+    fn blog_kept_stopped() -> Deployment {
+        let mut kept = Self::deployment("blog", 10, DeploymentState::Live, 2 * HOUR);
+        kept.generation = Some(5);
+        kept.target = DigestSet::from([
+            ("cache".into(), digest(0xcd)),
+            ("web".into(), digest(2)),
+            ("worker".into(), digest(3)),
+        ]);
+        kept.skipped = vec!["cache".into()];
+        kept
     }
 
     /// The history of `notes`: live (with transitions), a failed webhook deploy (with
@@ -715,6 +726,54 @@ impl Fixtures {
         rejected.target = DigestSet::default();
         rejected.finished_at = Some(rejected.created_at);
         rejected.error = Some("stack file: service `api` has no image".into());
+        // blog's: cache, stopped, is created but never started, and named as kept stopped.
+        let blog = Self::blog_kept_stopped();
+        let b = blog.created_at;
+        let blog_events = vec![
+            event(None, DeploymentState::Received, None, b),
+            event(
+                Some(DeploymentState::Received),
+                DeploymentState::Pulling,
+                None,
+                b + s(1),
+            ),
+            event(
+                Some(DeploymentState::Pulling),
+                DeploymentState::Starting,
+                None,
+                b + s(6),
+            ),
+            event(
+                Some(DeploymentState::Starting),
+                DeploymentState::Starting,
+                Some("creating cache without starting it: it is stopped"),
+                b + s(6),
+            ),
+            event(
+                Some(DeploymentState::Starting),
+                DeploymentState::Starting,
+                Some("starting web"),
+                b + s(6),
+            ),
+            event(
+                Some(DeploymentState::Starting),
+                DeploymentState::Switching,
+                None,
+                b + s(12),
+            ),
+            event(
+                Some(DeploymentState::CleaningUp),
+                DeploymentState::CleaningUp,
+                Some("cache: deployed, kept stopped (stopped by @octocat on 2026-12-19T09:30:00Z)"),
+                b + s(13),
+            ),
+            event(
+                Some(DeploymentState::CleaningUp),
+                DeploymentState::Live,
+                None,
+                b + s(14),
+            ),
+        ];
         vec![
             (first, first_events),
             (queued, Vec::new()),
@@ -730,6 +789,7 @@ impl Fixtures {
                 Self::deployment("shop", 14, DeploymentState::Live, DAY),
                 Vec::new(),
             ),
+            (blog, blog_events),
         ]
     }
 
@@ -1718,16 +1778,8 @@ impl Fixtures {
                 None,
                 40 * DAY,
             ),
-            // Stopped by the operator: kept, exited (ADR-0077).
-            (
-                "blog",
-                "cache",
-                4,
-                0xcc,
-                ContainerState::Exited(Some(0)),
-                None,
-                DAY,
-            ),
+            // Stopped by the operator (ADR-0077), then deployed: created, never started.
+            ("blog", "cache", 5, 0xcd, ContainerState::Created, None, DAY),
             (
                 "crm",
                 "db",
@@ -2642,6 +2694,10 @@ async fn ui_preview() {
         ),
         ("/stacks/notes/deployments/9", "Deployment: rejected"),
         ("/stacks/notes/deployments/8", "Deployment: queued"),
+        (
+            "/stacks/blog/deployments/10",
+            "Deployment: live, a stopped service kept stopped",
+        ),
         ("/apply", "Apply a stack file"),
         ("/certificates", "Certificates"),
         ("/settings/general", "Settings: general"),
@@ -2790,6 +2846,14 @@ async fn ui_preview() {
     // htmx results, each in the page that asks for it.
     let apply = session.get("/apply", StatusCode::OK).await;
     let edited = NOTES.replace("port = 8080", "port = 9090");
+    // blog's cache is stopped (ADR-0077): a new image for it and web, then an edge to it.
+    let kept_stopped = BLOG
+        .replace("redis:7\"", "redis:7.4\"")
+        .replace("port = 8080\n\n[[", "port = 8081\n\n[[");
+    let on_stopped = BLOG.replace(
+        "depends_on = [\"web\"]",
+        "depends_on = [\"web\", \"cache\"]",
+    );
     for (file, label, toml, changed) in [
         (
             "states/apply-preview.html",
@@ -2808,6 +2872,18 @@ async fn ui_preview() {
             "Apply: problems in the file",
             "version = 1\nname = \"Not Valid\"\n[services.web]\nimage = 3\n",
             &[],
+        ),
+        (
+            "states/apply-preview-kept-stopped.html",
+            "Apply: preview redeploying a stopped service, which stays stopped",
+            &kept_stopped,
+            &["cache", "web"],
+        ),
+        (
+            "states/apply-stopped-dependency.html",
+            "Apply: a service would depend on a stopped one",
+            &on_stopped,
+            &["worker"],
         ),
     ] {
         *app.stacks.changed.lock().unwrap() = changed.iter().map(|&s| s.to_owned()).collect();

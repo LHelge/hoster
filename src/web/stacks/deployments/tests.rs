@@ -486,3 +486,144 @@ async fn a_stack_without_deployments_says_so() {
     assert!(html.contains("No deployments yet."), "{html}");
     assert!(!html.contains("<table"), "{html}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Services kept stopped (ADR-0077 §3)
+// ---------------------------------------------------------------------------------------------
+
+/// The "Skipped as stopped" card of `html`, if it has one.
+fn kept_card(html: &str) -> Option<&str> {
+    let start = html.find(r#"aria-labelledby="kept-stopped-title""#)?;
+    let card = &html[start..];
+    Some(&card[..card.find("</section>").unwrap()])
+}
+
+#[tokio::test]
+async fn a_deployment_names_the_stopped_services_it_skipped_in_every_state() {
+    let app = TestApp::new().await;
+    let browser = app.sign_in().await;
+    let note = |message: &str| crate::store::DeploymentEvent {
+        from: Some(DeploymentState::Starting),
+        to: DeploymentState::Starting,
+        message: Some(message.into()),
+        at: Timestamp::now(),
+    };
+    let skipping = |id, state| {
+        let mut d = deployment(id, state);
+        d.target.insert("db".into(), digest(7));
+        d.skipped = vec!["db".into()];
+        d
+    };
+    let mut failed = skipping(5, DeploymentState::Failed);
+    failed.error = Some("api: health check failed after 30s".into());
+    {
+        let mut deployments = app.stacks.deployments.lock().unwrap();
+        deployments.push((
+            skipping(3, DeploymentState::Live),
+            vec![note("creating db without starting it: it is stopped")],
+        ));
+        deployments.push((skipping(4, DeploymentState::Starting), Vec::new()));
+        deployments.push((failed, Vec::new()));
+        deployments.push((deployment(6, DeploymentState::Live), Vec::new()));
+    }
+
+    // Live: deployed and kept stopped, with the digest Start runs.
+    let page = body(
+        app.get("/stacks/notes/deployments/3", Some(&browser.cookie))
+            .await,
+    )
+    .await;
+    let card = kept_card(&page).unwrap_or_else(|| panic!("no card: {page}"));
+    assert!(
+        card.contains(r#"<h2 id="kept-stopped-title">Skipped as stopped <span class="card-count">· 1</span></h2>"#),
+        "{card}"
+    );
+    assert!(
+        card.contains(&format!(
+            r#"<li><strong class="mono">db</strong>: deployed, kept stopped. Start it to run <code title="{}">sha256:070707070707</code>.</li>"#,
+            digest(7)
+        )),
+        "{card}"
+    );
+    // Its note in the transitions is tagged skipped, not as a start wave.
+    assert!(
+        page.contains(r#"<span class="tag event-kind">skipped</span> <span class="event-message">creating db without starting it: it is stopped</span>"#),
+        "{page}"
+    );
+
+    // Running: the live status partial says so while it runs.
+    let partial = body(
+        app.get("/stacks/notes/deployments/4/status", Some(&browser.cookie))
+            .await,
+    )
+    .await;
+    let card = kept_card(&partial).unwrap_or_else(|| panic!("no card: {partial}"));
+    assert!(
+        card.contains(
+            "<strong class=\"mono\">db</strong>: stopped: deployed, not started. Start it once this deployment is live to run <code"
+        ),
+        "{card}"
+    );
+
+    // Failed: what it was to skip, and that nothing changed for it.
+    let page = body(
+        app.get("/stacks/notes/deployments/5", Some(&browser.cookie))
+            .await,
+    )
+    .await;
+    let card = kept_card(&page).unwrap_or_else(|| panic!("no card: {page}"));
+    assert!(
+        card.contains("<strong class=\"mono\">db</strong>: stopped: was to be deployed without being started; this deployment did not go live, so it stays stopped as it was.</li>"),
+        "{card}"
+    );
+    assert!(!card.contains("Start it"), "{card}");
+
+    // Nothing skipped: no card.
+    let page = body(
+        app.get("/stacks/notes/deployments/6", Some(&browser.cookie))
+            .await,
+    )
+    .await;
+    assert!(kept_card(&page).is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn redeploy_and_rollback_confirmations_name_the_stopped_services() {
+    let (app, browser) = crate::web::stacks::tests::chain_app().await;
+    {
+        let mut deployments = app.stacks.deployments.lock().unwrap();
+        deployments.push((deployment(2, DeploymentState::Live), Vec::new()));
+        deployments.push((deployment(3, DeploymentState::Live), Vec::new()));
+    }
+    let history = async || {
+        body(
+            app.get("/stacks/notes/deployments", Some(&browser.cookie))
+                .await,
+        )
+        .await
+    };
+    let html = history().await;
+    assert!(!html.contains("Stopped services stay stopped"), "{html}");
+
+    app.stacks.stop(&["api", "worker"]);
+    let html = history().await;
+    let stays = "Stopped services stay stopped, deployed without being started: api, worker.";
+    assert!(
+        html.contains(&format!(
+            "Redeploy deployment 3? Its digests and stack revision become the running ones again. {stays}"
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "Roll back to deployment 2? Its digests and stack revision become the running ones again. {stays}"
+        )),
+        "{html}"
+    );
+    let page = body(
+        app.get("/stacks/notes/deployments/2", Some(&browser.cookie))
+            .await,
+    )
+    .await;
+    assert!(page.contains(stays), "{page}");
+}

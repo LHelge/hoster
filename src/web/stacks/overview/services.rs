@@ -29,7 +29,9 @@
 //!
 //! A service the operator stopped (ADR-0077 §1, §6) shows "stopped" with who stopped it and
 //! when, and its kept, exited container: no health, no "waiting for", no usage, no terminal. It
-//! reads stopped even while a deployment runs, since the deployment keeps it stopped (§3).
+//! reads stopped even while a deployment runs, since the deployment keeps it stopped (§3). When
+//! a deployment made a new generation current meanwhile, its container was created and never
+//! started, and the row says so (`g9 deployed while stopped, never started`).
 //!
 //! The actions cell offers Stop and Restart for a deployed service that is not stopped, and
 //! Start for a stopped one ([`Controls`]); a never-deployed service gets none. Start is shown
@@ -52,7 +54,7 @@ use super::super::{ShortDigest, When};
 use super::usage::{StackUsage, UsageCells, UsageLimits};
 use crate::health::{CheckSpec, HealthStatus};
 use crate::orchestrator::{Operator, ServiceState, ServiceStatus, StackStatus};
-use crate::runtime::{ContainerId, ContainerInfo, PublishedPort, label};
+use crate::runtime::{ContainerId, ContainerInfo, ContainerState, PublishedPort, label};
 use crate::stack::{Limits, Service, Stack};
 use crate::stats::ContainerUsage;
 use crate::web::containers::Containers;
@@ -380,14 +382,33 @@ pub struct StoppedView {
     /// `5 min ago`, and the time itself for the tooltip.
     pub ago: String,
     pub at: String,
+    /// `g9 deployed while stopped, never started`: a deployment made a new generation current
+    /// while the service was stopped (ADR-0077 §3), so its current container was created and
+    /// never ran. Start runs that one.
+    pub never_started: Option<String>,
 }
 
 impl StoppedView {
-    fn of(service: &ServiceStatus, now: SystemTime) -> Option<Self> {
-        let ServiceState::Stopped { since, by, .. } = &service.state else {
+    /// The view of `service` while it is stopped, its `current` container being the one of
+    /// its generation, when listed.
+    fn of(
+        service: &ServiceStatus,
+        current: Option<&ContainerInfo>,
+        now: SystemTime,
+    ) -> Option<Self> {
+        let ServiceState::Stopped {
+            since,
+            by,
+            generation,
+            ..
+        } = &service.state
+        else {
             return None;
         };
         Some(Self {
+            never_started: current
+                .filter(|info| info.state == ContainerState::Created)
+                .map(|_| format!("g{generation} deployed while stopped, never started")),
             by: match by {
                 Some(by) => format!("stopped by {}", Operator::from(by.as_str())),
                 None => "stopped".to_owned(),
@@ -501,7 +522,7 @@ impl ServiceRow {
         now: SystemTime,
     ) -> Self {
         let current = containers.current(service);
-        let stopped = StoppedView::of(service, now);
+        let stopped = StoppedView::of(service, current.map(|c| &c.info), now);
         let (generation, digest) = match &service.state {
             ServiceState::Running { generation, digest }
             | ServiceState::Stopped {
@@ -640,7 +661,7 @@ impl ServiceRow {
                 (
                     Tone::Warn.pill(format!("waiting for {deps}")),
                     format!(
-                        "stopped: the reconciler starts it once {deps} {}",
+                        "not running: the reconciler starts it once {deps} {}",
                         if service.waiting_for.len() == 1 {
                             "runs and passes its check"
                         } else {
@@ -958,7 +979,8 @@ mod tests {
             })
         );
         // Without a container, and with a stopped one, it waits; plural for two.
-        let waiting = "stopped: the reconciler starts it once api, cache run and pass their checks";
+        let waiting =
+            "not running: the reconciler starts it once api, cache run and pass their checks";
         assert_eq!(row.state_detail, waiting);
         let stopped = container("storage", 1, ContainerState::Exited(Some(0)));
         assert_eq!(
@@ -994,7 +1016,7 @@ mod tests {
         );
         assert_eq!(
             row.state_detail,
-            "stopped: the reconciler starts it once api runs and passes its check"
+            "not running: the reconciler starts it once api runs and passes its check"
         );
         // A revision that does not parse declares nothing.
         status.revision = revision("notes", 3, "not toml");

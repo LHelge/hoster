@@ -72,10 +72,17 @@ expect_deploys() { [ "$(deploys length)" = "$1" ] || fail_case "$(deploys length
 polled() { jq -s "[.[] | select(.kind == \"poll\")] | $1" "$work/requests"; }
 expect_polls() { [ "$(polled length)" = "$1" ] || fail_case "$(polled length) polls, expected $1"; }
 expect_summary() { grep -qF -- "$1" "$work/summary" || fail_case "summary lacks \`$1\`"; }
+expect_no_log() { ! grep -qF -- "$1" "$work/out" || fail_case "log has \`$1\`"; }
 
 # A status answer for deployment 8 (ADR-0070): STATE TERMINAL [REASON-JSON].
+# status STATE TERMINAL [REASON [SKIPPED]]: a status answer; without SKIPPED (a JSON array), it
+# has no `skipped` field, as from a hoster older than ADR-0077.
 status() {
-  printf '200 {"deployment_id":"8","stack":"notes","state":"%s","terminal":%s,"reason":%s}' "$1" "$2" "${3:-null}"
+  if [ $# -ge 4 ]; then
+    printf '200 {"deployment_id":"8","stack":"notes","state":"%s","terminal":%s,"reason":%s,"skipped":%s}' "$1" "$2" "$3" "$4"
+  else
+    printf '200 {"deployment_id":"8","stack":"notes","state":"%s","terminal":%s,"reason":%s}' "$1" "$2" "${3:-null}"
+  fi
 }
 ACCEPTED='202 {"result":"accepted","deployment_id":"8","state":"Received"}'
 
@@ -150,6 +157,36 @@ expect_log "deployment 8 is live: $base/stacks/notes/deployments/8"
 expect_output "state=Live"
 expect_output "deployment-url=$base/stacks/notes/deployments/8"
 expect_summary "deployment [8]($base/stacks/notes/deployments/8) is live"
+# A hoster older than `skipped` answers without it: nothing was kept stopped.
+expect_no_log "::notice"
+expect_no_log "Kept stopped"
+
+# Services the operator stopped were deployed without being started (ADR-0077 §3): still live,
+# with a notice naming them.
+polls=("$(status HealthChecking false null '["db"]')" "$(status Live true null '["cache","db"]')")
+run "wait, live, kept stopped" 0 DEPLOY_WAIT=true -- "$ACCEPTED"
+expect_log "::notice title=hoster deploy::deployment 8 kept stopped services stopped: cache, db (deployed, not started; start them in hoster to run them)"
+expect_log "deployment 8 is live: $base/stacks/notes/deployments/8"
+expect_output "state=Live"
+expect_summary "Kept stopped, deployed without being started: cache, db. Start them in hoster to run them."
+expect_summary "deployment [8]($base/stacks/notes/deployments/8) is live"
+
+polls=("$(status Live true null '[]')")
+run "wait, live, nothing kept stopped" 0 DEPLOY_WAIT=true -- "$ACCEPTED"
+expect_no_log "::notice"
+expect_output "state=Live"
+
+polls=("$(status LiveWithWarnings true '"cleanup: old container still stopping"' '["db"]')")
+run "wait, live with warnings, kept stopped" 0 DEPLOY_WAIT=true -- "$ACCEPTED"
+expect_log "::notice title=hoster deploy::deployment 8 kept stopped services stopped: db"
+expect_log "::warning title=hoster deploy::deployment 8 went live with warnings"
+
+# A deployment that did not go live deployed nothing: no notice, whatever it was to skip.
+polls=("$(status Failed true '"api: health check failed after 30s"' '["db"]')")
+run "wait, failed, kept stopped" 1 DEPLOY_WAIT=true -- "$ACCEPTED"
+expect_no_log "::notice"
+expect_log "deployment 8 ended Failed: api: health check failed after 30s"
+
 
 polls=("$(status LiveWithWarnings true '"cleanup: old container still stopping"')")
 run "wait, live with warnings" 0 DEPLOY_WAIT=true -- "$ACCEPTED"

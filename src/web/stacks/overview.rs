@@ -102,10 +102,17 @@ impl Stacks {
             .filter(|service| service.ci_built)
             .map(|service| service.name.clone())
             .collect();
+        let stopped = status.stopped_services();
+        let deploy_stopped = ci_built
+            .iter()
+            .filter(|service| stopped.contains(service))
+            .cloned()
+            .collect();
         Page(StackPage {
             layout,
             updates,
             deploy_terminals: terminals.note(&name, &ci_built),
+            deploy_stopped,
             header: stacks.header(&status, Tab::Overview, &terminals).await,
             stack: StackView::new(
                 &status,
@@ -212,6 +219,8 @@ pub struct StackPage {
     updates: Option<UpdatesCard>,
     /// The open terminals a deploy of the CI-built services ends (ADR-0076 §5).
     deploy_terminals: Option<String>,
+    /// The CI-built services the operator stopped, which a deploy keeps stopped (ADR-0077 §3).
+    deploy_stopped: Vec<String>,
 }
 
 /// What the services card's action forms need (ADR-0077): the session's CSRF token, so they

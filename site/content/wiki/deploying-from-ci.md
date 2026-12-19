@@ -168,6 +168,7 @@ By default a green step means hoster **accepted** the deploy, not that it went l
 |---|---|
 | goes `Live` | succeeds |
 | goes `LiveWithWarnings` | succeeds, with a warning naming the reason |
+| goes live having kept services you stopped stopped (`skipped`) | succeeds, with a notice naming them: their new image is deployed, not started, until you start them in hoster |
 | ends `Failed` (for example a failed health check; the old containers keep serving), `Rejected` or `Superseded` (a newer deploy of the stack replaced it in the queue) | fails, with the state and hoster's reason |
 | is still running at `timeout` | fails, naming the last state; the deployment carries on in hoster |
 
@@ -229,7 +230,7 @@ curl -sS "https://hoster.example.com/hooks/deploy/notes/deployments/8" \
 
 | Status | Body | Meaning |
 |---|---|---|
-| `200` | `{"deployment_id":"8","stack":"notes","state":"Failed","terminal":true,"reason":"api: health check failed after 30s","created_at":"2026-11-14T09:12:03Z","finished_at":"2026-11-14T09:13:41Z","url":"https://hoster.example.com/stacks/notes/deployments/8"}` | The deployment. Stop when `terminal` is `true`; it went live if `state` is `Live` or `LiveWithWarnings`. `reason` is hoster's reason for a failure or rejection, else `null`; `finished_at` is `null` while it runs. |
+| `200` | `{"deployment_id":"8","stack":"notes","state":"Failed","terminal":true,"reason":"api: health check failed after 30s","created_at":"2026-11-14T09:12:03Z","finished_at":"2026-11-14T09:13:41Z","url":"https://hoster.example.com/stacks/notes/deployments/8","skipped":[]}` | The deployment. Stop when `terminal` is `true`; it went live if `state` is `Live` or `LiveWithWarnings`. `reason` is hoster's reason for a failure or rejection, else `null`; `finished_at` is `null` while it runs. `skipped` names the services stopped in hoster that the deployment deploys without starting them, in every state (once `Live`, they were deployed and kept stopped; if it failed, nothing changed for them); it is `[]` when there are none, and absent from a hoster older than it. |
 | `401` | `{"error":"invalid token"}` | Missing, malformed, expired or wrong audience. |
 | `403` | `{"error":"not allowed to deploy this stack"}` | The stack does not exist, has no `[deploy]` rule, or the rule does not match the token. Not listed on the stack page. |
 | `404` | `{"error":"no such deployment"}` | No such id, or a deployment this run did not start (another run's, a UI deploy, …). |

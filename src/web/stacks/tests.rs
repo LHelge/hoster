@@ -10,10 +10,11 @@ use http_body_util::BodyExt as _;
 use super::*;
 use crate::health::HealthStats;
 use crate::orchestrator::{
-    InForce, PinChange, RestartStats, ServiceState, ServiceStatus, VolumeStanding, Wave,
+    InForce, PinChange, RestartStats, ServiceState, ServiceStatus, StoppedDependency,
+    VolumeStanding, Wave,
 };
 use crate::runtime::VolumeMount;
-use crate::stack::Stack;
+use crate::stack::{Name, Stack};
 use crate::store::{ContentHash, RevisionId, StackRevision};
 use crate::web::auth::tests::{Browser, ORIGIN, TestApp};
 
@@ -349,6 +350,31 @@ impl FakeStacks {
             .any(|s| s.name == service && matches!(s.state, ServiceState::Stopped { .. }))
     }
 
+    /// What applying `stack` does to its stopped services, as the orchestrator's preview says
+    /// it (ADR-0077 §2, §3): the `changed` ones it keeps stopped, or the first edge from a
+    /// service that is not stopped to one that is.
+    fn keeping_stopped(
+        &self,
+        stack: &Stack,
+        changed: &[String],
+    ) -> Result<Vec<String>, OrchestratorError> {
+        let stopped: std::collections::BTreeSet<Name> = self
+            .current(stack.name.as_ref())
+            .map(|status| status.stopped_services())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| name.parse().ok())
+            .collect();
+        if let Some(edge) = StoppedDependency::find(stack, &stopped).into_iter().next() {
+            return Err(OrchestratorError::StoppedDependency(edge));
+        }
+        Ok(changed
+            .iter()
+            .filter(|service| stopped.iter().any(|s| s.as_ref() == service.as_str()))
+            .cloned()
+            .collect())
+    }
+
     fn busy(status: &StackStatus) -> Result<(), OrchestratorError> {
         if status.active.is_some() || status.queued.is_some() {
             return Err(OrchestratorError::StackBusy(status.name.clone()));
@@ -404,6 +430,8 @@ impl StackControl for FakeStacks {
         let parsed = Stack::parse(toml)?;
         let stack = parsed.stack.name.to_string();
         let current = self.current(&stack);
+        let changed = self.changed.lock().unwrap().clone();
+        let kept_stopped = self.keeping_stopped(&parsed.stack, &changed)?;
         Ok(ApplyPreview {
             pins: vec![PinChange {
                 service: "storage".into(),
@@ -413,9 +441,9 @@ impl StackControl for FakeStacks {
             current: current.map(|s| s.revision),
             stack,
             warnings: parsed.warnings,
-            changed: self.changed.lock().unwrap().clone(),
+            changed,
             start_order: self.start_order.lock().unwrap().clone(),
-            kept_stopped: Vec::new(),
+            kept_stopped,
         })
     }
 
@@ -424,6 +452,21 @@ impl StackControl for FakeStacks {
         match Stack::parse(toml) {
             Ok(parsed) => {
                 let mut report = self.check.lock().unwrap().clone();
+                // An edge to a stopped service, at its `depends_on`, as the orchestrator
+                // reports it.
+                if let Err(OrchestratorError::StoppedDependency(edge)) =
+                    self.keeping_stopped(&parsed.stack, &[])
+                {
+                    let path = crate::stack::FieldPath::default()
+                        .key("services")
+                        .key(edge.service.as_ref())
+                        .key("depends_on");
+                    report.errors.push(Diagnostic {
+                        location: path.locate(toml),
+                        path,
+                        message: edge.to_string(),
+                    });
+                }
                 report.warnings.extend(parsed.warnings);
                 Ok(report)
             }
@@ -921,6 +964,13 @@ impl StackControl for FakeStacks {
             .current(stack)
             .ok_or_else(|| OrchestratorError::UnknownStack(stack.into()))?;
         let moved = *self.tags_moved.lock().unwrap();
+        let changed = if moved {
+            vec!["storage".into()]
+        } else {
+            Vec::new()
+        };
+        let kept_stopped =
+            self.keeping_stopped(&Stack::parse(&status.revision.toml)?.stack, &changed)?;
         Ok(ApplyPreview {
             stack: stack.into(),
             current: Some(status.revision),
@@ -930,13 +980,9 @@ impl StackControl for FakeStacks {
                 before: Some(digest(0xaa)),
                 after: digest(if moved { 0xbb } else { 0xaa }),
             }],
-            changed: if moved {
-                vec!["storage".into()]
-            } else {
-                Vec::new()
-            },
+            changed,
             start_order: Vec::new(),
-            kept_stopped: Vec::new(),
+            kept_stopped,
         })
     }
 
@@ -1000,15 +1046,17 @@ impl StackControl for FakeStacks {
             .current(stack)
             .ok_or_else(|| OrchestratorError::UnknownStack(stack.into()))?;
         let file = self.updated_file(stack, &status.revision.toml, choices)?;
+        let changed = self.changed.lock().unwrap().clone();
+        let kept_stopped = self.keeping_stopped(&Stack::parse(&file)?.stack, &changed)?;
         Ok(UpdatePreview {
             preview: ApplyPreview {
                 stack: stack.into(),
                 current: Some(status.revision.clone()),
                 warnings: Vec::new(),
                 pins: Vec::new(),
-                changed: self.changed.lock().unwrap().clone(),
+                changed,
                 start_order: Vec::new(),
-                kept_stopped: Vec::new(),
+                kept_stopped,
             },
             revision: status.revision,
             file,
@@ -1562,13 +1610,13 @@ async fn the_services_table_shows_dependencies_checks_and_waits() {
     // The reconciler holds storage back until api runs and passes.
     assert!(
         html.contains(&format!(
-            r#"<span class="pill pill-warn" title="stopped: the reconciler starts it once api runs and passes its check">{}waiting for api</span>"#,
+            r#"<span class="pill pill-warn" title="not running: the reconciler starts it once api runs and passes its check">{}waiting for api</span>"#,
             crate::web::Icon::Warning
         )),
         "{html}"
     );
     assert!(
-        html.contains(r#"<span class="visually-hidden">: stopped: the reconciler starts it once api runs and passes its check</span>"#),
+        html.contains(r#"<span class="visually-hidden">: not running: the reconciler starts it once api runs and passes its check</span>"#),
         "{html}"
     );
 }
@@ -5272,7 +5320,7 @@ image = "docker.io/rustfs/rustfs:1.0.0"
 "#;
 
 /// A signed-in app whose `notes` runs [`CHAIN`]: db, api and worker running in generation 2.
-async fn chain_app() -> (TestApp, Browser) {
+pub(in crate::web) async fn chain_app() -> (TestApp, Browser) {
     let app = TestApp::new().await;
     {
         let mut stacks = app.stacks.stacks.lock().unwrap();
@@ -5337,7 +5385,7 @@ fn controls_of(row: &str) -> Vec<(&str, Option<&str>)> {
 
 impl FakeStacks {
     /// Marks `services` of `notes` stopped by @octocat, as a Stop would.
-    fn stop(&self, services: &[&str]) {
+    pub(in crate::web) fn stop(&self, services: &[&str]) {
         let services: Vec<String> = services.iter().map(|s| (*s).to_owned()).collect();
         self.set_state("notes", &services, true, &Operator::from("octocat"));
     }
@@ -5844,4 +5892,238 @@ async fn the_service_actions_add_no_inline_script_or_style() {
             assert!(!html.contains(handler), "no inline handler: {html}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deploys of a stopped service (ADR-0077 §2, §3)
+// ---------------------------------------------------------------------------------------------
+
+/// [`CHAIN`] with storage depending on worker.
+fn on_worker() -> String {
+    CHAIN.replace(
+        "[services.storage]\nimage = \"docker.io/rustfs/rustfs:1.0.0\"\n",
+        "[services.storage]\nimage = \"docker.io/rustfs/rustfs:1.0.0\"\ndepends_on = [\"worker\"]\n",
+    )
+}
+
+#[tokio::test]
+async fn the_apply_preview_notes_a_stopped_changed_service_and_leaves_it_out_of_the_waves() {
+    let (app, browser) = chain_app().await;
+    app.stacks.stop(&["worker"]);
+    *app.stacks.changed.lock().unwrap() = vec!["api".into(), "worker".into()];
+    // The plan's start order has no wave for worker (the orchestrator's `Plan` leaves it out).
+    *app.stacks.start_order.lock().unwrap() = vec![Wave::Start(BTreeMap::from([(
+        "api".parse().unwrap(),
+        Vec::new(),
+    )]))];
+    let response = app
+        .send(post(
+            "/apply/preview",
+            &browser,
+            FORM,
+            encoded(&[("toml", CHAIN)]),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(
+        html.contains(r#"<span class="visually-hidden">Changes: </span>redeploy <strong>worker</strong> <span class="plan-note">stopped: deployed, not started</span>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            r#"<span class="visually-hidden">Changes: </span>redeploy <strong>api</strong></span>"#
+        ),
+        "a running one has no such note: {html}"
+    );
+    let order = &html[html.find(r#"id="order-title""#).unwrap()..];
+    let order = &order[..order.find("</section>").unwrap()];
+    assert!(order.contains("<strong>api</strong>"), "{order}");
+    assert!(!order.contains("worker"), "{order}");
+    assert!(
+        html.contains("Apply and redeploy 2 services</button>"),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn a_dependency_on_a_stopped_service_is_an_error_in_the_check_and_the_preview() {
+    let (app, browser) = chain_app().await;
+    app.stacks.stop(&["worker"]);
+    let file = on_worker();
+
+    // The editor's check: an error at the edge's `depends_on`, on its line.
+    let response = app
+        .send(post(
+            "/apply/check",
+            &browser,
+            FORM,
+            encoded(&[("toml", &file)]),
+        ))
+        .await;
+    let html = body(response).await;
+    let line = file
+        .lines()
+        .position(|l| l.starts_with("depends_on = [\"worker\"]"))
+        .unwrap()
+        + 1;
+    assert!(
+        html.contains(r#"<p class="live-summary live-fail" role="status">1 error</p>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(r#"data-line="{line}" data-severity="error""#)),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<code class="problem-path">services.storage.depends_on</code>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "storage depends on worker, which is stopped; start worker or apply without the edge"
+        ),
+        "{html}"
+    );
+
+    // The preview: refused, the edge shown on its line, and no Apply button.
+    let response = app
+        .send(post(
+            "/apply/preview",
+            &browser,
+            FORM,
+            encoded(&[("toml", &file)]),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = body(response).await;
+    assert!(
+        html.contains(r#"class="card plan-card preflight-fail""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "The stack file makes a service that is not stopped depend on a stopped one."
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<span class="problem-at">line {line}, column 1</span> · <code class="problem-path">services.storage.depends_on</code></span>"#
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<pre class="problem-source">depends_on = [&#34;worker&#34;]</pre>"#),
+        "{html}"
+    );
+    assert!(!html.contains("plan-confirm"), "no Apply button: {html}");
+    assert!(!html.contains(r#"hx-post="/apply""#), "{html}");
+
+    // Without the stop, the same file previews with its Apply button.
+    let (app, browser) = chain_app().await;
+    let response = app
+        .send(post(
+            "/apply/preview",
+            &browser,
+            FORM,
+            encoded(&[("toml", &file)]),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body(response).await.contains("plan-confirm"));
+}
+
+#[tokio::test]
+async fn the_reresolve_preview_notes_a_stopped_service_and_refuses_an_edge_to_one() {
+    let app = TestApp::new().await;
+    let browser = app.sign_in().await;
+    {
+        let mut stacks = app.stacks.stacks.lock().unwrap();
+        stacks[0].services[1].state = ServiceState::Stopped {
+            generation: 1,
+            digest: digest(0xaa),
+            since: Timestamp::now(),
+            by: Some("octocat".into()),
+        };
+    }
+    let html = body(
+        app.send(post("/stacks/notes/reresolve/preview", &browser, FORM, ""))
+            .await,
+    )
+    .await;
+    assert!(
+        html.contains(r#"redeploy <strong>storage</strong> <span class="plan-note">stopped: deployed, not started</span>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains("Apply and redeploy 1 service</button>"),
+        "{html}"
+    );
+
+    // The active revision makes a running service depend on a stopped one.
+    let (app, browser) = chain_app().await;
+    app.stacks.stop(&["db"]);
+    let response = app
+        .send(post("/stacks/notes/reresolve/preview", &browser, FORM, ""))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = body(response).await;
+    assert!(
+        html.contains("api depends on db, which is stopped; start db or apply without the edge"),
+        "{html}"
+    );
+    assert!(!html.contains("plan-confirm"), "no Apply button: {html}");
+}
+
+#[tokio::test]
+async fn the_deploy_form_names_the_stopped_ci_built_services() {
+    let (app, browser) = chain_app().await;
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    assert!(!html.contains("deploy-stopped"), "{html}");
+
+    app.stacks.stop(&["api", "worker"]);
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    assert!(
+        html.contains(r#"<p class="muted deploy-stopped" role="note">Stopped services stay stopped: a digest for api, worker is deployed without being started.</p>"#),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_service_deployed_meanwhile_says_its_generation_never_started() {
+    use crate::runtime::{ContainerRuntime, ContainerSpec, NetworkSpec, ServiceGeneration};
+    let (app, browser) = chain_app().await;
+    app.stacks.stop(&["worker"]);
+    // worker's current generation 2 was created by a deployment and never started.
+    let generation = ServiceGeneration {
+        stack: "notes".parse().unwrap(),
+        service: "worker".parse().unwrap(),
+        generation: 2,
+    };
+    let image = format!("ghcr.io/acme/worker@{}", digest(3));
+    let spec = ContainerSpec::new(&generation, DeploymentId::from(4), image.parse().unwrap());
+    app.runtime
+        .ensure_network(&NetworkSpec::for_stack(&generation.stack))
+        .await
+        .unwrap();
+    app.runtime.pull_image(&spec.image).await.unwrap();
+    app.runtime.create_container(&spec).await.unwrap();
+    // api's container ran and was stopped: no such line.
+    let api = start_container(&app, "notes", "api", 2, &[], std::time::Duration::ZERO).await;
+    app.runtime
+        .stop(&api, std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    app.stacks.stop(&["api"]);
+
+    let html = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    let worker = service_row(&html, "worker");
+    assert!(
+        worker.contains(r#"<span class="service-check service-never-started" title="Start runs this generation's container for the first time">g2 deployed while stopped, never started</span>"#),
+        "{worker}"
+    );
+    let api = service_row(&html, "api");
+    assert!(api.contains("stopped by @octocat"), "{api}");
+    assert!(!api.contains("never started"), "{api}");
 }

@@ -1,7 +1,8 @@
 //! The notes a deployment writes about its progress within a state (ADR-0056, architecture
 //! §5.1): [`Note`] words the engine's, and [`NoteKind`] sorts a deployment event's text by
 //! those same words and the health check's ([`ProbeOutput::is_probe`]), so a page can tag the
-//! start waves, the check each service gets and the probe results apart.
+//! start waves, the check each service gets, the probe results and the stopped services a
+//! deployment skips (ADR-0077 §3) apart.
 
 use std::fmt;
 use std::time::Duration;
@@ -138,6 +139,9 @@ pub enum NoteKind {
     Check,
     /// A changed probe result, the verdict, or why the probes stopped.
     Probe,
+    /// A stopped service the deployment deploys without starting or probing it (ADR-0077
+    /// §3): its creation and the line that it was kept stopped.
+    Skipped,
 }
 
 /// A deployment event that is none of the notes [`NoteKind`] knows.
@@ -156,14 +160,16 @@ impl TryFrom<&str> for NoteKind {
         if message.starts_with(Note::CHECKING) {
             return Ok(Self::Check);
         }
-        let wave = [Note::STARTING, Note::REPLACING, Note::CREATING]
+        if message.starts_with(Note::CREATING) || message.contains(Note::KEPT_STOPPED) {
+            return Ok(Self::Skipped);
+        }
+        let wave = [Note::STARTING, Note::REPLACING]
             .iter()
             .any(|prefix| message.starts_with(prefix))
             || [
                 Note::HEALTHY_AFTER,
                 Note::NEVER_RUN,
                 Note::UNCHANGED_RUNNING,
-                Note::KEPT_STOPPED,
             ]
             .iter()
             .any(|part| message.contains(part));
@@ -177,6 +183,7 @@ impl fmt::Display for NoteKind {
             Self::Wave => "wave",
             Self::Check => "check",
             Self::Probe => "probe",
+            Self::Skipped => "skipped",
         })
     }
 }
@@ -258,7 +265,7 @@ mod tests {
             (
                 Note::CreatingStopped(&db),
                 "creating db without starting it: it is stopped",
-                NoteKind::Wave,
+                NoteKind::Skipped,
             ),
             (
                 Note::KeptStopped {
@@ -267,7 +274,7 @@ mod tests {
                     at: Some(Timestamp::from_millis(1_797_672_600_000)),
                 },
                 "db: deployed, kept stopped (stopped by @octocat on 2026-12-19T09:30:00Z)",
-                NoteKind::Wave,
+                NoteKind::Skipped,
             ),
             (
                 Note::KeptStopped {
@@ -276,7 +283,7 @@ mod tests {
                     at: None,
                 },
                 "db: deployed, kept stopped",
-                NoteKind::Wave,
+                NoteKind::Skipped,
             ),
             (
                 Note::Checking {

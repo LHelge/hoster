@@ -775,10 +775,29 @@ its own dependencies pass. The stack overview shows each service's `depends_on` 
 (`health::CheckSpec`, the precedence of §5.5 in the same words as the deploy's, without ports),
 both from the same source as the reconciler and the monitor (`StackStatus::committed`, the last
 committed deployment's revision, else the active one), and the reconciler's "waiting for db" while
-the container is known not to run. A deployment's page tags these notes `wave`, `check` and
-`probe` by `orchestrator::NoteKind`, which reads the words the engine writes them with
+the container is known not to run. A deployment's page tags these notes `wave`, `check`,
+`probe` and `skipped` (a stopped service created without starting it, and kept stopped) by
+`orchestrator::NoteKind`, which reads the words the engine writes them with
 (`orchestrator::notes::Note`) and the health check's (`ProbeOutput::is_probe`), and shows an exec
 probe's output tail collapsed, read back from the event text by `health::ProbeOutput`.
+
+**Skipped stopped services in the UI and for CI** (ADR-0077 §2, §3). What a deployment kept
+stopped is read from `Deployment::skipped`, never from the event text. The deployment page (and
+its live status partial) lists each as "Skipped as stopped", worded by how far it got: `db:
+deployed, kept stopped. Start it to run sha256:…` once live, `stopped: deployed, not started` while
+it runs, and "was to be deployed without being started; this deployment did not go live" when it
+failed, was rejected, cancelled, superseded or is aborting. The apply, update and re-resolve
+previews note a changed stopped service (`ApplyPreview::kept_stopped`) as `stopped: deployed, not
+started`, and the start order leaves it out. A `StoppedDependency` makes the preview a failed
+Pre-flight with no Apply button, the edge located at its `services.<svc>.depends_on` line, as the
+editor's check reports it. The manual deploy form, and the redeploy and rollback confirmations,
+name the stack's stopped services as staying stopped. The overview row of a stopped service whose
+current container is `Created` says `g9 deployed while stopped, never started`. The status JSON
+CI reads (ADR-0070) carries `skipped`, the stored list in every state (always present, `[]` when
+none); a deployment that skipped services still ends `Live`. The deploy action, with `wait`, prints
+a notice naming them and exits 0 when the deployment went live (`Live` or `LiveWithWarnings`), and
+says nothing of them otherwise; an answer without the field, from an older hoster, reads as none
+skipped.
 
 **Generations and the commit point.** The generation counter is per stack and is assigned to each
 deployment attempt, but it is **recorded per service**: a deployment recreates only the services
