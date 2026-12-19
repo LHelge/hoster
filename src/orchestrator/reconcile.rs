@@ -1059,13 +1059,13 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         self.drain_logs(&container.id).await;
         match self.runtime.remove(&container.id).await {
             Ok(()) => {
-                self.forget_logs(&container.id);
+                self.container_removed(&container.id);
                 report.removed.push(container.name.clone());
                 true
             }
             // Removed meanwhile, e.g. by a deployment's clean-up.
             Err(err) if is_not_found(&err, ObjectKind::Container) => {
-                self.forget_logs(&container.id);
+                self.container_removed(&container.id);
                 true
             }
             Err(err) => {

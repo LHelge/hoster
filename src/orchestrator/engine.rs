@@ -1169,7 +1169,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     problems.push(format!("cannot stop {}: {err}", container.name));
                 }
                 match self.runtime.remove(&container.id).await {
-                    Ok(()) => self.forget_logs(&container.id),
+                    Ok(()) => self.container_removed(&container.id),
                     Err(err) => problems.push(format!("cannot remove {}: {err}", container.name)),
                 }
             }
@@ -1222,7 +1222,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         let mut problems = Vec::new();
         for (_, id) in std::mem::take(&mut run.created).into_iter().rev() {
             match self.runtime.remove(&id).await {
-                Ok(()) => self.forget_logs(&id),
+                Ok(()) => self.container_removed(&id),
                 Err(err) => problems.push(format!("cannot remove new container {id}: {err}")),
             }
         }

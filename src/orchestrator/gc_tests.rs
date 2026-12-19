@@ -70,6 +70,48 @@ fn retention_is_per_service_and_keeps_in_flight_targets() {
     assert!(!Retention::new(3, &[]).keeps(&digest(4)));
 }
 
+#[test]
+fn retention_names_the_services_that_keep_a_digest_and_why() {
+    let uses = [
+        image_use("api", 3, ImageUseKind::Current),
+        live("api", 3, 3),
+        live("api", 2, 2),
+        // In flight and also a rollback image: named once, as in flight.
+        image_use("api", 2, ImageUseKind::InFlight),
+        // worker runs the digest api rolls back to.
+        image_use("worker", 1, ImageUseKind::Current),
+        live("api", 1, 1),
+        image_use("web", 0x10, ImageUseKind::InFlight),
+    ];
+    let retention = Retention::new(3, &uses);
+    let keeper = |service: &str, reason| Keeper {
+        stack: "notes".into(),
+        service: service.into(),
+        reason,
+    };
+    assert_eq!(
+        retention.keepers(&digest(3)),
+        [keeper("api", KeepReason::Current)]
+    );
+    assert_eq!(
+        retention.keepers(&digest(2)),
+        [keeper("api", KeepReason::InFlight)]
+    );
+    assert_eq!(
+        retention.keepers(&digest(1)),
+        [
+            keeper("api", KeepReason::Rollback),
+            keeper("worker", KeepReason::Current)
+        ]
+    );
+    assert_eq!(
+        retention.keepers(&digest(0x10)),
+        [keeper("web", KeepReason::InFlight)]
+    );
+    assert!(retention.keepers(&digest(9)).is_empty());
+    assert!(!retention.keeps(&digest(9)));
+}
+
 fn api_image(d: u8) -> String {
     format!("ghcr.io/acme/notes-api@{}", digest(d))
 }

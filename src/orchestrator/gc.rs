@@ -16,7 +16,7 @@
 //! `CleaningUp`, and the reconciler removes leftovers (ADR-0028). Volumes are never pruned
 //! (ADR-0030).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,10 +50,11 @@ impl Default for GcSettings {
 }
 
 /// The digests no image garbage collection may remove: the union of every service's retention
-/// set.
+/// set, with the services that keep each one. This is the only definition of "kept" (ADR-0078
+/// §1): garbage collection asks [`Self::keeps`], the image inventory names [`Self::keepers`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Retention {
-    kept: BTreeSet<String>,
+    kept: BTreeMap<String, Vec<Keeper>>,
 }
 
 impl Retention {
@@ -61,7 +62,6 @@ impl Retention {
     /// deployment's digest, and the distinct digests of its newest `keep` successful
     /// deployments other than the current one.
     pub(super) fn new(keep: usize, uses: &[ImageUse]) -> Self {
-        let mut kept = BTreeSet::new();
         let mut services: BTreeMap<(&str, &str), Service<'_>> = BTreeMap::new();
         for image in uses {
             let service = services
@@ -69,13 +69,12 @@ impl Retention {
                 .or_default();
             match image.kind {
                 ImageUseKind::Current => service.current = Some(&image.digest),
-                ImageUseKind::InFlight => {
-                    kept.insert(image.digest.clone());
-                }
+                ImageUseKind::InFlight => service.in_flight.push(&image.digest),
                 ImageUseKind::Live(id) => service.live.push((id, &image.digest)),
             }
         }
-        for mut service in services.into_values() {
+        let mut kept: BTreeMap<String, Vec<Keeper>> = BTreeMap::new();
+        for ((stack, name), mut service) in services {
             service.live.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
             let mut earlier: Vec<&str> = Vec::new();
             for (_, digest) in &service.live {
@@ -86,22 +85,66 @@ impl Retention {
                     earlier.push(digest);
                 }
             }
-            kept.extend(service.current.map(str::to_owned));
-            kept.extend(earlier.into_iter().map(str::to_owned));
+            // One reason per digest and service: current before in flight before rollback.
+            let mut reasons: Vec<(&str, KeepReason)> = Vec::new();
+            let candidates = service
+                .current
+                .map(|digest| (digest, KeepReason::Current))
+                .into_iter()
+                .chain(service.in_flight.iter().map(|d| (*d, KeepReason::InFlight)))
+                .chain(earlier.iter().map(|d| (*d, KeepReason::Rollback)));
+            for (digest, reason) in candidates {
+                if !reasons.iter().any(|(d, _)| *d == digest) {
+                    reasons.push((digest, reason));
+                }
+            }
+            for (digest, reason) in reasons {
+                kept.entry(digest.to_owned()).or_default().push(Keeper {
+                    stack: stack.to_owned(),
+                    service: name.to_owned(),
+                    reason,
+                });
+            }
         }
         Self { kept }
     }
 
     /// Whether some service keeps `digest`.
     pub(super) fn keeps(&self, digest: &str) -> bool {
-        self.kept.contains(digest)
+        self.kept.contains_key(digest)
     }
+
+    /// The services that keep `digest`, by stack and service name; empty when none does.
+    pub(super) fn keepers(&self, digest: &str) -> &[Keeper] {
+        self.kept.get(digest).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// One service whose retention set names a digest, and why.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Keeper {
+    pub stack: String,
+    pub service: String,
+    pub reason: KeepReason,
+}
+
+/// Why a service keeps a digest (ADR-0041).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeepReason {
+    /// The service's current digest.
+    Current,
+    /// The target of a deployment of the service that has not finished.
+    InFlight,
+    /// One of the service's last successful digests other than the current one: a rollback
+    /// candidate.
+    Rollback,
 }
 
 /// One service's digests while its retention set is worked out.
 #[derive(Default)]
 struct Service<'a> {
     current: Option<&'a str>,
+    in_flight: Vec<&'a str>,
     live: Vec<(crate::store::DeploymentId, &'a str)>,
 }
 
@@ -171,6 +214,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         match self.runtime.remove_image(&image).await {
             // Already gone (removed by hand): only the record is left to forget.
             Ok(()) | Err(RuntimeError::NotFound { .. }) => {
+                self.forget_image_inventory();
                 self.store
                     .forget_image(&recorded.repository, &recorded.digest)
                     .await?;
