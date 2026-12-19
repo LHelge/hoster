@@ -23,7 +23,7 @@ Reuse `Retention` from `src/orchestrator/gc.rs` (extend it to say *which* servic
 
 Also give totals: bytes of images per state (counting shared layers once; say how in the doc comment), bytes of volumes, and the reclaimable total that "prune unused" would free.
 
-Cache the result for 60 s (OQ-50 Q5 recommendation; if the decision differs, follow the ADR) with the time it was read, so the page can say how old it is. A failed read is an error the page shows, not an empty list.
+Cache the result for 60 s (ADR-0078 §7), dropped after any removal, with the time it was read, so the page can say how old it is. A failed read is an error the page shows, not an empty list.
 
 ## Acceptance Criteria
 - [ ] One orchestrator method returns the inventory; the classification is unit-tested with the fake runtime for all four states, including an image both in use and kept, and a digest kept by two services
@@ -32,5 +32,5 @@ Cache the result for 60 s (OQ-50 Q5 recommendation; if the decision differs, fol
 - [ ] No removal in this task
 
 ## References
-- ADR-0041 (with its correction: the `images` table), ADR-0066 (cached reads, `—` for unknown)
+- ADR-0078 §1 and §7, ADR-0041 (with its correction: the `images` table), ADR-0066 (cached reads, `—` for unknown)
 - `src/orchestrator/gc.rs`, `src/orchestrator/gc_tests.rs`, `migrations/0007_images.up.sql`

@@ -1,10 +1,10 @@
 ---
 id: mt8.ca
 title: "Decide: removing images from the admin UI (OQ-50)"
-status: open
+status: done
 priority: P3
 created: "2026-12-19T10:14:02.795689638Z"
-updated: "2026-12-19T10:14:02.795689638Z"
+updated: "2026-12-19T10:24:55.446601826Z"
 tags:
   - decision
 ---
@@ -15,9 +15,9 @@ The System page's image list (epic mt8) shows four states per image: in use, kep
 The read-only listing tasks of mt8 do not wait for this; only the removal task does.
 
 ## Acceptance Criteria
-- [ ] Owner decides; ADR written and indexed in docs/adr/README.md; ADR-0041 and ADR-0055 amended as decided
-- [ ] OQ-50 marked resolved with a pointer to the ADR
-- [ ] The removal task of mt8 updated to match the decision
+- [x] Owner decides; ADR written and indexed in docs/adr/README.md; ADR-0041 and ADR-0055 amended as decided
+- [x] OQ-50 marked resolved with a pointer to the ADR
+- [x] The removal task of mt8 updated to match the decision
 
 ## References
 - docs/open-questions.md OQ-50
