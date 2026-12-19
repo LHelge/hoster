@@ -168,6 +168,27 @@ repositories pin; `actions/*/test.sh` run in CI. See
 Static sites are packed into a small static-file server image and deployed the same way; see
 [Hosting a static site](https://docs.hoster.lhelge.se/wiki/static-sites/).
 
+### Agent skill
+
+A coding agent working in an app repository can do that setup with hoster's skill: it writes the
+stack file and the workflows, and lists the steps that remain yours (DNS, the GitHub environment,
+applying the stack and setting its secrets in the admin UI). This repository is a Claude Code
+plugin marketplace with one plugin, `hoster`. In Claude Code:
+
+```
+/plugin marketplace add LHelge/hoster
+/plugin install hoster@hoster
+```
+
+or from a shell, `claude plugin install hoster --marketplace LHelge/hoster`. Then ask the agent to
+deploy the project to hoster, or run `/hoster:hoster`.
+
+The skill is [plugin/skills/hoster/SKILL.md](plugin/skills/hoster/SKILL.md), in the open Agent
+Skills format. Its `references/` and `examples/` are copies of the wiki pages and of
+[examples/](examples/), written by `scripts/sync-skill.py`; run it after changing one of them, and
+CI fails when they are stale. The plugin's version is hoster's, bumped by `scripts/release.sh`,
+so installed copies update with each release.
+
 ## License
 
 Licensed under either of

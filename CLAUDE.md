@@ -20,6 +20,9 @@ aphid site in `site/content/wiki/`, published at https://docs.hoster.lhelge.se. 
 with `[[slug]]` or `[[slug#anchor|text]]`; `aphid build` in `site/` fails on a broken one.
 `site/content/blog/` holds one post per release (README "Cutting a release"), and `site/theme/` is
 the site's own aphid theme, which copies the admin UI's tokens and fonts from `assets/`.
+`plugin/` is the agent skill app repositories install (README "Agent skill"); its `references/`
+and `examples/` are generated, so run `scripts/sync-skill.py` after editing a wiki page or an
+example it copies. `.claude/skills/` is for work on hoster itself.
 `docs/` holds the internal design docs (ADRs, architecture, open questions, spikes).
 4. **Don't read** `docs/open-questions.md` unless you are raising a new question; it is history.
    `docs/architecture.md` §1 ("Verified against") is reference material for library behaviour,
