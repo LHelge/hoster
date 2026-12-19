@@ -2166,7 +2166,11 @@ mod migrations {
         INSERT INTO stopped_services VALUES ('notes', 'api', 1, 'me', NULL);
         INSERT INTO events (at, kind, severity, stack, subject, message, meta)
             VALUES (3, 'service_stopped', 'info', 'notes', '/stacks/notes', 'stopped', NULL),
-                   (4, 'volume_deleted', 'warning', 'notes', '/stacks/notes', 'gone', NULL);
+                   (4, 'volume_deleted', 'warning', 'notes', '/stacks/notes', 'gone', NULL),
+                   (5, 'terminal_opened', 'info', 'notes', 'api', 'opened', NULL),
+                   (6, 'terminal_closed', 'info', 'notes', 'api', 'closed', NULL),
+                   (7, 'file_downloaded', 'info', 'notes', 'api', 'down', NULL),
+                   (8, 'file_uploaded', 'info', 'notes', 'api', 'up', NULL);
     ";
 
     #[tokio::test]
@@ -2212,7 +2216,8 @@ mod migrations {
                 assert_eq!((stacks, deployments), (2, 2), "after undo to {previous}");
             }
             if (10..14).contains(&previous) {
-                // The kinds of the stopped services (ADR-0077) go with their migration.
+                // The kinds of the stopped services (ADR-0077) go with their migration, and
+                // the terminal's and file transfer's (ADR-0076), new in the same release.
                 let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM events ORDER BY id")
                     .fetch_all(pool)
                     .await
