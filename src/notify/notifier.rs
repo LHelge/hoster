@@ -12,6 +12,14 @@
 //! The settings are read before every mail and the API key on every delivery, so a change in
 //! Settings applies without a restart. Switching notifications on moves the cursor to the newest event
 //! (`Store::set_notification_settings`), so nothing from before is mailed.
+//!
+//! A service the operator stopped is reminded of once, [`Notifier::STILL_STOPPED`] after its stop
+//! (ADR-0077 §6). At the start of every pass with notifications on, the notifier asks the store
+//! for the stopped marks that are due and records one `service_still_stopped` event for each,
+//! with the mark's `reminded_at` in the same transaction; the pass then mails those events as
+//! any other past the cursor. "Sent once" is the stored `reminded_at`, so a restart neither
+//! repeats a reminder nor loses one that fell due while hoster was down: that one is recorded,
+//! fresh, at the next pass.
 
 mod triage;
 
@@ -32,7 +40,7 @@ use super::{
     Provider, ProviderKind,
 };
 use crate::instance::Instance;
-use crate::orchestrator::{EventLog, NotificationEvents, UiEvent};
+use crate::orchestrator::{EventLog, NotificationEvents, StoppedEvents, UiEvent};
 use crate::secrets::SecretStore;
 use crate::store::{
     DeliveryOutcome, Event, LastDelivery, NotificationSettings, Store, StoreError, Timestamp,
@@ -191,6 +199,9 @@ pub struct Notifier {
     retry: Retry,
     cap: HourlyCap,
     failures: FailureEvents,
+    /// The time the stopped reminders fall due against, instead of the clock (tests).
+    #[cfg(test)]
+    pinned: Option<Timestamp>,
 }
 
 impl Notifier {
@@ -198,6 +209,10 @@ impl Notifier {
     const BATCH: u32 = 100;
     /// How often the notifier looks without a wake-up, and sends a due summary.
     const TICK: Duration = Duration::from_secs(60);
+    /// A stopped service is reminded of once, this long after its stop (ADR-0077 §6). Switching
+    /// notifications on marks the stops older than this reminded without a mail
+    /// (`Store::set_notification_settings`).
+    pub const STILL_STOPPED: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// A notifier reading `store`, recording delivery failures in `events`, building providers
     /// with `mailer`, signing with `instance`'s name and linking to `admin`, woken by `wake`.
@@ -218,7 +233,25 @@ impl Notifier {
             retry: Retry::default(),
             cap: HourlyCap::default(),
             failures: FailureEvents::default(),
+            #[cfg(test)]
+            pinned: None,
         }
+    }
+
+    /// Makes the stopped reminders fall due as if it were `at` (tests): a mark is due once it is
+    /// older than [`Self::STILL_STOPPED`] at that time, whatever the clock says.
+    #[cfg(test)]
+    fn pin(&mut self, at: Timestamp) {
+        self.pinned = Some(at);
+    }
+
+    /// The time the stopped reminders fall due against: now, or the pinned time in tests.
+    fn reminders_now(&self) -> Timestamp {
+        #[cfg(test)]
+        if let Some(at) = self.pinned {
+            return at;
+        }
+        Timestamp::now()
     }
 
     /// Replaces the retry back-off and the fallback timer (tests).
@@ -284,6 +317,7 @@ impl Notifier {
             if !self.summarise(&route, cancel).await {
                 return Ok(());
             }
+            self.remind_stopped().await?;
             loop {
                 let cursor = self.store.notifier_cursor().await?;
                 let batch = self.store.events_after(cursor, Self::BATCH).await?;
@@ -294,7 +328,11 @@ impl Notifier {
                     if self.settings_changed(&settings).await? {
                         continue 'settings;
                     }
-                    let verdict = triage.judge(event, Timestamp::now());
+                    let stopped = match Triage::marks_for(event) {
+                        Some(stack) => self.store.stopped_services(stack).await?,
+                        None => Vec::new(),
+                    };
+                    let verdict = triage.judge(event, &stopped, Timestamp::now());
                     let delivered = match verdict.mail {
                         Some(mailing) => {
                             let notice = match mailing {
@@ -340,6 +378,30 @@ impl Notifier {
             }
             return Ok(());
         }
+    }
+
+    /// Records a `service_still_stopped` event for every stopped mark older than
+    /// [`Self::STILL_STOPPED`] that has not been reminded of, setting its `reminded_at` in the
+    /// same transaction, and announces each on `ui_events`. The pass mails them from the event
+    /// log. A mark that Start cleared, or that was reminded of, since the store listed it is
+    /// left alone.
+    async fn remind_stopped(&self) -> Result<(), StoreError> {
+        let due = self
+            .store
+            .stopped_reminders_due(self.reminders_now() - Self::STILL_STOPPED)
+            .await?;
+        for mark in due {
+            let event = StoppedEvents::still_stopped(&mark);
+            if let Some(recorded) = self.store.remind_stopped_recorded(&mark, &event).await? {
+                tracing::info!(
+                    stack = mark.stack,
+                    service = mark.service,
+                    "a service is still stopped a day after its stop"
+                );
+                self.events.announce(recorded);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the stored settings are no longer `settings`.

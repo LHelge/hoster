@@ -820,7 +820,6 @@ pub struct StoppedEvents;
 impl StoppedEvents {
     /// `mark` has been stopped for 24 hours: `shop: api has been stopped for 24 hours (stopped
     /// by @lhelge)`.
-    #[allow(dead_code, reason = "recorded by the notifier's reminder of xfj.vv")]
     pub fn still_stopped(mark: &StoppedService) -> NewEvent {
         let by = mark.stopped_by.as_deref().map(Operator::from);
         let message = format!(
@@ -1192,7 +1191,6 @@ impl EventTopic {
     /// The services a `service_stopped` event says the stop marked, the one the operator
     /// stopped first and then its dependents, read from its meta line; empty for any other
     /// event. Service names hold no `,`, space or `·`.
-    #[allow(dead_code, reason = "read by the notifier's silent close of xfj.vv")]
     pub fn stopped(event: &Event) -> Vec<&str> {
         if event.kind != EventKind::ServiceStopped {
             return Vec::new();

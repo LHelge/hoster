@@ -71,7 +71,7 @@ fn deploy(id: i64, kind: EventKind, severity: Severity) -> Event {
 
 /// Judges `event` at `now` and, as the notifier does once the mail went out, settles it.
 fn run(triage: &mut Triage, event: &Event, now: Timestamp) -> Verdict {
-    let verdict = triage.judge(event, now);
+    let verdict = triage.judge(event, &[], now);
     triage.settle(&verdict.step(event, verdict.mail.is_some(), now));
     verdict
 }
@@ -126,7 +126,7 @@ fn services_of_one_stack_are_separate_problems() {
 fn a_recovery_of_a_problem_that_was_not_mailed_is_silent() {
     let triage = Triage::default();
     assert_eq!(
-        triage.judge(&crash_loop_left(1, "web"), t0()),
+        triage.judge(&crash_loop_left(1, "web"), &[], t0()),
         Verdict::silent()
     );
     let healthy = event(
@@ -135,7 +135,7 @@ fn a_recovery_of_a_problem_that_was_not_mailed_is_silent() {
         Severity::Success,
         "notes/web is healthy again",
     );
-    assert_eq!(triage.judge(&healthy, t0()), Verdict::silent());
+    assert_eq!(triage.judge(&healthy, &[], t0()), Verdict::silent());
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn a_certificate_recovery_is_mailed_only_for_a_host_whose_failure_was() {
         t0(),
     );
     let other = cert(2, EventKind::CertificateIssued, "www.example.com");
-    assert_eq!(triage.judge(&other, t0()), Verdict::silent());
+    assert_eq!(triage.judge(&other, &[], t0()), Verdict::silent());
     let renewed = run(
         &mut triage,
         &cert(3, EventKind::CertificateRenewed, "app.example.com"),
@@ -186,7 +186,10 @@ fn a_certificate_recovery_is_mailed_only_for_a_host_whose_failure_was() {
     assert_eq!(renewed.closes[0].kind, EventKind::CertificateFailed);
     // With "also successes" every certificate mails.
     let triage = Triage::new([], true);
-    assert_eq!(mailed(&triage.judge(&other, t0())), Some(Mailing::Event));
+    assert_eq!(
+        mailed(&triage.judge(&other, &[], t0())),
+        Some(Mailing::Event)
+    );
 }
 
 #[test]
@@ -233,9 +236,9 @@ fn every_deploy_problem_mails_and_the_next_success_is_its_recovery() {
     assert_eq!(succeeded.closes.len(), 1);
     // The next success has no problem to end.
     let next = deploy(4, EventKind::DeploySucceeded, Severity::Success);
-    assert_eq!(triage.judge(&next, t0()), Verdict::silent());
+    assert_eq!(triage.judge(&next, &[], t0()), Verdict::silent());
     assert_eq!(
-        mailed(&Triage::new([], true).judge(&next, t0())),
+        mailed(&Triage::new([], true).judge(&next, &[], t0())),
         Some(Mailing::Event)
     );
 }
@@ -244,7 +247,7 @@ fn every_deploy_problem_mails_and_the_next_success_is_its_recovery() {
 fn a_cancelled_deploy_is_not_mailed() {
     let triage = Triage::default();
     let cancelled = deploy(1, EventKind::DeployFailed, Severity::Warning);
-    assert_eq!(triage.judge(&cancelled, t0()), Verdict::silent());
+    assert_eq!(triage.judge(&cancelled, &[], t0()), Verdict::silent());
 }
 
 #[test]
@@ -252,7 +255,7 @@ fn the_fixed_sets_are_followed() {
     let triage = Triage::new([], true);
     let always = [EventKind::HosterUpdated, EventKind::HosterRolledBack];
     for kind in always {
-        let verdict = triage.judge(&event(1, kind, Severity::Info, "hoster"), t0());
+        let verdict = triage.judge(&event(1, kind, Severity::Info, "hoster"), &[], t0());
         assert_eq!(mailed(&verdict), Some(Mailing::Event), "{kind}");
         assert_eq!(verdict.opens, None);
     }
@@ -275,7 +278,7 @@ fn the_fixed_sets_are_followed() {
         EventKind::VolumeDeleted,
     ];
     for kind in never {
-        let verdict = triage.judge(&event(1, kind, Severity::Warning, "x"), t0());
+        let verdict = triage.judge(&event(1, kind, Severity::Warning, "x"), &[], t0());
         assert_eq!(verdict.mail, None, "{kind}");
     }
     let unhealthy = event(
@@ -285,7 +288,7 @@ fn the_fixed_sets_are_followed() {
         "notes/web is unhealthy",
     );
     assert_eq!(
-        mailed(&triage.judge(&unhealthy, t0())),
+        mailed(&triage.judge(&unhealthy, &[], t0())),
         Some(Mailing::Event)
     );
 }
@@ -298,10 +301,10 @@ fn stale_events_are_not_mailed_but_still_close_problems() {
     let stale_left = run(&mut triage, &crash_loop_left(2, "web"), later);
     assert_eq!(stale_left.mail, None);
     assert_eq!(stale_left.closes.len(), 1);
-    let stale_problem = triage.judge(&crash_loop(3, "web"), later);
+    let stale_problem = triage.judge(&crash_loop(3, "web"), &[], later);
     assert_eq!(stale_problem, Verdict::silent(), "not mailed, not recorded");
     // Exactly one hour old is still mailed.
-    let edge = triage.judge(&crash_loop(4, "web"), t0() + Triage::STALE);
+    let edge = triage.judge(&crash_loop(4, "web"), &[], t0() + Triage::STALE);
     assert_eq!(mailed(&edge), Some(Mailing::Event));
 }
 
@@ -471,15 +474,179 @@ fn a_restart_forgets_crash_loops_and_health_but_not_certificates() {
     assert_eq!(verdict.closes[0].kind, EventKind::CrashLoopEntered);
 }
 
+/// A stop of `services` (the stopped one first, then its dependents) of `stack`, as
+/// `OperatorEvents::service_stopped` writes it.
+fn stopped(id: i64, stack: &str, services: &[&str]) -> Event {
+    Event {
+        stack: Some(stack.into()),
+        subject: Some(format!("/stacks/{stack}")),
+        meta: Some(format!("stopped {} · by @octocat", services.join(", "))),
+        ..event(
+            id,
+            EventKind::ServiceStopped,
+            Severity::Info,
+            &format!("Stopped {} of {stack}", services[0]),
+        )
+    }
+}
+
+fn unhealthy(id: i64, service: &str) -> Event {
+    event(
+        id,
+        EventKind::HealthChanged,
+        Severity::Warning,
+        &format!("notes/{service} is unhealthy"),
+    )
+}
+
+/// The stopped mark of `service` of notes, stopped at `at`.
+fn mark(service: &str, at: Timestamp) -> StoppedService {
+    StoppedService {
+        stack: "notes".into(),
+        service: service.into(),
+        stopped_at: at,
+        stopped_by: Some("octocat".into()),
+        reminded_at: None,
+    }
+}
+
+#[test]
+fn a_stop_closes_the_problems_of_every_service_it_stopped_silently() {
+    let mut triage = Triage::default();
+    for event in [
+        crash_loop(1, "db"),
+        unhealthy(2, "db"),
+        crash_loop(3, "api"),
+        unhealthy(4, "web"),
+    ] {
+        assert!(run(&mut triage, &event, t0()).mail.is_some());
+    }
+    // Another stack's db is another service.
+    let other = Event {
+        stack: Some("shop".into()),
+        message: "shop/db is crash looping".into(),
+        ..crash_loop(5, "db")
+    };
+    assert!(run(&mut triage, &other, t0()).mail.is_some());
+
+    // Stopping db takes its dependent api along: both their problems close, without a mail.
+    let stop = run(&mut triage, &stopped(6, "notes", &["db", "api"]), t0());
+    assert_eq!(stop.mail, None);
+    assert_eq!(stop.opens, None);
+    let closed: Vec<_> = stop
+        .closes
+        .iter()
+        .map(|key| (key.kind, key.subject.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        closed,
+        [
+            (EventKind::CrashLoopEntered, "notes/api"),
+            (EventKind::CrashLoopEntered, "notes/db"),
+            (EventKind::HealthChanged, "notes/db"),
+        ]
+    );
+    // No 24 h problem reminder for them; web and shop's db are still open.
+    let mut reminders: Vec<_> = triage
+        .reminders(t0() + Triage::REMINDER)
+        .into_iter()
+        .map(|problem| problem.key.subject.unwrap())
+        .collect();
+    reminders.sort();
+    assert_eq!(reminders, ["notes/web", "shop/db"]);
+    // Their recoveries, should any come, have nothing to recover: no mail.
+    assert_eq!(run(&mut triage, &crash_loop_left(7, "db"), t0()).mail, None);
+}
+
+#[test]
+fn a_service_problem_written_after_its_stop_is_not_opened() {
+    let triage = Triage::default();
+    let stop = t0() - MINUTE;
+    let marks = [mark("db", stop), mark("api", stop)];
+    // A crash loop or failed probe seen before the stop but written after it.
+    for event in [crash_loop(1, "db"), unhealthy(2, "api")] {
+        assert_eq!(triage.judge(&event, &marks, t0()), Verdict::silent());
+    }
+    // A problem from before the stop is a problem (the stop closes it when it comes).
+    let earlier = Event {
+        at: stop - MINUTE,
+        ..crash_loop(3, "db")
+    };
+    assert!(triage.judge(&earlier, &marks, t0()).opens.is_some());
+    // Another service, or the same name in another stack, is not held back.
+    assert!(
+        triage
+            .judge(&crash_loop(4, "web"), &marks, t0())
+            .opens
+            .is_some()
+    );
+    let other = Event {
+        stack: Some("shop".into()),
+        message: "shop/db is crash looping".into(),
+        ..crash_loop(5, "db")
+    };
+    assert!(triage.judge(&other, &marks, t0()).opens.is_some());
+    // A deploy failure of the stack is not a service's problem: it is mailed.
+    let failed = deploy(6, EventKind::DeployFailed, Severity::Error);
+    assert_eq!(Triage::marks_for(&failed), None);
+    assert!(triage.judge(&failed, &marks, t0()).mail.is_some());
+}
+
+#[test]
+fn after_start_a_problem_is_a_new_problem() {
+    let mut triage = Triage::default();
+    run(&mut triage, &crash_loop(1, "db"), t0());
+    run(&mut triage, &stopped(2, "notes", &["db"]), t0());
+    // Start deleted the mark: the next crash loop opens the key and mails as usual.
+    let again = run(&mut triage, &crash_loop(3, "db"), t0() + MINUTE);
+    assert_eq!(mailed(&again), Some(Mailing::Event));
+    assert!(again.opens.is_some());
+}
+
+#[test]
+fn only_a_service_problem_needs_the_stopped_marks() {
+    assert_eq!(Triage::marks_for(&crash_loop(1, "db")), Some("notes"));
+    assert_eq!(Triage::marks_for(&unhealthy(2, "db")), Some("notes"));
+    for event in [
+        crash_loop_left(3, "db"),
+        cert(4, EventKind::CertificateFailed, "notes.example.com"),
+        stopped(5, "notes", &["db"]),
+    ] {
+        assert_eq!(Triage::marks_for(&event), None, "{}", event.kind);
+    }
+}
+
+#[test]
+fn a_still_stopped_reminder_mails_once_as_itself() {
+    let mut triage = Triage::default();
+    let reminder = event(
+        1,
+        EventKind::ServiceStillStopped,
+        Severity::Warning,
+        "notes: db has been stopped for 24 hours (stopped by @octocat)",
+    );
+    let verdict = run(&mut triage, &reminder, t0());
+    assert_eq!(mailed(&verdict), Some(Mailing::Event));
+    assert_eq!(verdict.opens, None, "not a problem key");
+    assert!(verdict.closes.is_empty());
+    // Nothing is held open, so nothing is repeated or recovered.
+    assert!(triage.reminders(t0() + 2 * Triage::REMINDER).is_empty());
+}
+
 #[test]
 fn an_undelivered_problem_is_not_recorded() {
     let mut triage = Triage::default();
     let problem = crash_loop(1, "web");
-    let verdict = triage.judge(&problem, t0());
+    let verdict = triage.judge(&problem, &[], t0());
     let step = verdict.step(&problem, false, t0());
     assert!(step.notified.is_empty());
     triage.settle(&step);
-    assert!(triage.judge(&crash_loop(2, "web"), t0()).mail.is_some());
+    assert!(
+        triage
+            .judge(&crash_loop(2, "web"), &[], t0())
+            .mail
+            .is_some()
+    );
 }
 
 #[test]

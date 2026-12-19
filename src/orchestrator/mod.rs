@@ -114,13 +114,9 @@ pub use controls::CheckOutcome;
 pub use controls::{StartOutcome, StopOutcome};
 use engine::{Run, Target};
 use event_log::OperatorEvents;
-#[allow(
-    unused_imports,
-    reason = "the notifier's stopped reminder of xfj.vv records it"
-)]
-pub use event_log::StoppedEvents;
 pub use event_log::{
-    EventLog, EventTopic, HosterEvents, NotificationEvents, Operator, RegistryEvents, UpdateEvents,
+    EventLog, EventTopic, HosterEvents, NotificationEvents, Operator, RegistryEvents,
+    StoppedEvents, UpdateEvents,
 };
 pub use event_log::{FileEvents, FileSize};
 pub use event_log::{TerminalCloseReason, TerminalEvents};
