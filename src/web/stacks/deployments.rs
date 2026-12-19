@@ -13,8 +13,11 @@
 //! `/deployments/<id>`: state and duration, cancel (before `Switching`, ADR-0040) and redeploy,
 //! the failure, the target digests, the webhook's provenance and the transitions. Notes the
 //! deployment wrote within a state (start waves, the check each service gets, probe results;
-//! ADR-0056) span the From and To columns and carry a `wave`, `check` or `probe` tag, and an
-//! exec probe's output tail is collapsed under its result. A running
+//! ADR-0056) span the From and To columns and carry a `wave`, `check`, `probe` or `skipped` tag,
+//! and an exec probe's output tail is collapsed under its result. The stopped services the
+//! deployment deploys without starting them ([`Deployment::skipped`], ADR-0077 §3) are listed
+//! as "Skipped as stopped", and the redeploy confirm names the stack's stopped services, which
+//! a redeploy keeps stopped. A running
 //! deployment's page follows it over SSE (`GET …/deployments/{id}/events`): the stream sends the
 //! status partial at once, again whenever the orchestrator reports the deployment moved on
 //! `ui_events` (or the receiver lagged), and ends with an `end` event once the deployment is
@@ -38,7 +41,7 @@ use super::frame::{StackHeader, Tab};
 use super::list::{Ago, Commit, Source};
 use super::{DeployForm, Outcome, ShortDigest, Stacks, When};
 use crate::health::ProbeOutput;
-use crate::orchestrator::{self, NoteKind, OrchestratorError, UiEvent};
+use crate::orchestrator::{self, NoteKind, OrchestratorError, StackStatus, UiEvent};
 use crate::stats::Elapsed;
 use crate::store::{Deployment, DeploymentEvent, DeploymentId, DeploymentState};
 use crate::web::auth::{Auth, Session};
@@ -73,13 +76,17 @@ impl Stacks {
             .find(|d| d.state.is_redeployable())
             .map(|d| d.id);
         let ending = terminals.redeploy_note(&name);
+        let stopped = status.stopped_services();
         Page(HistoryPage {
             layout,
             header: stacks.header(&status, Tab::Deployments, &terminals).await,
             limit: Self::HISTORY,
             deployments: deployments
                 .iter()
-                .map(|d| HistoryRow::new(d, latest_live, ending.as_deref(), now))
+                .map(|d| {
+                    let redeploy = Redeploy::of(d, latest_live, ending.as_deref(), &stopped);
+                    HistoryRow::new(d, redeploy, now)
+                })
                 .collect(),
         })
         .into_response()
@@ -236,8 +243,8 @@ impl Stacks {
         terminals: &Terminals,
     ) -> Result<DeploymentView, OrchestratorError> {
         let (deployment, events) = self.0.deployment(stack, id).await?;
-        let latest_live = if deployment.state.is_redeployable() {
-            match self.0.latest_live(stack).await {
+        let (latest_live, stopped) = if deployment.state.is_redeployable() {
+            let latest_live = match self.0.latest_live(stack).await {
                 Ok(live) => live.map(|d| d.id),
                 // A removed stack keeps its history; it has nothing to roll back to.
                 Err(OrchestratorError::UnknownStack(_)) => None,
@@ -245,15 +252,33 @@ impl Stacks {
                     tracing::warn!(stack, error = %err, "looking up the latest live deployment failed");
                     None
                 }
-            }
+            };
+            // The services a redeploy keeps stopped, for its confirm (ADR-0077 §3).
+            let stopped = match self.0.status().await {
+                Ok(all) => all
+                    .iter()
+                    .find(|s| s.name == stack)
+                    .map(StackStatus::stopped_services)
+                    .unwrap_or_default(),
+                Err(err) => {
+                    tracing::warn!(stack, error = %err, "looking up the stopped services failed");
+                    Vec::new()
+                }
+            };
+            (latest_live, stopped)
         } else {
-            None
+            (None, Vec::new())
         };
+        let redeploy = Redeploy::of(
+            &deployment,
+            latest_live,
+            terminals.redeploy_note(stack).as_deref(),
+            &stopped,
+        );
         Ok(DeploymentView::new(
             &deployment,
             &events,
-            latest_live,
-            terminals.redeploy_note(stack).as_deref(),
+            redeploy,
             SystemTime::now(),
         ))
     }
@@ -378,6 +403,11 @@ pub(super) enum Status {
 }
 
 impl Status {
+    /// Whether it is still running, but to put the stack back as it was.
+    fn is_aborting(self) -> bool {
+        self == Status::Running(DeploymentState::Aborting)
+    }
+
     /// The state behind a "running" pill, in words: `pulling`, `health checking`.
     fn phase(self) -> Option<Phase> {
         match self {
@@ -484,12 +514,14 @@ pub(super) struct Redeploy {
 
 impl Redeploy {
     /// The button of `deployment`, if it went live; `latest_live` is the stack's newest
-    /// deployment that did, and `ending` what redeploying may do to open terminals
-    /// (ADR-0076 §5), added to the confirm.
+    /// deployment that did, `ending` what redeploying may do to open terminals (ADR-0076 §5),
+    /// and `stopped` the stack's services the operator stopped, which the redeploy keeps
+    /// stopped (ADR-0077 §3); both are added to the confirm.
     fn of(
         deployment: &Deployment,
         latest_live: Option<DeploymentId>,
         ending: Option<&str>,
+        stopped: &[String],
     ) -> Option<Self> {
         if !deployment.state.is_redeployable() {
             return None;
@@ -505,6 +537,12 @@ impl Redeploy {
                 "Redeploy deployment {id}? Its digests and stack revision become the running ones again."
             )
         };
+        if !stopped.is_empty() {
+            confirm = format!(
+                "{confirm} Stopped services stay stopped, deployed without being started: {}.",
+                stopped.join(", ")
+            );
+        }
         if let Some(ending) = ending {
             confirm = format!("{confirm} {ending}");
         }
@@ -574,12 +612,7 @@ struct HistoryRow {
 }
 
 impl HistoryRow {
-    fn new(
-        deployment: &Deployment,
-        latest_live: Option<DeploymentId>,
-        ending: Option<&str>,
-        now: SystemTime,
-    ) -> Self {
+    fn new(deployment: &Deployment, redeploy: Option<Redeploy>, now: SystemTime) -> Self {
         let status = Status::from(deployment);
         Self {
             id: deployment.id.to_string(),
@@ -606,7 +639,7 @@ impl HistoryRow {
                 .error
                 .clone()
                 .filter(|_| status != Status::Cancelled),
-            redeploy: Redeploy::of(deployment, latest_live, ending),
+            redeploy,
         }
     }
 }
@@ -639,6 +672,9 @@ pub struct DeploymentView {
     redeploy: Option<Redeploy>,
     /// How long it took, or has been running.
     duration: String,
+    /// The stopped services it deploys without starting them (ADR-0077 §3); `None` when it
+    /// skips none.
+    kept_stopped: Option<KeptStopped>,
 }
 
 impl DeploymentView {
@@ -654,8 +690,7 @@ impl DeploymentView {
     fn new(
         deployment: &Deployment,
         events: &[DeploymentEvent],
-        latest_live: Option<DeploymentId>,
-        ending: Option<&str>,
+        redeploy: Option<Redeploy>,
         now: SystemTime,
     ) -> Self {
         let status = Status::from(deployment);
@@ -697,8 +732,9 @@ impl DeploymentView {
             finished_at: deployment.finished_at.map(|t| When(t).to_string()),
             finished: deployment.state.is_terminal(),
             cancellable: deployment.state.is_cancellable(),
-            redeploy: Redeploy::of(deployment, latest_live, ending),
+            redeploy,
             duration: Elapsed(deployment.duration()).to_string(),
+            kept_stopped: KeptStopped::of(deployment, status),
             url,
         }
     }
@@ -710,6 +746,85 @@ impl DeploymentView {
 
     pub fn cancel_url(&self) -> String {
         format!("{}/cancel", self.url)
+    }
+}
+
+/// The stopped services a deployment deploys without starting or probing them (ADR-0077 §3),
+/// one line each, worded by how far the deployment got: deployed and kept stopped once it went
+/// live, being deployed while it runs, and staying as they were when it did not go live. The
+/// services come from [`Deployment::skipped`], never from the events' text.
+#[derive(Debug, PartialEq, Eq)]
+struct KeptStopped {
+    /// What the card says about all of them.
+    note: &'static str,
+    lines: Vec<KeptLine>,
+}
+
+/// One skipped service: `db: deployed, kept stopped. Start it to run sha256:…`.
+#[derive(Debug, PartialEq, Eq)]
+struct KeptLine {
+    service: String,
+    /// What happened to it, up to the digest.
+    text: &'static str,
+    /// The (short, full) digest Start runs, when the deployment went or goes live and names
+    /// it.
+    digest: Option<(String, String)>,
+    /// What follows the digest, or ends the line without one.
+    end: &'static str,
+}
+
+impl KeptStopped {
+    fn of(deployment: &Deployment, status: Status) -> Option<Self> {
+        if deployment.skipped.is_empty() {
+            return None;
+        }
+        let deploying = "stopped by the operator: deployed without being started or probed";
+        let (note, text) = match status {
+            Status::Live | Status::LiveWithWarnings => {
+                (deploying, "deployed, kept stopped. Start it to run")
+            }
+            Status::Queued | Status::Running(_) if !status.is_aborting() => (
+                deploying,
+                "stopped: deployed, not started. Start it once this deployment is live to run",
+            ),
+            _ => {
+                let lines = deployment
+                    .skipped
+                    .iter()
+                    .map(|service| KeptLine {
+                        service: service.clone(),
+                        text: "stopped: was to be deployed without being started",
+                        digest: None,
+                        end: "; this deployment did not go live, so it stays stopped as it was.",
+                    })
+                    .collect();
+                return Some(Self {
+                    note: "stopped by the operator: they were to be deployed without being started",
+                    lines,
+                });
+            }
+        };
+        let lines = deployment
+            .skipped
+            .iter()
+            .map(|service| {
+                let digest = deployment
+                    .target
+                    .get(service)
+                    .map(|d| (ShortDigest(d).to_string(), d.clone()));
+                KeptLine {
+                    service: service.clone(),
+                    text,
+                    end: if digest.is_some() {
+                        "."
+                    } else {
+                        " its new container."
+                    },
+                    digest,
+                }
+            })
+            .collect();
+        Some(Self { note, lines })
     }
 }
 

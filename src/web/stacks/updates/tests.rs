@@ -206,3 +206,54 @@ async fn the_stacks_list_and_the_dashboard_count_the_updates() {
     let html = body(app.get("/stacks", Some(&browser.cookie)).await).await;
     assert!(!html.contains("available</span>"), "{html}");
 }
+
+#[tokio::test]
+async fn the_update_preview_notes_a_stopped_service_and_refuses_an_edge_to_one() {
+    use crate::orchestrator::ServiceState;
+    let app = app_with_offers().await;
+    let browser = app.sign_in().await;
+    app.stacks.stacks.lock().unwrap()[0].services[1].state = ServiceState::Stopped {
+        generation: 1,
+        digest: digest(0xaa),
+        since: Timestamp::now(),
+        by: Some("octocat".into()),
+    };
+    *app.stacks.changed.lock().unwrap() = vec!["storage".into()];
+    let preview = async |app: &TestApp, browser| {
+        app.send(post(
+            "/stacks/notes/updates/preview",
+            browser,
+            FORM,
+            encoded(&[("updates", "storage:minor")]),
+        ))
+        .await
+    };
+    let response = preview(&app, &browser).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(
+        html.contains(r#"redeploy <strong>storage</strong> <span class="plan-note">stopped: deployed, not started</span>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains("Apply and redeploy 1 service</button>"),
+        "{html}"
+    );
+
+    // The active revision makes a running service depend on a stopped one.
+    let (app, browser) = crate::web::stacks::tests::chain_app().await;
+    app.stacks
+        .updates
+        .lock()
+        .unwrap()
+        .insert("notes".into(), offers());
+    app.stacks.stop(&["db"]);
+    let response = preview(&app, &browser).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = body(response).await;
+    assert!(
+        html.contains("api depends on db, which is stopped; start db or apply without the edge"),
+        "{html}"
+    );
+    assert!(!html.contains("plan-confirm"), "no Apply button: {html}");
+}

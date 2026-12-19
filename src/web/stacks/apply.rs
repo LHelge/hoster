@@ -301,6 +301,24 @@ impl Step {
             .collect()
     }
 
+    /// Notes each step of `steps` that redeploys a service in `kept`, the changed services the
+    /// operator stopped (ADR-0077 §3): the deployment creates its new container but never
+    /// starts it. A note the step already has (its changed files) follows.
+    fn keeping_stopped(steps: &mut [Self], kept: &[String]) {
+        for step in steps
+            .iter_mut()
+            .filter(|step| step.mark != Mark::Remove && kept.contains(&step.subject))
+        {
+            step.note = Some(match step.note.take() {
+                Some(note) => format!("{} · {note}", Self::KEPT_STOPPED),
+                None => Self::KEPT_STOPPED.to_owned(),
+            });
+        }
+    }
+
+    /// The note of a changed service the operator stopped.
+    const KEPT_STOPPED: &str = "stopped: deployed, not started";
+
     /// The routes that appear or go away between the `before` and `after` route sets.
     fn routes(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Vec<Self> {
         let added = after
@@ -525,6 +543,7 @@ impl PreviewView {
             }
             steps.extend(Step::routes(&before.routes, &after.routes));
         }
+        Step::keeping_stopped(&mut steps, &preview.kept_stopped);
 
         let pins: Vec<PinView> = preview.pins.iter().map(PinView::from).collect();
         let mut checks = Vec::new();
@@ -673,11 +692,13 @@ impl ReresolveView {
 
     pub(super) fn new(preview: ApplyPreview, revision: u32) -> Self {
         let pins: Vec<PinView> = preview.pins.iter().map(PinView::from).collect();
+        let mut steps = Step::services(&preview.changed, None, None);
+        Step::keeping_stopped(&mut steps, &preview.kept_stopped);
         Self {
             confirm_url: format!("{}/reresolve", StackView::url(&preview.stack)),
             moves: pins.iter().any(|p| p.changes),
             pins,
-            steps: Step::services(&preview.changed, None, None),
+            steps,
             changed: preview.changed,
             stack: preview.stack,
             revision,
@@ -714,10 +735,12 @@ impl UpdateView {
 
     pub(super) fn new(update: UpdatePreview, choices: String) -> Self {
         let preview = update.preview;
+        let mut steps = Step::services(&preview.changed, None, None);
+        Step::keeping_stopped(&mut steps, &preview.kept_stopped);
         Self {
             confirm_url: format!("{}/updates", StackView::url(&preview.stack)),
             pins: preview.pins.iter().map(PinView::from).collect(),
-            steps: Step::services(&preview.changed, None, None),
+            steps,
             changed: preview.changed,
             diff: FileDiff::between(&update.revision.toml, &update.file),
             stack: preview.stack,
@@ -821,6 +844,27 @@ mod tests {
         let none = Step::services(&[], Some(&before), Some(&after));
         assert_eq!(none.len(), 1);
         assert_eq!(none[0].mark, Mark::Keep);
+    }
+
+    #[test]
+    fn a_stopped_changed_service_is_noted_as_deployed_not_started() {
+        let before = names(&["api", "db", "old"]);
+        let after = names(&["api", "db", "web"]);
+        let changed = ["api".into(), "db".into(), "web".into(), "old".into()];
+        let mut steps = Step::services(&changed, Some(&before), Some(&after));
+        steps[0].note = Some("file /etc/api.toml changed".into());
+        Step::keeping_stopped(&mut steps, &["api".into(), "db".into(), "old".into()]);
+        let notes: Vec<_> = steps.iter().map(|s| s.note.as_deref()).collect();
+        assert_eq!(
+            notes,
+            [
+                Some("stopped: deployed, not started · file /etc/api.toml changed"),
+                Some("stopped: deployed, not started"),
+                Some("new service"),
+                // A removal is no deploy, whatever the list says.
+                Some("not in the file"),
+            ]
+        );
     }
 
     #[test]

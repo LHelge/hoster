@@ -51,7 +51,7 @@ use crate::orchestrator::{
 };
 use crate::runtime::ContainerRuntime;
 use crate::secrets::{Redactor, SecretError, SecretValue};
-use crate::stack::{Counted, Diagnostic, StackError};
+use crate::stack::{Counted, Diagnostic, FieldPath, StackError};
 use crate::store::{
     Deployment, DeploymentEvent, DeploymentId, DeploymentLogPage, DeploymentLogQuery,
     DeploymentSource, DeploymentState, DigestSet, EventPage, EventQuery, NewEvent, Timestamp,
@@ -990,6 +990,7 @@ impl Outcome {
     fn quoting(mut self, source: &str) -> Self {
         let lines: Vec<&str> = source.lines().collect();
         for problem in &mut self.problems {
+            problem.locate(source);
             problem.quote(&lines);
         }
         self
@@ -1078,6 +1079,19 @@ impl From<OrchestratorError> for Outcome {
                     .map(|c| Problem::from(c.to_string()))
                     .collect(),
             ),
+            // The edge in the file, so a preview can point at its `depends_on` (ADR-0077 §2).
+            E::StoppedDependency(edge) => (
+                "The stack file makes a service that is not stopped depend on a stopped one."
+                    .to_owned(),
+                vec![Problem::from(&Diagnostic {
+                    path: FieldPath::default()
+                        .key("services")
+                        .key(edge.service.as_ref())
+                        .key("depends_on"),
+                    location: None,
+                    message: edge.to_string(),
+                })],
+            ),
             other => (Self::sentence(&other.to_string()), Vec::new()),
         };
         Self {
@@ -1111,6 +1125,9 @@ struct Problem {
     line: Option<usize>,
     column: Option<usize>,
     path: String,
+    /// The field it is about, so [`Outcome::quoting`] can find the line of a problem the
+    /// orchestrator found on the validated model, which keeps no spans.
+    field: Option<FieldPath>,
     message: String,
     /// The line of the file it is on, filled in by [`Outcome::quoting`].
     source: Option<String>,
@@ -1119,6 +1136,18 @@ struct Problem {
 impl Problem {
     fn all(err: &StackError) -> Vec<Self> {
         err.diagnostics().iter().map(Self::from).collect()
+    }
+
+    /// Fills in the line and column of a problem that has none from where its field is
+    /// written in `source`.
+    fn locate(&mut self, source: &str) {
+        if self.line.is_some() {
+            return;
+        }
+        if let Some(location) = self.field.as_ref().and_then(|f| f.locate(source)) {
+            self.line = Some(location.line);
+            self.column = Some(location.column);
+        }
     }
 
     /// Fills in [`Self::source`] from the file's `lines`.
@@ -1136,6 +1165,7 @@ impl From<&Diagnostic> for Problem {
             line: diagnostic.location.map(|l| l.line),
             column: diagnostic.location.map(|l| l.column),
             path: diagnostic.path.to_string(),
+            field: (!diagnostic.path.is_root()).then(|| diagnostic.path.clone()),
             message: diagnostic.message.clone(),
             source: None,
         }
@@ -1148,6 +1178,7 @@ impl From<String> for Problem {
             line: None,
             column: None,
             path: String::new(),
+            field: None,
             message,
             source: None,
         }

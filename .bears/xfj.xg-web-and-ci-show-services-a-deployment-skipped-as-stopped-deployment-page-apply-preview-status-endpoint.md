@@ -1,10 +1,10 @@
 ---
 id: xfj.xg
 title: "Web and CI: show services a deployment skipped as stopped (deployment page, apply preview, status endpoint)"
-status: open
+status: done
 priority: P2
 created: "2026-12-18T23:08:05.185135232Z"
-updated: "2026-12-18T23:08:22.392063861Z"
+updated: "2026-12-19T03:43:52.516250636Z"
 tags:
   - web
   - ui
@@ -12,6 +12,7 @@ tags:
 depends_on:
   - xfj.3q
   - xfj.t2
+attempts: 1
 ---
 
 ## Summary
@@ -24,10 +25,10 @@ When a deployment deploys a stopped service without starting it, the operator an
 - **CI status** (ADR-0070, `src/web/webhook.rs`): per ADR-0077 §3 the state stays `Live`, and the JSON gains `skipped`, an array of service names, always present and usually empty (additive; nothing else changes). `actions/deploy` prints a notice naming them when `wait` is on and still exits 0. Update the action's README section and its tests if it has any.
 
 ## Acceptance
-- [ ] Web tests: the deployment page and its status partial name a skipped service; the apply, update and re-resolve previews note a stopped changed service, and show the dependency-on-a-stopped-service error without an Apply button; redeploy and rollback confirmations name stopped services
-- [ ] Webhook tests (`src/web/webhook/tests.rs`): the status JSON of a deployment that skipped a service is `Live` with the service in `skipped`, has an empty `skipped` otherwise, and is unchanged in every other respect for deployments that skipped nothing; a foreign run still gets the one 404
-- [ ] The deploy action handles a response with and without the new field (an older hoster)
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Web tests: the deployment page and its status partial name a skipped service; the apply, update and re-resolve previews note a stopped changed service, and show the dependency-on-a-stopped-service error without an Apply button; redeploy and rollback confirmations name stopped services
+- [x] Webhook tests (`src/web/webhook/tests.rs`): the status JSON of a deployment that skipped a service is `Live` with the service in `skipped`, has an empty `skipped` otherwise, and is unchanged in every other respect for deployments that skipped nothing; a foreign run still gets the one 404
+- [x] The deploy action handles a response with and without the new field (an older hoster)
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §2, §3; ADR-0070; ADR-0049; ADR-0042

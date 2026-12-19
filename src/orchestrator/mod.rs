@@ -687,6 +687,18 @@ pub struct StackStatus {
     pub rejections: Vec<WebhookRejection>,
 }
 
+impl StackStatus {
+    /// The services the operator stopped (ADR-0077 §1), in the order of
+    /// [`services`](Self::services).
+    pub fn stopped_services(&self) -> Vec<String> {
+        self.services
+            .iter()
+            .filter(|s| matches!(s.state, ServiceState::Stopped { .. }))
+            .map(|s| s.name.clone())
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceStatus {
     pub name: String,

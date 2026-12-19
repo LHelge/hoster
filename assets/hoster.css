@@ -2034,6 +2034,9 @@ dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 dl.kv code { font-size: inherit; }
 dl.kv code.wrap { overflow-wrap: anywhere; }
+/* The stopped services a deployment deployed without starting them (ADR-0077 §3). */
+ul.kept-stopped { display: grid; gap: 4px; margin: 0; padding-left: 36px; font-size: 13px; }
+ul.kept-stopped code { font-size: 12px; }
 table.events { min-width: 640px; }
 table.events .shrink { width: 1%; white-space: nowrap; }
 table.events .event-kind { margin: 0 4px 0 0; }

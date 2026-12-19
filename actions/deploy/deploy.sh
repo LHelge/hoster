@@ -17,7 +17,9 @@
 # 200 and 202 succeed; 502, 503 and transport failures are retried with a fresh token (the token
 # is single-use, and a repeated deploy of the same digests is a no-op, ADR-0029); anything else
 # fails the step with hoster's reason. With DEPLOY_WAIT, an accepted deployment is then polled
-# with the same token (a read does not use it up) until it is terminal: it must go live.
+# with the same token (a read does not use it up) until it is terminal: it must go live. A live
+# deployment that kept services the operator stopped stopped (`skipped`, ADR-0077 §3) succeeds
+# with a notice naming them; a hoster that predates `skipped` reads as one that skipped none.
 set -euo pipefail
 
 fail() {
@@ -159,6 +161,9 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   } >>"$GITHUB_OUTPUT"
 fi
 
+# The services a live deployment kept stopped, comma-separated; set once it is over.
+kept=
+
 # finish CODE SUMMARY: the `state` output and the job summary, then exit with CODE.
 finish() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -168,6 +173,10 @@ finish() {
     {
       echo "### hoster: \`$stack\` $2"
       echo
+      if [ -n "$kept" ]; then
+        echo "Kept stopped, deployed without being started: $kept. Start them in hoster to run them."
+        echo
+      fi
       echo "| Service | Digest |"
       echo "|---|---|"
       jq -r 'to_entries[] | "| `\(.key)` | `\(.value)` |"' <<<"$images"
@@ -191,6 +200,7 @@ status_url="$base/hooks/deploy/$stack/deployments/$id"
 interval=${DEPLOY_POLL_INTERVAL:-5}
 deadline=$((SECONDS + timeout_secs))
 reason=
+skipped=
 reminted=0
 
 while :; do
@@ -207,6 +217,8 @@ while :; do
       fi
       if [ "$(jq -r '.terminal' "$response")" = true ]; then
         reason=$(jq -r '.reason // empty' "$response")
+        # Absent from an older hoster's answer: nothing skipped.
+        skipped=$(jq -r '(.skipped // []) | if type == "array" then map(tostring) | join(", ") else "" end' "$response")
         break
       fi
       ;;
@@ -244,12 +256,21 @@ while :; do
   sleep "$interval"
 done
 
+# A live deployment deployed the services the operator stopped without starting them.
+notice_kept() {
+  [ -n "$skipped" ] || return 0
+  kept=$skipped
+  echo "::notice title=hoster deploy::deployment $id kept stopped services stopped: $skipped (deployed, not started; start them in hoster to run them)"
+}
+
 case $state in
   Live | Noop)
+    notice_kept
     echo "Stack $stack: deployment $id is live: $url"
     finish 0 "deployment $link is live"
     ;;
   LiveWithWarnings)
+    notice_kept
     echo "::warning title=hoster deploy::deployment $id went live with warnings${reason:+: $reason}; see $url"
     finish 0 "deployment $link is live, with warnings"
     ;;

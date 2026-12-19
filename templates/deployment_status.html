@@ -37,6 +37,19 @@
     {%- endif %}
   </dl>
 </section>
+{%- if let Some(kept) = deployment.kept_stopped %}
+<section class="card" aria-labelledby="kept-stopped-title">
+  <header class="card-head">
+    <h2 id="kept-stopped-title">Skipped as stopped <span class="card-count">· {{ kept.lines.len() }}</span></h2>
+    <span class="card-note">{{ kept.note }}</span>
+  </header>
+  <ul class="card-body kept-stopped">
+    {%- for line in kept.lines %}
+    <li><strong class="mono">{{ line.service }}</strong>: {{ line.text }}{% if let Some((short, full)) = line.digest %} <code title="{{ full }}">{{ short }}</code>{% endif %}{{ line.end }}</li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
 {%- if !deployment.target.is_empty() || !deployment.provenance.is_empty() %}
 <div class="card-pair">
   {%- if !deployment.target.is_empty() %}
