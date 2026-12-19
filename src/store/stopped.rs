@@ -185,14 +185,24 @@ impl Store {
     /// reminded yet: when notifications are switched on, a reminder that fell due while they
     /// were off is not sent late (ADR-0077 §6, ADR-0058 §6). Returns how many.
     pub async fn skip_stopped_reminders(&self, before: Timestamp) -> Result<u64> {
-        let now = Timestamp::now();
+        let mut conn = self.pool.acquire().await?;
+        Self::skip_stopped_reminders_in(&mut conn, before, Timestamp::now()).await
+    }
+
+    /// [`skip_stopped_reminders`](Self::skip_stopped_reminders) on `conn`, marking them
+    /// reminded at `now`: switching notifications on does it in its own transaction.
+    pub(super) async fn skip_stopped_reminders_in(
+        conn: &mut SqliteConnection,
+        before: Timestamp,
+        now: Timestamp,
+    ) -> Result<u64> {
         let done = sqlx::query!(
             "UPDATE stopped_services SET reminded_at = ?
              WHERE stopped_at < ? AND reminded_at IS NULL",
             now,
             before,
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(done.rows_affected())
     }

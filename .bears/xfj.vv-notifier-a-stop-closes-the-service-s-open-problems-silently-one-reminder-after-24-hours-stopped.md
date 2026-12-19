@@ -1,14 +1,15 @@
 ---
 id: xfj.vv
 title: "Notifier: a stop closes the service's open problems silently; one reminder after 24 hours stopped"
-status: open
+status: done
 priority: P2
 created: "2026-12-18T23:07:35.903080709Z"
-updated: "2026-12-18T23:16:32.616979490Z"
+updated: "2026-12-19T01:55:49.871739542Z"
 tags:
   - notify
 depends_on:
   - xfj.9v
+attempts: 1
 ---
 
 ## Summary
@@ -23,11 +24,11 @@ A service the operator stopped on purpose is not a problem (ADR-0077 §6): the s
 - Deploy mails are unchanged: a deployment that kept a stopped service stopped is a `DeploySucceeded`. A failed check after Start or Restart reaches the notifier only through the monitor's ordinary `HealthChanged`.
 
 ## Acceptance
-- [ ] Notifier tests (`src/notify/notifier/tests.rs`, `triage/tests.rs`), silent close: stop, start and restart events send nothing; a crash-loop problem mailed before a stop gets no 24 h problem reminder and no recovery mail after it; stopping `db` with dependent `api` closes `api`'s keys too; a new crash loop after Start mails again; the cursor and the closed keys move in one transaction
-- [ ] Reminder, with the test clock: nothing at 23 h 59 min; exactly one mail and one `service_still_stopped` event after 24 h; none at 48 h or later (not repeated); Start before 24 h cancels it; stop, start, stop again reminds 24 h after the second stop; `db` and `api` stopped together give one reminder each; a deploy of the stopped service in between does not move or repeat it
-- [ ] Reminder across a restart: a notifier rebuilt over the same store neither sends a second reminder for a reminded mark nor loses one that became due while it was down; a crash between the event and the mail does not produce two events
-- [ ] Notifications disabled: no event, no mail; enabling later sends nothing for marks already older than 24 h; the hourly cap and a failed delivery behave as for any mail
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Notifier tests (`src/notify/notifier/tests.rs`, `triage/tests.rs`), silent close: stop, start and restart events send nothing; a crash-loop problem mailed before a stop gets no 24 h problem reminder and no recovery mail after it; stopping `db` with dependent `api` closes `api`'s keys too; a new crash loop after Start mails again; the cursor and the closed keys move in one transaction
+- [x] Reminder, with the test clock: nothing at 23 h 59 min; exactly one mail and one `service_still_stopped` event after 24 h; none at 48 h or later (not repeated); Start before 24 h cancels it; stop, start, stop again reminds 24 h after the second stop; `db` and `api` stopped together give one reminder each; a deploy of the stopped service in between does not move or repeat it
+- [x] Reminder across a restart: a notifier rebuilt over the same store neither sends a second reminder for a reminded mark nor loses one that became due while it was down; a crash between the event and the mail does not produce two events
+- [x] Notifications disabled: no event, no mail; enabling later sends nothing for marks already older than 24 h; the hourly cap and a failed delivery behave as for any mail
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §6; ADR-0058 §6–§10; ADR-0055

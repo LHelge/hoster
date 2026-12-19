@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::orchestrator::EventTopic;
 use crate::store::{
-    Event, EventId, EventKind, NotifiedProblem, NotifierStep, ProblemKey, Severity, Timestamp,
+    Event, EventId, EventKind, NotifiedProblem, NotifierStep, ProblemKey, Severity, StoppedService,
+    Timestamp,
 };
 
 /// One hour, the window of the cap and of stale events.
@@ -102,6 +103,10 @@ pub(super) enum Mailing {
 ///   nothing more about the old ones, and a new generation's failure is a new state change.
 /// - `HosterStarted` forgets every crash loop and health problem, which those two keep in
 ///   memory and write again if it persists; `StackRemoved` forgets every problem of the stack.
+/// - A service the operator stopped is not a problem (ADR-0077 §6): `ServiceStopped` forgets the
+///   crash loops and health problems of every service it lists, without a mail, and a crash
+///   loop or health problem of a service written after its stop is not opened (see
+///   [`Triage::judge`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Class {
     /// A deploy that failed or was rolled back: each is its own mail, and it marks the stack's
@@ -123,6 +128,10 @@ enum Class {
     },
     /// Always mailed, recording nothing.
     Always,
+    /// A service still stopped a day after its stop (ADR-0077 §6): a mailed set of its own.
+    /// Mailed once, as itself, and recording nothing: it is not a problem, so it has no
+    /// recovery and is never repeated. The store's `reminded_at` keeps it to one per stop.
+    StillStopped,
     /// Never mailed; forgets the problems in the list without a mail.
     Housekeeping(HousekeepingScope),
     /// Never mailed.
@@ -139,20 +148,40 @@ enum HousekeepingScope {
     /// The crash loops and health problems: hoster started again, and the reconciler and the
     /// health monitor, which keep those states in memory, write them again if they persist.
     Restart,
+    /// The crash loops and health problems of the services of the stack the operator stopped
+    /// (ADR-0077 §6), the dependents the stop took along included.
+    Stopped {
+        stack: String,
+        services: Vec<String>,
+    },
 }
 
 impl HousekeepingScope {
     /// Whether the scope takes in `key`.
     fn covers(&self, key: &ProblemKey) -> bool {
-        let generation = matches!(
-            key.kind,
-            EventKind::CrashLoopEntered | EventKind::HealthChanged
-        );
+        let generation = Triage::of_service(key);
         match self {
             Self::Stack(stack) => key.stack.as_ref() == Some(stack),
             Self::Generations(stack) => generation && key.stack.as_ref() == Some(stack),
             Self::Restart => generation,
+            Self::Stopped { stack, services } => {
+                generation
+                    && key.stack.as_ref() == Some(stack)
+                    && services
+                        .iter()
+                        .any(|service| key.subject == Some(ServiceTopic(stack, service).into()))
+            }
         }
+    }
+}
+
+/// The topic of a service's crash loop or health problem, `stack/service`, as
+/// [`EventTopic::of`] reads it from the event's message: the subject of its problem key.
+struct ServiceTopic<'a>(&'a str, &'a str);
+
+impl From<ServiceTopic<'_>> for String {
+    fn from(ServiceTopic(stack, service): ServiceTopic<'_>) -> Self {
+        format!("{stack}/{service}")
     }
 }
 
@@ -229,6 +258,18 @@ impl Class {
                 None => Self::Never,
             },
             EventKind::HosterStarted => Self::Housekeeping(HousekeepingScope::Restart),
+            // A stop closes the problems of what it stopped, silently (ADR-0077 §6).
+            EventKind::ServiceStopped => match &event.stack {
+                Some(stack) => Self::Housekeeping(HousekeepingScope::Stopped {
+                    stack: stack.clone(),
+                    services: EventTopic::stopped(event)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                }),
+                None => Self::Never,
+            },
+            EventKind::ServiceStillStopped => Self::StillStopped,
             EventKind::DeployFailed
             | EventKind::DeployStarted
             | EventKind::ContainerRestarted
@@ -242,15 +283,11 @@ impl Class {
             | EventKind::TerminalClosed
             | EventKind::FileDownloaded
             | EventKind::FileUploaded
-            // Stopping, starting or restarting a service and deleting a volume are the
-            // operator's own actions too (ADR-0077 §6).
-            | EventKind::ServiceStopped
+            // Starting or restarting a service and deleting a volume are the operator's own
+            // actions too (ADR-0077 §6), and so is a stop, which closes problems above.
             | EventKind::ServiceStarted
             | EventKind::ServiceRestarted
             | EventKind::VolumeDeleted => Self::Never,
-            // A placeholder: xfj.vv gives the 24 h stopped reminder a mailed set of its own
-            // (ADR-0077 §6). Until then the notifier records none, so none is mailed.
-            EventKind::ServiceStillStopped => Self::Never,
         }
     }
 }
@@ -292,9 +329,34 @@ impl Triage {
         }
     }
 
-    /// What to do with `event`, read at `now`.
-    pub fn judge(&self, event: &Event, now: Timestamp) -> Verdict {
+    /// The stack whose stopped marks [`judge`](Self::judge) needs for `event`: that of a
+    /// crash loop or health problem of a service. `None` for any other event, which the marks
+    /// do not change.
+    pub fn marks_for(event: &Event) -> Option<&str> {
+        match Class::of(event) {
+            Class::Problem(key) if Self::of_service(&key) => event.stack.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// What to do with `event`, read at `now`. `stopped` are the stopped marks of its stack, as
+    /// the store holds them now (see [`marks_for`](Self::marks_for)): a crash loop or health
+    /// problem of a service that was stopped when the event was written is not opened. The
+    /// stop closed the service's problems (ADR-0077 §6), and a probe or a crash seen just
+    /// before the stop, but written after it, must not open one again. Once Start deletes the
+    /// mark, a problem is a new problem.
+    pub fn judge(&self, event: &Event, stopped: &[StoppedService], now: Timestamp) -> Verdict {
         let verdict = match Class::of(event) {
+            Class::Problem(key)
+                if Self::of_service(&key)
+                    && stopped.iter().any(|mark| {
+                        key.stack.as_deref() == Some(mark.stack.as_str())
+                            && key.subject == Some(ServiceTopic(&mark.stack, &mark.service).into())
+                            && mark.stopped_at <= event.at
+                    }) =>
+            {
+                Verdict::silent()
+            }
             Class::DeployProblem { key, forgets } => Verdict {
                 closes: self
                     .matching(|open| forgets.as_ref().is_some_and(|scope| scope.covers(open))),
@@ -335,7 +397,7 @@ impl Triage {
                     }),
                 }
             }
-            Class::Always => Verdict::mail(),
+            Class::Always | Class::StillStopped => Verdict::mail(),
             Class::Housekeeping(scope) => Verdict::closing(self.matching(|key| scope.covers(key))),
             Class::Never => Verdict::silent(),
         };
@@ -376,6 +438,14 @@ impl Triage {
             }],
             ..NotifierStep::to(problem.event)
         }
+    }
+
+    /// Whether `key` is a problem of a service's generation: a crash loop or a health problem.
+    fn of_service(key: &ProblemKey) -> bool {
+        matches!(
+            key.kind,
+            EventKind::CrashLoopEntered | EventKind::HealthChanged
+        )
     }
 
     /// The open problems `pick` takes, in key order.

@@ -570,3 +570,443 @@ async fn a_settings_change_during_a_pass_applies_before_the_next_mail() {
     pass(&mut notifier).await;
     assert_eq!(provider.subjects(), ["[srv-01] notes/web is crash looping"]);
 }
+
+/// Stopped services (ADR-0077 §6): the silent close and the 24 h reminder.
+mod stopped {
+    use super::*;
+    use crate::store::{DeploymentSource, NewDeployment, ServicePointer, StoppedService};
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    impl Harness {
+        /// Deploys `services` of notes, at `generation`, so they can be stopped.
+        async fn deploy(&self, services: &[&str], generation: u32) {
+            if self.store.stack("notes").await.unwrap().is_none() {
+                self.store.add_revision("notes", "x").await.unwrap();
+            }
+            let deployment = self
+                .store
+                .create_deployment(&NewDeployment {
+                    stack: "notes".into(),
+                    revision: None,
+                    source: DeploymentSource::Webhook,
+                    target: services
+                        .iter()
+                        .map(|s| ((*s).to_owned(), format!("sha256:{s}{generation}")))
+                        .collect(),
+                    provenance: None,
+                })
+                .await
+                .unwrap();
+            let pointers: Vec<_> = services
+                .iter()
+                .map(|s| ServicePointer {
+                    service: (*s).to_owned(),
+                    generation,
+                    digest: format!("sha256:{s}{generation}"),
+                    config_hash: format!("cfg-{s}"),
+                    ports: Default::default(),
+                })
+                .collect();
+            self.store
+                .commit(deployment.id, &pointers, &[])
+                .await
+                .unwrap();
+        }
+
+        /// Stops `services` of notes (the stopped one first, then its dependents) as of `ago`
+        /// before now, with the event the orchestrator writes.
+        async fn stop(&self, services: &[&str], ago: Duration) {
+            self.stop_at(services, Timestamp::now() - ago).await;
+        }
+
+        /// [`Self::stop`] as of `at`.
+        async fn stop_at(&self, services: &[&str], at: Timestamp) {
+            let names: Vec<String> = services.iter().map(|s| (*s).to_owned()).collect();
+            self.store
+                .mark_stopped_at("notes", &names, Some("octocat"), &stop_event(services), at)
+                .await
+                .unwrap();
+        }
+
+        async fn start(&self, service: &str) {
+            assert!(self.store.clear_stopped("notes", service).await.unwrap());
+            self.record(operator(EventKind::ServiceStarted, service))
+                .await;
+        }
+
+        async fn marks(&self) -> Vec<StoppedService> {
+            self.store.stopped_services("notes").await.unwrap()
+        }
+
+        async fn reminder_events(&self) -> Vec<Event> {
+            let query = EventQuery {
+                kinds: [EventKind::ServiceStillStopped].into(),
+                ..EventQuery::default()
+            };
+            self.store.event_page(&query).await.unwrap().events
+        }
+    }
+
+    fn stop_event(services: &[&str]) -> NewEvent {
+        NewEvent::new(
+            EventKind::ServiceStopped,
+            Severity::Info,
+            format!("Stopped {} of notes", services[0]),
+        )
+        .stack("notes")
+        .subject("/stacks/notes")
+        .meta(format!("stopped {} · by @octocat", services.join(", ")))
+    }
+
+    fn operator(kind: EventKind, service: &str) -> NewEvent {
+        NewEvent::new(kind, Severity::Info, format!("{kind} {service} of notes"))
+            .stack("notes")
+            .subject("/stacks/notes")
+    }
+
+    fn unhealthy(service: &str) -> NewEvent {
+        NewEvent::new(
+            EventKind::HealthChanged,
+            Severity::Warning,
+            format!("notes/{service} is unhealthy"),
+        )
+        .stack("notes")
+        .subject("/stacks/notes")
+    }
+
+    fn reminder_subject(service: &str) -> String {
+        format!("[srv-01] notes: {service} has been stopped for 24 hours (stopped by @octocat)")
+    }
+
+    /// The stored open problems as their subjects, sorted.
+    async fn open(h: &Harness) -> Vec<String> {
+        let mut open: Vec<_> = h
+            .store
+            .notified_problems()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key.subject.unwrap())
+            .collect();
+        open.sort();
+        open
+    }
+
+    #[tokio::test]
+    async fn stop_start_and_restart_send_nothing() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db", "api"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        h.stop(&["db", "api"], Duration::ZERO).await;
+        h.start("db").await;
+        h.record(operator(EventKind::ServiceRestarted, "db")).await;
+        h.record(operator(EventKind::VolumeDeleted, "db")).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 0);
+        assert_eq!(
+            h.store.notifier_cursor().await.unwrap(),
+            h.newest_id().await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_closes_its_services_problems_silently_dependents_included() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db", "api", "web"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        h.record(crash_loop("db")).await;
+        h.record(unhealthy("api")).await;
+        h.record(crash_loop("web")).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 3);
+        assert_eq!(open(&h).await, ["notes/api", "notes/db", "notes/web"]);
+
+        // db stopped, taking its dependent api along: their keys close with the cursor.
+        h.stop(&["db", "api"], Duration::ZERO).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 3, "no mail for the stop");
+        assert_eq!(open(&h).await, ["notes/web"]);
+        assert_eq!(
+            h.store.notifier_cursor().await.unwrap(),
+            h.newest_id().await
+        );
+
+        // A day on, as a rebuilt notifier reads the store: only web is reminded of.
+        for problem in h.store.notified_problems().await.unwrap() {
+            let step = Triage::reminded(&problem, Timestamp::now() - Triage::REMINDER);
+            h.store.advance_notifier(&step).await.unwrap();
+        }
+        let mut notifier = h.notifier(&provider);
+        pass(&mut notifier).await;
+        assert_eq!(
+            provider.subjects()[3..],
+            ["[srv-01] notes/web is crash looping"]
+        );
+
+        // Recoveries of the stopped services have nothing to recover from.
+        h.record(crash_loop_left("db")).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_problem_written_after_the_stop_is_not_opened_and_after_start_it_is_new() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db", "api"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        h.record(crash_loop("db")).await;
+        pass(&mut notifier).await;
+
+        // A probe that failed as the stop stopped the container, written after the stop
+        // (the monitor's race), and a crash loop the same way: neither opens a problem.
+        h.stop(&["db", "api"], Duration::ZERO).await;
+        h.record(unhealthy("api")).await;
+        h.record(crash_loop("db")).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 1);
+        assert!(open(&h).await.is_empty());
+
+        // Start: the next crash loop is a new problem and mails as usual.
+        h.start("db").await;
+        h.record(crash_loop("db")).await;
+        pass(&mut notifier).await;
+        assert_eq!(
+            provider.subjects(),
+            [
+                "[srv-01] notes/db is crash looping",
+                "[srv-01] notes/db is crash looping"
+            ]
+        );
+        assert_eq!(open(&h).await, ["notes/db"]);
+    }
+
+    #[tokio::test]
+    async fn the_reminder_comes_once_24_hours_after_the_stop() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+
+        // The reminders fall due against a pinned time, so the 24 hours are exact: a mark is
+        // due once it is older than that, to the millisecond.
+        let first = Timestamp::now() - 3 * Notifier::STILL_STOPPED;
+        h.stop_at(&["db"], first).await;
+        notifier.pin(first + Notifier::STILL_STOPPED - MINUTE);
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 0, "not at 23 h 59 min");
+        notifier.pin(first + Notifier::STILL_STOPPED);
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 0, "not at 24 h to the millisecond");
+        assert!(h.reminder_events().await.is_empty());
+
+        // Start before the 24 hours cancels it; a new stop is a new 24 hours.
+        h.start("db").await;
+        let second = first + Notifier::STILL_STOPPED;
+        h.stop_at(&["db"], second).await;
+        notifier.pin(second + Notifier::STILL_STOPPED - MINUTE);
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 0, "the first stop is not reminded of");
+
+        // The second stop, now just over 24 hours old.
+        notifier.pin(second + Notifier::STILL_STOPPED + Duration::from_millis(1));
+        pass(&mut notifier).await;
+        assert_eq!(provider.subjects(), [reminder_subject("db")]);
+        let events = h.reminder_events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].severity, Severity::Warning);
+        assert_eq!(events[0].stack.as_deref(), Some("notes"));
+        let message = provider.sent.lock().unwrap()[0].clone();
+        assert!(
+            message
+                .html
+                .contains("https://hoster.example.com/stacks/notes")
+        );
+        assert!(
+            message
+                .idempotency_key
+                .as_ref()
+                .starts_with("hoster-event-")
+        );
+        let marks = h.marks().await;
+        assert!(marks[0].reminded_at.is_some());
+        assert!(h.store.notified_problems().await.unwrap().is_empty());
+
+        // Not repeated: a reminded mark is never due again, however old it gets (nothing at
+        // 48 hours), and the reminder is no open problem with a 24 h repeat of its own.
+        pass(&mut notifier).await;
+        pass(&mut notifier).await;
+        assert!(
+            h.store
+                .stopped_reminders_due(Timestamp::now() + 2 * Notifier::STILL_STOPPED)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(provider.attempts(), 1);
+        assert_eq!(h.reminder_events().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn services_stopped_together_are_reminded_of_one_each() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db", "api"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        h.stop(&["db", "api"], Notifier::STILL_STOPPED + MINUTE)
+            .await;
+        pass(&mut notifier).await;
+        let mut subjects = provider.subjects();
+        subjects.sort();
+        assert_eq!(subjects, [reminder_subject("api"), reminder_subject("db")]);
+        assert_eq!(h.reminder_events().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_deploy_while_stopped_neither_moves_nor_repeats_the_reminder() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        h.stop(&["db"], Notifier::STILL_STOPPED - HOUR).await;
+        let stopped_at = h.marks().await[0].stopped_at;
+        h.deploy(&["db"], 2).await;
+        assert_eq!(h.marks().await[0].stopped_at, stopped_at, "not moved");
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 0);
+
+        // Once due, the deploy after the reminder does not make it due again.
+        h.start("db").await;
+        h.stop(&["db"], Notifier::STILL_STOPPED + MINUTE).await;
+        pass(&mut notifier).await;
+        h.deploy(&["db"], 3).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.subjects(), [reminder_subject("db")]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_neither_repeats_a_reminder_nor_loses_one() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db", "api"], 1).await;
+        let provider = FakeProvider::answering([]);
+        h.stop(&["db"], Notifier::STILL_STOPPED + MINUTE).await;
+        pass(&mut h.notifier(&provider)).await;
+        assert_eq!(provider.attempts(), 1);
+
+        // hoster was down for two days, past api's 24 hours: a rebuilt notifier sends api's
+        // reminder, fresh despite the one-hour staleness rule, and not db's again.
+        h.stop(&["api"], 2 * Notifier::STILL_STOPPED).await;
+        let mut restarted = h.notifier(&provider);
+        pass(&mut restarted).await;
+        pass(&mut restarted).await;
+        assert_eq!(
+            provider.subjects(),
+            [reminder_subject("db"), reminder_subject("api")]
+        );
+        assert_eq!(h.reminder_events().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_crash_between_the_event_and_the_mail_records_one_event() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db"], 1).await;
+        let provider = FakeProvider::answering([]);
+        h.stop(&["db"], Notifier::STILL_STOPPED + MINUTE).await;
+        // The reminder recorded, then hoster went down before its mail.
+        let due = h
+            .store
+            .stopped_reminders_due(Timestamp::now() - Notifier::STILL_STOPPED)
+            .await
+            .unwrap();
+        let mark = due[0].clone();
+        h.store
+            .remind_stopped_recorded(&mark, &StoppedEvents::still_stopped(&mark))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut restarted = h.notifier(&provider);
+        pass(&mut restarted).await;
+        pass(&mut restarted).await;
+        assert_eq!(provider.subjects(), [reminder_subject("db")]);
+        assert_eq!(h.reminder_events().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_recorded_while_off_and_enabling_sends_no_stale_reminder() {
+        let h = Harness::new().await;
+        h.deploy(&["db", "api"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        h.stop(&["db"], Notifier::STILL_STOPPED + MINUTE).await;
+        pass(&mut notifier).await;
+        h.enable(false).await;
+        pass(&mut notifier).await;
+        assert!(h.reminder_events().await.is_empty());
+        assert!(
+            h.marks().await[0].reminded_at.is_none(),
+            "not marked while off"
+        );
+
+        // api stopped an hour ago: its reminder is still to come once notifications are on.
+        h.stop(&["api"], HOUR).await;
+        h.enable(true).await;
+        let marks = h.marks().await;
+        let reminded = |service: &str| {
+            marks
+                .iter()
+                .find(|m| m.service == service)
+                .unwrap()
+                .reminded_at
+                .is_some()
+        };
+        assert!(reminded("db"), "skipped without an event");
+        assert!(!reminded("api"));
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 0);
+        assert!(h.reminder_events().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reminder_beyond_the_cap_or_failed_is_not_tried_again() {
+        let h = Harness::enabled().await;
+        h.deploy(&["db"], 1).await;
+        let provider = FakeProvider::answering([]);
+        let mut notifier = h.notifier(&provider);
+        for i in 0..HourlyCap::LIMIT {
+            h.record(crash_loop(&format!("web{i}"))).await;
+        }
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), HourlyCap::LIMIT);
+        h.stop(&["db"], Notifier::STILL_STOPPED + MINUTE).await;
+        pass(&mut notifier).await;
+        pass(&mut notifier).await;
+        assert_eq!(
+            provider.attempts(),
+            HourlyCap::LIMIT,
+            "held back by the cap"
+        );
+        assert_eq!(
+            h.reminder_events().await.len(),
+            1,
+            "in the feed all the same"
+        );
+        assert!(h.marks().await[0].reminded_at.is_some());
+
+        // A delivery that fails for good is dropped like any mail, and not tried again.
+        let h = Harness::enabled().await;
+        h.deploy(&["db"], 1).await;
+        let provider = FakeProvider::failing(rejected);
+        let mut notifier = h.notifier(&provider);
+        h.stop(&["db"], Notifier::STILL_STOPPED + MINUTE).await;
+        pass(&mut notifier).await;
+        pass(&mut notifier).await;
+        assert_eq!(provider.attempts(), 1);
+        assert_eq!(h.failure_events().await.len(), 1);
+        assert_eq!(h.reminder_events().await.len(), 1);
+    }
+}

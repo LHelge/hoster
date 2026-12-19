@@ -8,7 +8,7 @@
 use sqlx::SqliteConnection;
 
 use super::{Event, EventId, EventKind, Result, Store, StoreError, Timestamp};
-use crate::notify::{MailAddress, ProviderKind};
+use crate::notify::{MailAddress, Notifier, ProviderKind};
 
 /// The notification settings (ADR-0058 §5): one row, edited in Settings → Notifications. No
 /// row means notifications are not configured.
@@ -152,7 +152,9 @@ impl Store {
     /// configured) moves the notifier's cursor to the newest event in the same transaction, so
     /// nothing from before is mailed (ADR-0058 §6), and forgets the problems mailed before:
     /// the recoveries the cursor skips can no longer close them, and an open record would
-    /// silence the next occurrence as a repeat (§8).
+    /// silence the next occurrence as a repeat (§8). It also marks the stopped services whose
+    /// 24 h reminder fell due while notifications were off reminded, without an event, so
+    /// that reminder is not sent late (ADR-0077 §6).
     pub async fn set_notification_settings(&self, settings: &NotificationSettings) -> Result<()> {
         if settings.enabled && settings.active().is_none() {
             return Err(StoreError::NotificationsIncomplete);
@@ -192,6 +194,7 @@ impl Store {
             sqlx::query!("DELETE FROM notified_problems")
                 .execute(&mut *tx)
                 .await?;
+            Self::skip_stopped_reminders_in(&mut tx, now - Notifier::STILL_STOPPED, now).await?;
         }
         tx.commit().await?;
         Ok(())
