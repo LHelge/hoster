@@ -102,6 +102,8 @@ impl From<EventKind> for EventGroup {
             | K::ServiceStarted
             | K::ServiceRestarted
             | K::VolumeDeleted
+            | K::ImageRemoved
+            | K::ImagesPruned
             // The reminder is in the group of the stop it reminds of (ADR-0077 §6).
             | K::ServiceStillStopped => Self::Operator,
         }
@@ -455,6 +457,8 @@ mod tests {
             EventKind::ServiceRestarted,
             EventKind::ServiceStillStopped,
             EventKind::VolumeDeleted,
+            EventKind::ImageRemoved,
+            EventKind::ImagesPruned,
         ] {
             assert_eq!(EventGroup::from(kind), EventGroup::Operator, "{kind}");
         }

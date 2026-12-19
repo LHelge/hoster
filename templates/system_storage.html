@@ -4,9 +4,34 @@
     <div class="storage-head-end">
       {%- if let Ok(view) = view %}
       <span class="card-note" title="{{ view.read_at }}">read {{ view.read_ago }} ago</span>
+      {%- if let Some(prune) = view.prune %}
+      <button type="button" class="mono storage-prune" hx-get="{{ Self::PRUNE }}" hx-target="#{{ Self::CONFIRM_ID }}">prune unused · {{ prune.count }} {{ prune.noun() }} · {{ prune.size }}</button>
+      {%- endif %}
       {%- endif %}
     </div>
   </header>
+  {%- if let Some(result) = result %}
+  <div class="card-result storage-result">
+    <div class="flash flash-{{ result.kind }}" role="status">
+      <p>{{ result.message }}</p>
+      {%- if !result.removed.is_empty() %}
+      <ul class="storage-outcome mono" aria-label="Removed">
+        {%- for (name, size) in result.removed %}
+        <li>removed {{ name }} <span class="muted">· {{ size }}</span></li>
+        {%- endfor %}
+      </ul>
+      {%- endif %}
+      {%- if !result.failed.is_empty() %}
+      <ul class="storage-outcome mono" aria-label="Not removed">
+        {%- for (name, reason) in result.failed %}
+        <li>not removed {{ name }} <span class="muted">· {{ reason }}</span></li>
+        {%- endfor %}
+      </ul>
+      {%- endif %}
+    </div>
+  </div>
+  {%- endif %}
+  <div id="{{ Self::CONFIRM_ID }}" class="card-result storage-confirm"></div>
   {%- match view %}
   {%- when Ok(view) %}
   <div class="storage-usage">
@@ -36,7 +61,16 @@
         <td class="num nowrap">{{ image.size }}{% if let Some(shared) = image.shared %} <span class="muted" title="in layers other images use too">· {{ shared }} shared</span>{% endif %}</td>
         <td class="mono nowrap">{% if let Some((ago, at)) = image.created %}<span class="muted" title="{{ at }}">{{ ago }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
         <td class="mono nowrap storage-digest">{% if let Some((short, full)) = image.digest %}<span title="{{ full }}">{{ short }}</span>{% else %}<span title="{{ image.id }}">id {{ image.short_id }}</span>{% endif %}</td>
-        <td class="storage-actions"></td>
+        <td class="storage-actions">
+          {%- if image.removable %}
+          <form class="inline-form" hx-post="{{ Self::REMOVE }}" hx-target="#{{ Self::ID }}" hx-swap="outerHTML" hx-disable="find button" hx-config="timeout:0" hx-confirm="Remove the image {{ image.name }} ({{ image.own }})? No container uses it and no service keeps it; using it again pulls it from its registry.">
+            <input type="hidden" name="image" value="{{ image.id }}">
+            <button type="submit" class="ghost mono row-danger">remove<span class="visually-hidden"> {{ image.name }}</span></button>
+          </form>
+          {%- else if let Some(held) = image.held %}
+          <span class="muted">{{ held }}</span>
+          {%- endif %}
+        </td>
       </tr>
       {%- endfor %}
     </tbody>
@@ -48,5 +82,5 @@
     <button type="button" class="ghost" hx-get="{{ Self::PATH }}" hx-target="#{{ Self::ID }}" hx-swap="outerHTML">try again</button>
   </div>
   {%- endmatch %}
-  <p class="card-foot">Sizes are from podman's <code>system df</code>, read at most once a minute. Layers images share count once in the images' total. An image hoster pulled and no service keeps is removed at the next daily cleanup; hoster never removes the others on its own.</p>
+  <p class="card-foot">Sizes are from podman's <code>system df</code>, read at most once a minute. Layers images share count once in the images' total. An image hoster pulled and no service keeps is removed at the next daily cleanup; hoster never removes the others on its own, only when you remove or prune them. Images in use or kept for a rollback are never removed from here.</p>
 </section>

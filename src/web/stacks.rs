@@ -1048,7 +1048,8 @@ impl From<OrchestratorError> for Outcome {
             E::UnknownStack(_)
             | E::UnknownService(_)
             | E::UnknownDeployment(_)
-            | E::UnknownVolume { .. } => StatusCode::NOT_FOUND,
+            | E::UnknownVolume { .. }
+            | E::UnknownImage(_) => StatusCode::NOT_FOUND,
             E::Secret(SecretError::InvalidName { .. }) => StatusCode::UNPROCESSABLE_ENTITY,
             E::Forbidden { .. } => StatusCode::FORBIDDEN,
             E::ForeignDigest { .. }
@@ -1075,8 +1076,11 @@ impl From<OrchestratorError> for Outcome {
             | E::NoContainer { .. }
             | E::VolumeInForce { .. }
             | E::ForeignVolume { .. }
-            | E::VolumeInUse { .. } => StatusCode::CONFLICT,
-            E::Runtime(_) => StatusCode::BAD_GATEWAY,
+            | E::VolumeInUse { .. }
+            | E::ImagesBusy
+            | E::ImageKept { .. }
+            | E::ImageInUse { .. } => StatusCode::CONFLICT,
+            E::Runtime(_) | E::Inventory(_) => StatusCode::BAD_GATEWAY,
             E::Cancelled(_) => StatusCode::SERVICE_UNAVAILABLE,
             E::Secret(_) | E::Store(_) | E::Ports(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };

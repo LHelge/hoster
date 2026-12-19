@@ -3152,6 +3152,33 @@ async fn ui_preview() {
         &Session::inject(&environment, "delete-result", &refused),
     );
     let system = session.get("/system", StatusCode::OK).await;
+    // Removing images (ADR-0078 §3, §4): the prune confirmation, a refused Remove of a kept
+    // image, and the section after a prune.
+    let section = session.get(StorageSection::PATH, StatusCode::OK).await;
+    let confirm = session.get(StorageSection::PRUNE, StatusCode::OK).await;
+    preview.write(
+        "states/system-storage-prune-confirm.html",
+        "System: confirming Prune unused",
+        &Session::replace_section(
+            &system,
+            StorageSection::ID,
+            &Session::inject(&section, "storage-confirm", &confirm),
+        ),
+    );
+    let refused = session
+        .post(StorageSection::REMOVE, &[("image", &"1d02".repeat(16))])
+        .await;
+    preview.write(
+        "states/system-storage-remove-refused.html",
+        "System: Remove of a kept image refused",
+        &Session::replace_section(&system, StorageSection::ID, &refused),
+    );
+    let pruned = session.post(StorageSection::PRUNE, &[]).await;
+    preview.write(
+        "states/system-storage-pruned.html",
+        "System: after Prune unused",
+        &Session::replace_section(&system, StorageSection::ID, &pruned),
+    );
     storage.set(Err(crate::orchestrator::InventoryError::Runtime(
         RuntimeError::Unreachable {
             socket: "/run/user/1000/podman/podman.sock".into(),

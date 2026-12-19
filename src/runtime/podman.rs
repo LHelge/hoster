@@ -425,6 +425,66 @@ impl<'a> Call<'a> {
     }
 }
 
+/// Removing the names of one image one at a time, for
+/// [`ContainerRuntime::remove_image_by_id`]: the names dropped so far, and which refusals end
+/// the removal.
+struct Untagging<'a> {
+    id: &'a ImageId,
+    dropped: Vec<String>,
+}
+
+impl<'a> Untagging<'a> {
+    /// How podman refuses a digest it lists for the image that is not one of its names.
+    const NOT_A_NAME: [&str; 1] = ["tag not known"];
+
+    fn new(id: &'a ImageId) -> Self {
+        Self {
+            id,
+            dropped: Vec::new(),
+        }
+    }
+
+    /// `name` no longer tags the image.
+    fn dropped(&mut self, name: &str) {
+        self.dropped.push(name.to_owned());
+    }
+
+    /// Removing `name` failed with `err`: `None` to go on with the next name (it is not one of
+    /// the image's names, or is gone already), else the failure that ends the removal, which
+    /// says which names were dropped before it.
+    fn failed(&self, name: &str, err: BollardError) -> Option<RuntimeError> {
+        if let BollardError::DockerResponseServerError {
+            status_code,
+            message,
+        } = &err
+            && (*status_code == 404 || Call::mentions(message, &Self::NOT_A_NAME))
+        {
+            tracing::debug!(image = %self.id, name, %err, "not one of the image's names");
+            return None;
+        }
+        let dropped = if self.dropped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} no longer {} it",
+                self.dropped.join(", "),
+                if self.dropped.len() == 1 {
+                    "names"
+                } else {
+                    "name"
+                }
+            )
+        };
+        Some(RuntimeError::Api {
+            operation: Operation::RemoveImage,
+            message: format!(
+                "cannot remove the name {name} of image {}: {err}{dropped}",
+                self.id
+            ),
+        })
+    }
+}
+
 /// The options of every tmpfs mount (ADR-0059 §1, architecture §1.8): no `noexec`, and mode 1777
 /// so an image's non-root user can write to a directory the image already has, which would
 /// otherwise turn `root:root` under the mount.
@@ -1122,6 +1182,80 @@ impl ContainerRuntime for PodmanRuntime {
         } else {
             tracing::info!(image = %reference, "image untagged; other names keep it");
         }
+        Ok(())
+    }
+
+    async fn remove_image_by_id(&self, id: &ImageId) -> Result<(), RuntimeError> {
+        let call = Call::new(Operation::RemoveImage, ObjectKind::Image, id.as_ref());
+        let qualified = id.qualified();
+        let inspected = self
+            .docker
+            .inspect_image(&qualified, None::<InspectImageOptions>)
+            .await
+            .map_err(|err| call.error(err))?;
+        // Asked first, because untagging below does not check: a container, running or not,
+        // that uses the image keeps it and its names. The filter matches the bare ID, not
+        // `sha256:<hex>` (podman 6.2 answers nothing for that).
+        let filters = HashMap::from([("ancestor", vec![id.to_string()])]);
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let users: Vec<String> = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|err| call.error(err))?
+            .into_iter()
+            .filter_map(|container| container.id)
+            .collect();
+        if !users.is_empty() {
+            return Err(RuntimeError::InUse {
+                kind: ObjectKind::Image,
+                name: id.to_string(),
+                users,
+            });
+        }
+        // Not forced (forcing removes the containers too). podman refuses, unforced, to remove
+        // by ID an image that more than one name tags (a tag, a digest it was pulled by), so
+        // those names go one at a time: removing one of several names only drops it, and
+        // removing the last removes the image. A digest podman lists that is not one of the
+        // image's names is refused ("tag not known"), which is no failure; any other refusal
+        // stops the removal, naming the names already dropped (the removal by ID would only
+        // be refused as if a container used the image).
+        let names: Vec<String> = inspected
+            .repo_tags
+            .unwrap_or_default()
+            .into_iter()
+            .chain(inspected.repo_digests.unwrap_or_default())
+            .collect();
+        let unforced = || RemoveImageOptionsBuilder::new().force(false).build();
+        if names.len() > 1 {
+            let mut untagging = Untagging::new(id);
+            for name in &names {
+                match self.docker.remove_image(name, Some(unforced()), None).await {
+                    Ok(items) if items.iter().any(|item| item.deleted.is_some()) => {
+                        tracing::info!(image = %id, "image removed");
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        tracing::debug!(image = %id, name, "image untagged");
+                        untagging.dropped(name);
+                    }
+                    Err(err) => {
+                        if let Some(failure) = untagging.failed(name, err) {
+                            return Err(failure);
+                        }
+                    }
+                }
+            }
+        }
+        // A container created since it was asked is refused here as in use (409).
+        self.docker
+            .remove_image(&qualified, Some(unforced()), None)
+            .await
+            .map_err(|err| call.error(err))?;
+        tracing::info!(image = %id, "image removed");
         Ok(())
     }
 
@@ -3123,6 +3257,44 @@ mod tests {
         assert_eq!(ContainerStats::reported(no_memory), None);
     }
 
+    #[test]
+    fn untagging_skips_digests_that_are_not_names_and_stops_at_any_other_refusal() {
+        let id = ImageId::from("4fcb");
+        let mut untagging = Untagging::new(&id);
+        let refused = |status_code, message: &str| BollardError::DockerResponseServerError {
+            status_code,
+            message: message.into(),
+        };
+        assert_eq!(
+            untagging.failed("x@sha256:aa", refused(500, "x@sha256:aa: tag not known")),
+            None
+        );
+        assert_eq!(
+            untagging.failed("x:gone", refused(404, "image not known")),
+            None
+        );
+        let failure = untagging
+            .failed("x:1", refused(500, "storage is locked"))
+            .unwrap();
+        assert_eq!(
+            failure.to_string(),
+            "podman failed to remove image: cannot remove the name x:1 of image 4fcb: Docker \
+             responded with status code 500: storage is locked"
+        );
+        untagging.dropped("x:a");
+        untagging.dropped("x:b");
+        let failure = untagging
+            .failed("x:1", refused(409, "image is in use by a container"))
+            .unwrap();
+        assert!(matches!(failure, RuntimeError::Api { .. }), "{failure:?}");
+        assert!(
+            failure
+                .to_string()
+                .ends_with("; x:a, x:b no longer name it"),
+            "{failure}"
+        );
+    }
+
     /// Both layouts podman answers `system df` in (architecture §1.11), trimmed from real
     /// answers of podman 6.2.1: the image named once per tag, by its bare tag and without
     /// digests, a size podman does not know as `-1`.
@@ -3498,6 +3670,88 @@ mod tests {
         if let Err(err) = result {
             std::panic::resume_unwind(err.into_panic());
         }
+    }
+
+    /// Removing an image by ID from the System page (ADR-0078 §3): refused while a container
+    /// uses it, names and all; once unused, it goes with every name that tags it, which podman
+    /// refuses unforced in one call.
+    #[tokio::test]
+    async fn removing_an_image_by_id_on_real_podman() {
+        use bollard::models::ContainerConfig;
+        use bollard::query_parameters::{CommitContainerOptionsBuilder, TagImageOptionsBuilder};
+
+        with_stack(|runtime, stack| async move {
+            let sleeper = running_sleeper(&runtime, &stack).await;
+            runtime
+                .stop(&sleeper, Duration::from_secs(1))
+                .await
+                .unwrap();
+            // An image of its own, so no other test loses busybox, with two tags.
+            let repository = format!("localhost/{stack}-removable");
+            let options = CommitContainerOptionsBuilder::new()
+                .container(sleeper.as_ref())
+                .repo(&repository)
+                .tag("one")
+                .build();
+            let config = ContainerConfig {
+                labels: Some(HashMap::from([(label::STACK.into(), stack.to_string())])),
+                ..ContainerConfig::default()
+            };
+            runtime
+                .docker
+                .commit_container(options, config)
+                .await
+                .expect("commit an image");
+            let tag = TagImageOptionsBuilder::new()
+                .repo(&repository)
+                .tag("two")
+                .build();
+            runtime
+                .docker
+                .tag_image(&format!("{repository}:one"), Some(tag))
+                .await
+                .unwrap();
+            let inspected = runtime
+                .docker
+                .inspect_image(&format!("{repository}:one"), None::<InspectImageOptions>)
+                .await
+                .unwrap();
+            let id = ImageId::from(inspected.id.unwrap());
+
+            let mut user = ContainerCreateBody::from(&spec_for(stack.as_ref(), "user"));
+            user.image = Some(format!("{repository}:two"));
+            let name = format!("hoster-{stack}-user-g1");
+            let created = runtime
+                .docker
+                .create_container(
+                    Some(CreateContainerOptionsBuilder::new().name(&name).build()),
+                    user,
+                )
+                .await
+                .unwrap();
+            match runtime.remove_image_by_id(&id).await {
+                Err(RuntimeError::InUse { users, .. }) => {
+                    assert_eq!(users, std::slice::from_ref(&created.id));
+                }
+                other => panic!("{other:?}"),
+            }
+            for tag in ["one", "two"] {
+                let tagged = format!("{repository}:{tag}");
+                assert!(runtime.has_image(&tagged).await.unwrap(), "{tagged}");
+            }
+
+            runtime
+                .remove(&ContainerId::from(created.id))
+                .await
+                .unwrap();
+            runtime.remove_image_by_id(&id).await.unwrap();
+            assert!(!runtime.has_image(&id.qualified()).await.unwrap());
+            assert!(matches!(
+                runtime.remove_image_by_id(&id).await,
+                Err(RuntimeError::NotFound { .. })
+            ));
+        })
+        .await;
     }
 
     #[tokio::test]

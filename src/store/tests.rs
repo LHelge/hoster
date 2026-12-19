@@ -2170,7 +2170,9 @@ mod migrations {
                    (5, 'terminal_opened', 'info', 'notes', 'api', 'opened', NULL),
                    (6, 'terminal_closed', 'info', 'notes', 'api', 'closed', NULL),
                    (7, 'file_downloaded', 'info', 'notes', 'api', 'down', NULL),
-                   (8, 'file_uploaded', 'info', 'notes', 'api', 'up', NULL);
+                   (8, 'file_uploaded', 'info', 'notes', 'api', 'up', NULL),
+                   (9, 'image_removed', 'info', NULL, '/system', 'removed', NULL),
+                   (10, 'images_pruned', 'info', NULL, '/system', 'pruned', NULL);
     ";
 
     #[tokio::test]
@@ -2214,6 +2216,27 @@ mod migrations {
                     .await
                     .unwrap();
                 assert_eq!((stacks, deployments), (2, 2), "after undo to {previous}");
+            }
+            if (14..16).contains(&previous) {
+                // The image removal kinds (ADR-0078 §6) go with their migration.
+                let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM events ORDER BY id")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    kinds,
+                    [
+                        "deploy_succeeded",
+                        "notification_failed",
+                        "service_stopped",
+                        "volume_deleted",
+                        "terminal_opened",
+                        "terminal_closed",
+                        "file_downloaded",
+                        "file_uploaded"
+                    ],
+                    "after undo to {previous}"
+                );
             }
             if (10..14).contains(&previous) {
                 // The kinds of the stopped services (ADR-0077) go with their migration, and

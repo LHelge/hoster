@@ -846,7 +846,7 @@ mod log_store {
 
 mod storage {
     use super::*;
-    use crate::orchestrator::InventoryError;
+    use crate::orchestrator::{InventoryError, Operator};
     use crate::runtime::RuntimeError;
     use crate::stats::{HostSample, Usage};
     use crate::store::Timestamp;
@@ -925,8 +925,184 @@ mod storage {
         }
         // No log store on this page: no logs in the bar.
         assert!(!html.contains("storage-logs"), "{html}");
-        // Read-only for now.
-        assert!(!html.contains("<button"), "{html}");
+        // Remove on the not kept and not hoster's images only, and "prune unused" for them.
+        assert_eq!(
+            html.matches(r#"hx-post="/system/storage/remove""#).count(),
+            3,
+            "{html}"
+        );
+        for hex in ["e3a8", "77a1", "aa19"] {
+            assert!(
+                html.contains(&format!(r#"name="image" value="{}""#, hex.repeat(16))),
+                "{hex}: {html}"
+            );
+        }
+        assert!(
+            html.contains(r##"hx-get="/system/storage/prune" hx-target="#storage-confirm">prune unused · 3 images · ≥ 98 MiB</button>"##),
+            "{html}"
+        );
+    }
+
+    fn id(hex: &str) -> String {
+        hex.repeat(64 / hex.len())
+    }
+
+    async fn remove(app: &TestApp, browser: &Browser, image: &str) -> (StatusCode, String) {
+        let response = app
+            .send(post(
+                "/system/storage/remove",
+                browser,
+                FORM,
+                encoded(&[("image", image)]),
+            ))
+            .await;
+        (response.status(), body(response).await)
+    }
+
+    async fn prune(app: &TestApp, browser: &Browser) -> (StatusCode, String) {
+        let response = app
+            .send(post("/system/storage/prune", browser, FORM, ""))
+            .await;
+        (response.status(), body(response).await)
+    }
+
+    #[tokio::test]
+    async fn removing_an_image_answers_with_the_section_without_it() {
+        let storage = Arc::new(FakeStorage::sample());
+        let (app, browser, _host) = app_with(Arc::clone(&storage), None).await;
+        let (status, html) = remove(&app, &browser, &id("e3a8")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.starts_with(r#"<section class="card storage-card" id="storage""#),
+            "{html}"
+        );
+        assert!(
+            html.contains("Removed the image ghcr.io/acme/notes:1.3.0, freeing 94 MiB."),
+            "{html}"
+        );
+        assert!(!html.contains(&id("e3a8")), "{html}");
+        assert!(html.contains("7 images"), "{html}");
+        assert_eq!(
+            storage.removed(),
+            [(
+                "ghcr.io/acme/notes:1.3.0".to_owned(),
+                Operator::from("octocat")
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crafted_post_cannot_remove_a_kept_or_in_use_image() {
+        let storage = Arc::new(FakeStorage::sample());
+        let (app, browser, _host) = app_with(Arc::clone(&storage), None).await;
+        let (status, html) = remove(&app, &browser, &id("1d02")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            html.contains(
+                "Image ghcr.io/acme/notes:1.4.1 is kept by notes/web for a rollback, so hoster \
+                 does not remove it."
+            ),
+            "{html}"
+        );
+        assert!(html.contains(r#"class="flash flash-error""#), "{html}");
+        // The section is still there, read anew, with the image.
+        assert!(html.contains(&id("1d02")), "{html}");
+
+        let (status, html) = remove(&app, &browser, &id("9f1c")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(html.contains("is in use"), "{html}");
+
+        let (status, html) = remove(&app, &browser, &id("0bad")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(html.contains("Podman&#39;s store has no image"), "{html}");
+        assert!(storage.removed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_waits_for_a_deployment() {
+        let storage = Arc::new(FakeStorage::sample());
+        storage.set_busy(true);
+        let (app, browser, _host) = app_with(Arc::clone(&storage), None).await;
+        let (status, html) = remove(&app, &browser, &id("e3a8")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            html.contains("A deployment is in progress; images are not removed until it finishes."),
+            "{html}"
+        );
+        let (status, html) = prune(&app, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("A deployment is in progress, so nothing was pruned"),
+            "{html}"
+        );
+        assert!(html.contains("flash-warning"), "{html}");
+        assert!(storage.removed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prune_confirms_with_every_image_and_the_total_then_removes_them() {
+        let storage = Arc::new(FakeStorage::sample());
+        let (app, browser, _host) = app_with(Arc::clone(&storage), None).await;
+        let response = app
+            .get("/system/storage/prune", Some(&browser.cookie))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(
+            html.contains("Prune unused removes 3 images, freeing ≥ 98 MiB"),
+            "{html}"
+        );
+        for name in [
+            "ghcr.io/acme/notes:1.3.0",
+            "docker.io/library/busybox:1.37",
+            &format!("&#60;none&#62; {}", id("aa19")),
+        ] {
+            assert!(html.contains(name), "{name}: {html}");
+        }
+        assert!(!html.contains("notes:1.4.1"), "{html}");
+        assert!(
+            html.contains(
+                r##"hx-post="/system/storage/prune" hx-target="#storage" hx-swap="outerHTML""##
+            ),
+            "{html}"
+        );
+        assert!(html.contains("Prune 3 images"), "{html}");
+
+        let (status, html) = prune(&app, &browser).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Removed 3 unused images, freeing ≥ 98 MiB."),
+            "{html}"
+        );
+        assert!(html.contains("removed ghcr.io/acme/notes:1.3.0"), "{html}");
+        assert!(html.contains("5 images"), "{html}");
+        // Nothing left to prune.
+        assert!(!html.contains("prune unused"), "{html}");
+        assert_eq!(storage.removed().len(), 3);
+
+        let html = body(
+            app.get("/system/storage/prune", Some(&browser.cookie))
+                .await,
+        )
+        .await;
+        assert!(html.contains("Nothing to prune"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn removing_needs_the_csrf_token() {
+        let storage = Arc::new(FakeStorage::sample());
+        let (app, browser, _host) = app_with(Arc::clone(&storage), None).await;
+        for uri in ["/system/storage/remove", "/system/storage/prune"] {
+            let request = Request::post(uri)
+                .header(header::COOKIE, &browser.cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, FORM)
+                .body(Body::from(encoded(&[("image", &id("e3a8"))])))
+                .unwrap();
+            let response = app.send(request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+        assert!(storage.removed().is_empty());
     }
 
     #[tokio::test]

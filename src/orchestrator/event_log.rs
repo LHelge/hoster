@@ -9,11 +9,12 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::exits::ExitReason;
+use super::{ByteTotal, PruneReport, RemovedImage};
 use super::{CANCELLED, STACK_REMOVED, UiEvent};
 use crate::acme::DnsMismatch;
 use crate::health::{Command, HealthChange, HealthStatus};
 use crate::installation::Version;
-use crate::runtime::ServiceGeneration;
+use crate::runtime::{ImageId, ServiceGeneration};
 use crate::secrets::Redactor;
 use crate::stack::Name;
 use crate::store::{
@@ -754,6 +755,129 @@ impl HosterEvents {
         )
         .subject(Self::SUBJECT)
         .meta(format!("{from} → {to}"))
+    }
+}
+
+/// The events of removing images from the System page (ADR-0078 §6): one image removed, or
+/// podman refusing to remove it, and one "Prune unused". They belong to no stack and link to
+/// the System page's images section; the meta line holds the bytes freed and who did it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ImageEvents<'a> {
+    by: Option<&'a Operator>,
+}
+
+impl<'a> ImageEvents<'a> {
+    /// The page the events link to.
+    const SUBJECT: &'static str = "/system#storage";
+    /// How many images a prune's meta line names before it counts the rest.
+    const NAMED: usize = 10;
+
+    /// The events of removals done by `by`.
+    pub(super) fn new(by: Option<&'a Operator>) -> Self {
+        Self { by }
+    }
+
+    /// The image `id` was removed.
+    pub(super) fn removed(&self, id: &ImageId, image: &RemovedImage) -> NewEvent {
+        NewEvent::new(
+            EventKind::ImageRemoved,
+            Severity::Info,
+            format!("Removed the image {}", image.name),
+        )
+        .subject(Self::SUBJECT)
+        .meta(self.meta([
+            format!("{} freed", Freed([image.freed].into_iter().collect())),
+            format!("id {}", ShortDigest(id.as_ref())),
+        ]))
+    }
+
+    /// podman did not remove the image `name`, for `reason`.
+    pub(super) fn not_removed(&self, name: &str, reason: &str) -> NewEvent {
+        NewEvent::new(
+            EventKind::ImageRemoved,
+            Severity::Warning,
+            format!("Could not remove the image {name}"),
+        )
+        .subject(Self::SUBJECT)
+        .meta(self.meta([reason.to_owned()]))
+    }
+
+    /// "Prune unused" did `report`.
+    pub(super) fn pruned(&self, report: &PruneReport) -> NewEvent {
+        let removed = report.removed.len();
+        let images = |n: usize| if n == 1 { "image" } else { "images" };
+        let mut message = format!(
+            "Pruned {removed} unused {}, freeing {}",
+            images(removed),
+            Freed(report.freed())
+        );
+        if !report.failed.is_empty() {
+            let failed = report.failed.len();
+            message.push_str(&format!(
+                "; {failed} {} could not be removed",
+                images(failed)
+            ));
+        }
+        if report.deferred {
+            message.push_str("; the rest waits for a deployment to finish");
+        }
+        let severity = if report.failed.is_empty() {
+            Severity::Info
+        } else {
+            Severity::Warning
+        };
+        let mut parts = Vec::new();
+        if !report.removed.is_empty() {
+            let names: Vec<&str> = report.removed.iter().map(|i| i.name.as_str()).collect();
+            parts.push(format!("removed {}", Self::list(&names)));
+        }
+        if !report.failed.is_empty() {
+            let failed: Vec<String> = report
+                .failed
+                .iter()
+                .map(|i| format!("{} ({})", i.name, i.reason))
+                .collect();
+            let failed: Vec<&str> = failed.iter().map(String::as_str).collect();
+            parts.push(format!("failed {}", Self::list(&failed)));
+        }
+        NewEvent::new(EventKind::ImagesPruned, severity, message)
+            .subject(Self::SUBJECT)
+            .meta(self.meta(parts))
+    }
+
+    /// The first [`Self::NAMED`] of `names`, and how many more.
+    fn list(names: &[&str]) -> String {
+        let mut text = names
+            .iter()
+            .take(Self::NAMED)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.len() > Self::NAMED {
+            text.push_str(&format!(" and {} more", names.len() - Self::NAMED));
+        }
+        text
+    }
+
+    /// `parts`, then who did it.
+    fn meta(&self, parts: impl IntoIterator<Item = String>) -> String {
+        parts
+            .into_iter()
+            .chain(self.by.map(|by| format!("by {by}")))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Bytes freed: `1.2 GiB`, `≥ 1.2 GiB` when some sizes were unknown.
+struct Freed(ByteTotal);
+
+impl fmt::Display for Freed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.0.complete {
+            f.write_str("≥ ")?;
+        }
+        FileSize(self.0.bytes).fmt(f)
     }
 }
 

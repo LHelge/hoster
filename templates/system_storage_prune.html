@@ -1,0 +1,22 @@
+{%- match images %}
+{%- when Ok((images, total)) %}
+{%- if images.is_empty() %}
+<div class="flash flash-info" role="status"><p>Nothing to prune: every image is in use or kept.</p></div>
+{%- else %}
+<div class="confirm-box confirm-danger storage-prune-confirm">
+  <p>Prune unused removes {{ images.len() }} {% if images.len() == 1 %}image{% else %}images{% endif %}, freeing {{ total }}: first the images hoster pulled that no service keeps (the daily cleanup's pass, now), then the images hoster did not pull that no container uses.</p>
+  <ul class="storage-outcome mono" aria-label="Images to remove">
+    {%- for image in images %}
+    <li>{% if image.references.is_empty() %}{{ image.name }}{% else %}{{ image.references.join(", ") }}{% endif %} <span class="muted">· {{ image.state_text }} · {{ image.own }}</span></li>
+    {%- endfor %}
+  </ul>
+  <p>Images in use or kept for a rollback stay. An image pulled by hand for later use is lost: using it again pulls it from its registry.</p>
+  <form class="inline-form" hx-post="{{ StorageSection::PRUNE }}" hx-target="#{{ StorageSection::ID }}" hx-swap="outerHTML" hx-disable="find button" hx-config="timeout:0">
+    <button type="submit" class="danger">{{ crate::web::Icon::Remove }}Prune {{ images.len() }} {% if images.len() == 1 %}image{% else %}images{% endif %}</button>
+    <button type="button" class="ghost" hx-get="{{ StorageSection::PATH }}" hx-target="#{{ StorageSection::ID }}" hx-swap="outerHTML">Cancel</button>
+  </form>
+</div>
+{%- endif %}
+{%- when Err(error) %}
+<div class="flash flash-error" role="status"><p>Cannot read podman's images and volumes: {{ error }}</p></div>
+{%- endmatch %}

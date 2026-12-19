@@ -1,16 +1,17 @@
 ---
 id: mt8.6e
 title: Remove an unused image and "Prune unused" from the System page (ADR-0078)
-status: open
+status: done
 priority: P3
 created: "2026-12-19T10:14:38.186771798Z"
-updated: "2026-12-19T10:24:50.697421871Z"
+updated: "2026-12-19T12:06:50.076839454Z"
 tags:
   - web
   - runtime
 depends_on:
   - mt8.2d
   - mt8.ca
+attempts: 1
 ---
 
 ## Summary
@@ -24,11 +25,11 @@ Add the design's removal controls to the "Images & storage" section, as ADR-0078
 - POSTs are CSRF-checked like the other System page actions.
 
 ## Acceptance Criteria
-- [ ] A kept or in-use image can never be removed from the UI, even by a crafted POST (test)
-- [ ] Prune removes not-kept recorded images and unused images hoster did not pull, and nothing else (test with the fake runtime covering all four states)
-- [ ] Refusals (deployment active, in use, not found) shown inline
-- [ ] Event kinds added to the event log and the Events page filter
-- [ ] The daily GC pass still ignores unrecorded images (gc_tests unchanged)
+- [x] A kept or in-use image can never be removed from the UI, even by a crafted POST (test)
+- [x] Prune removes not-kept recorded images and unused images hoster did not pull, and nothing else (test with the fake runtime covering all four states)
+- [x] Refusals (deployment active, in use, not found) shown inline
+- [x] Event kinds added to the event log and the Events page filter
+- [x] The daily GC pass still ignores unrecorded images (gc_tests unchanged)
 
 ## References
 - ADR-0078, ADR-0041, ADR-0055, ADR-0077 §7 (the volume delete flow to mirror)

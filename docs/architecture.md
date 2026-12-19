@@ -1913,8 +1913,8 @@ The System page's images and storage (ADR-0078) read one `ImageInventory`
   rollback), which the inventory lists for any image, in use or not.
 - **Totals.** Each image's own bytes (`size − shared_size`) count toward its state; shared layers
   count once, as the largest shared size any image reports (exact for one common base, a lower
-  bound otherwise). Reclaimable, what "Prune unused" would free, is the own bytes of not kept
-  and not hoster's images, a lower bound. A total says whether every size in it was known.
+  bound otherwise). Reclaimable, what "Prune unused" would free, is the own bytes of the
+  removable images (below), a lower bound. A total says whether every size in it was known.
 - **Cache.** 60 s from when the read started, by `tokio::time::Instant`. A read runs on its own
   task, so it finishes even when every caller went away; callers arriving during it share it (a
   `Shared` future in the slot), its failure included, unless it started more than 60 s ago,
@@ -1923,3 +1923,39 @@ The System page's images and storage (ADR-0078) read one `ImageInventory`
   every container removal (through `container_removed`), GC's image removals and volume
   deletions call it. `cached_image_inventory` answers from an unexpired cache only and never
   waits on `df`.
+
+### 15.1 Removing images (ADR-0078 §2–§6)
+
+`src/orchestrator/images.rs`; the System page's `POST /system/storage/remove` (form field
+`image`, podman's ID) and `GET`/`POST /system/storage/prune` (`src/web/system/storage.rs`).
+
+- **Removable.** `InventoryImage::removable`: not kept, not in use, and no service's retention
+  set names one of its digests. The last is checked apart from the state: an image whose
+  `images` row is lost shows as not hoster's but may still be a rollback image, and removing it
+  would make that rollback depend on the registry. The page offers Remove only on removable
+  rows (a not hoster's image a service keeps says "kept by …" instead), and "prune unused"
+  names the removable images' count and reclaimable bytes.
+- **Decided anew.** Both actions drop the inventory cache and read the store again before
+  deciding; the form's ID only names the image (with or without `sha256:`). Remove refuses an
+  unknown ID (`UnknownImage`, 404), one in use (`ImageInUse`, 409) or kept (`ImageKept`, 409).
+- **Deployments.** Like a GC pass: nothing is removed while a deployment, reconcile pass or
+  stack removal runs (`ImagesBusy`, 409, for Remove; a deferred `PruneReport` for prune), and
+  each removal holds the image lock exclusively and checks again.
+- **Remove.** `ContainerRuntime::remove_image_by_id`, never forced. podman refuses, unforced, to
+  remove by ID an image more than one name tags, and forcing would remove its containers, so
+  the podman runtime first asks for containers of the image (`ancestor` filter; any is
+  `InUse`), then removes its names (tags, then digest references) one at a time until the last
+  removes the image, then the ID. A recorded image is forgotten in `images` under each repo
+  digest, as GC does. podman's own `InUse` (a container created since) is shown, naming the
+  managed containers.
+- **Prune.** `collect_garbage` once (recorded, not kept; deferred like any pass), then a fresh
+  inventory and every removable image that is not recorded, by ID, unforced, one at a time.
+  The report lists what was removed (with the bytes each freed: its own size if the image is
+  gone, 0 when another name kept it), what failed and whether it was deferred. The daily pass
+  is unchanged and never touches unrecorded images.
+- **Events.** `ImageEvents` writes `image_removed` (info, or warning when podman refused; the
+  image, bytes freed, short ID) and `images_pruned` (info, warning with failures; the images
+  removed and failed, ten named and the rest counted), with no stack, the subject
+  `/system#storage` and the operator at the end of the meta line. A prune deferred before it
+  did anything writes none. Both are in the Events page's `operator` group and never mailed;
+  migration 0016 deletes them on the way down, since an older release cannot read them.

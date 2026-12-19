@@ -273,7 +273,7 @@ impl WebApp {
                 .context("the admin origin is not a URL")?,
         );
         let updates = UpdatesSection::new(store.clone(), updates);
-        let storage: Arc<dyn StorageFacts> = orchestrator.clone();
+        let storage: Arc<dyn StorageFacts> = Arc::new(orchestrator.clone());
         let mut app = WebApp::new(
             auth,
             &config.state_dir,
@@ -493,6 +493,11 @@ impl WebApp {
             .route("/system/update", post(System::update))
             .route("/system/version", get(System::version))
             .route(StorageSection::PATH, get(System::storage))
+            .route(StorageSection::REMOVE, post(System::remove_image))
+            .route(
+                StorageSection::PRUNE,
+                get(System::prune_confirm).post(System::prune_images),
+            )
             .route("/system/terminals/{id}/end", post(Terminals::end))
             .layer(Extension(self.system.clone()))
             .route(

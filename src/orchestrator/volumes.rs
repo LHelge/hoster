@@ -315,7 +315,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
 
     /// The names of the containers podman gave by id (`ids`, full or shortened), as far as
     /// they are hoster's; the others by their short id.
-    async fn container_names(&self, ids: &[String]) -> Vec<String> {
+    pub(super) async fn container_names(&self, ids: &[String]) -> Vec<String> {
         let containers = self.runtime.list_managed().await.unwrap_or_else(|err| {
             tracing::warn!(%err, "cannot list the containers to name those using a volume");
             Vec::new()

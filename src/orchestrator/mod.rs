@@ -64,6 +64,7 @@ mod engine;
 mod event_log;
 mod exits;
 mod gc;
+mod images;
 mod inventory;
 pub mod machine;
 mod monitor;
@@ -94,7 +95,7 @@ use crate::ports::{PortAllocator, PortError};
 use crate::registry::{RegistryClient, RegistryError, TrackedService};
 use crate::routing::{CollisionError, Reserved, RouteClaims, RouteTable};
 use crate::runtime::{
-    ContainerId, ContainerRuntime, NetworkSpec, ObjectKind, PodmanVersion, RuntimeError,
+    ContainerId, ContainerRuntime, ImageId, NetworkSpec, ObjectKind, PodmanVersion, RuntimeError,
     ServiceGeneration, VolumeMount, label,
 };
 use crate::secrets::{SecretError, SecretStore, SecretValue};
@@ -136,6 +137,15 @@ pub use gc::KeepReason;
     reason = "named in the inventory's images; the UI reads them through its fields"
 )]
 pub use gc::Keeper;
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "the UI reads it through the prune report; its tests build one"
+    )
+)]
+pub use images::UnremovedImage;
+pub use images::{PruneReport, RemovedImage};
 use inventory::InventoryCache;
 pub use inventory::{ByteTotal, ImageInventory, ImageState, InventoryError, InventoryImage};
 #[allow(
@@ -342,6 +352,30 @@ pub enum OrchestratorError {
         volume: String,
         containers: Vec<String>,
     },
+    /// Removing images from the System page waits while a deployment, reconcile pass or stack
+    /// removal runs, as image garbage collection does (ADR-0078 §3, §4). Nothing was removed.
+    #[error("a deployment is in progress; images are not removed until it finishes")]
+    ImagesBusy,
+    /// podman's store has no image by that ID (removed since the page was read).
+    #[error("podman's store has no image {0}")]
+    UnknownImage(String),
+    /// A service's retention set names the image: removing it would make a rollback depend on
+    /// the registry (ADR-0078 §2). Nothing was removed.
+    #[error(
+        "image {image} is kept by {} for a rollback, so hoster does not remove it",
+        .keepers.join(", ")
+    )]
+    ImageKept { image: String, keepers: Vec<String> },
+    /// A container, running or not, uses the image; hoster never forces a removal (ADR-0078
+    /// §3). `users` names them as far as known: services, or podman's container IDs.
+    #[error(
+        "image {image} is in use{}; it is not removed while a container uses it",
+        if .users.is_empty() { String::new() } else { format!(" by {}", .users.join(", ")) }
+    )]
+    ImageInUse { image: String, users: Vec<String> },
+    /// The images in podman's store could not be read, so nothing was removed.
+    #[error(transparent)]
+    Inventory(#[from] InventoryError),
     #[error(
         "no {} update of {} is on offer any more: the stack changed since the last check, or the \
          update was applied",
@@ -634,6 +668,18 @@ impl<R: ContainerRuntime> Acting<'_, R> {
         self.orchestrator
             .delete_volume_by(stack, volume, confirmation, Some(self.operator))
             .await
+    }
+
+    /// See [`Orchestrator::remove_image`].
+    pub async fn remove_image(&self, id: &ImageId) -> Result<RemovedImage> {
+        self.orchestrator
+            .remove_image_by(id, Some(self.operator))
+            .await
+    }
+
+    /// See [`Orchestrator::prune_images`].
+    pub async fn prune_images(&self) -> Result<PruneReport> {
+        self.orchestrator.prune_images_by(Some(self.operator)).await
     }
 
     /// See [`Orchestrator::set_secret`].
@@ -2807,6 +2853,8 @@ mod controls_tests;
 mod deploy_events_tests;
 #[cfg(test)]
 mod gc_tests;
+#[cfg(test)]
+mod images_tests;
 #[cfg(test)]
 mod inventory_tests;
 #[cfg(test)]
