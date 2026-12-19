@@ -207,6 +207,15 @@ pub trait ContainerRuntime: Send + Sync + 'static {
     /// What the engine behind the socket says about itself, for the System page.
     fn engine(&self) -> impl Future<Output = Result<EngineInfo, RuntimeError>> + Send;
 
+    /// Every image and named volume in podman's store with its size (ADR-0078 §7), from
+    /// compat `system df` and, for the images' names, the image list. Read anew on every call:
+    /// it can take seconds on a large store, so a caller caches it. Unknown sizes stay unknown.
+    ///
+    /// Fails with [`RuntimeError::Api`] (operation [`Operation::DiskUsage`]) when podman
+    /// refuses, does not answer within the socket timeout or answers with something that is
+    /// not a disk usage report; podman fails the whole report when it cannot size one volume.
+    fn disk_usage(&self) -> impl Future<Output = Result<DiskUsage, RuntimeError>> + Send;
+
     /// The engine's version as it reported it when hoster connected, e.g. `5.4.2`; `unknown`
     /// when it did not say. Parse it as a [`PodmanVersion`] to compare.
     fn version(&self) -> String;
@@ -432,6 +441,84 @@ pub struct ContainerStats {
     /// cache. Podman reports no cache breakdown (no `stats` map), so `memory.current` itself
     /// cannot be recovered from the reading.
     pub memory: u64,
+}
+
+/// What podman's store holds and how big it is ([`ContainerRuntime::disk_usage`], ADR-0078 §7):
+/// every image, by its ID, and every volume, by its name, each list sorted by that key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiskUsage {
+    pub images: Vec<ImageUsage>,
+    pub volumes: Vec<VolumeUsage>,
+}
+
+/// One image in podman's store. Sizes are bytes, and a figure podman did not report (or
+/// reported as `-1`) is `None`, never 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageUsage {
+    pub id: ImageId,
+    /// The names that tag it, e.g. `docker.io/library/busybox:1.37`; empty when untagged
+    /// (`<none>`).
+    pub repo_tags: Vec<String>,
+    /// The `registry/repository@sha256:…` references it was pulled by; empty for an image
+    /// podman knows no manifest digest of (built or committed locally).
+    pub repo_digests: Vec<String>,
+    /// Its whole size, shared layers included.
+    pub size: Option<u64>,
+    /// The part of [`Self::size`] in layers other images use too, so removing this image
+    /// frees about `size - shared_size`.
+    pub shared_size: Option<u64>,
+    /// When the image was built.
+    pub created: Option<SystemTime>,
+    /// How many containers use it, running or not, managed by hoster or not.
+    pub containers: Option<u32>,
+}
+
+/// One named volume in podman's store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeUsage {
+    pub name: String,
+    pub labels: Labels,
+    /// The bytes its data takes; `None` when podman does not know (`-1`, a driver without
+    /// usage data) or left it out.
+    pub size: Option<u64>,
+}
+
+/// A podman image ID: the hex digest of the image's config, without the `sha256:` prefix
+/// (podman's compat API spells it both ways). It names one local image, whatever its tags,
+/// and is platform-specific, unlike the manifest digest hoster pins (architecture §1.4).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageId(String);
+
+impl ImageId {
+    const PREFIX: &str = "sha256:";
+}
+
+/// Drops a leading `sha256:`, so both of podman's spellings compare equal.
+impl From<String> for ImageId {
+    fn from(id: String) -> Self {
+        match id.strip_prefix(Self::PREFIX) {
+            Some(hex) => Self(hex.to_owned()),
+            None => Self(id),
+        }
+    }
+}
+
+impl From<&str> for ImageId {
+    fn from(id: &str) -> Self {
+        Self::from(id.to_owned())
+    }
+}
+
+impl AsRef<str> for ImageId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ImageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// A podman container ID.
@@ -974,6 +1061,7 @@ pub enum Operation {
     ListManaged,
     Logs,
     Engine,
+    DiskUsage,
     Stats,
     Exec,
     /// Opening, resizing or ending a terminal, and the startup sweep's listing.
@@ -1004,6 +1092,7 @@ impl fmt::Display for Operation {
             Self::ListManaged => "list containers",
             Self::Logs => "read logs",
             Self::Engine => "read engine info",
+            Self::DiskUsage => "read disk usage",
             Self::Stats => "read container stats",
             Self::Exec => "exec in container",
             Self::Terminal => "run a terminal in container",
@@ -1240,6 +1329,14 @@ mod tests {
             ..port
         };
         assert!(!wide.is_loopback());
+    }
+
+    #[test]
+    fn image_ids_compare_with_or_without_their_prefix() {
+        let bare = ImageId::from("a6638641707c");
+        assert_eq!(ImageId::from("sha256:a6638641707c"), bare);
+        assert_eq!(bare.to_string(), "a6638641707c");
+        assert_eq!(bare.as_ref(), "a6638641707c");
     }
 
     #[test]
