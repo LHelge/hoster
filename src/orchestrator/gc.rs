@@ -232,7 +232,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
     }
 
     /// Whether a deployment, reconcile pass or removal is working on some stack.
-    fn deploying(&self) -> bool {
+    pub(super) fn deploying(&self) -> bool {
         self.lock()
             .slots
             .values()

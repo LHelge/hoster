@@ -683,11 +683,17 @@ pub enum EventKind {
     ServiceStillStopped,
     /// An operator deleted one kept volume of a stack (ADR-0077 §7); never mailed.
     VolumeDeleted,
+    /// An operator removed one unused image from the System page, or podman refused to
+    /// (ADR-0078 §3, §6); of no stack, never mailed.
+    ImageRemoved,
+    /// An operator pruned the unused images from the System page, with what was removed and
+    /// what failed (ADR-0078 §4, §6); of no stack, never mailed.
+    ImagesPruned,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 32] = [
         Self::DeployStarted,
         Self::DeploySucceeded,
         Self::DeployFailed,
@@ -718,6 +724,8 @@ impl EventKind {
         Self::ServiceRestarted,
         Self::ServiceStillStopped,
         Self::VolumeDeleted,
+        Self::ImageRemoved,
+        Self::ImagesPruned,
     ];
 
     /// The text stored in the `kind` column. It must match the `#[sqlx(rename_all)]` encoding,
@@ -755,6 +763,8 @@ impl EventKind {
             Self::ServiceRestarted => "service_restarted",
             Self::ServiceStillStopped => "service_still_stopped",
             Self::VolumeDeleted => "volume_deleted",
+            Self::ImageRemoved => "image_removed",
+            Self::ImagesPruned => "images_pruned",
         }
     }
 }

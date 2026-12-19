@@ -1,7 +1,8 @@
 //! The System page's "Images & storage" section (ADR-0078 §1, §7): a bar of what podman's
 //! volumes and images (and hoster's log store, when it shares the filesystem) take of the
 //! filesystem holding podman's storage root, and a table of every image in podman's store with
-//! its state, size, age and digest. Read-only: removing images is a later addition.
+//! its state, size, age and digest, with **Remove** on each image that may be removed and
+//! **"Prune unused"** for all of them (ADR-0078 §3, §4).
 //!
 //! `system df` can take seconds, so the page renders a placeholder that loads this section with
 //! htmx from [`StorageSection::PATH`] once the page is shown; the answer is the whole section
@@ -10,40 +11,110 @@
 //! resource sampler's `statvfs` figure for podman's storage root (ADR-0066), the host's facts
 //! (the storage root's path, and whether hoster's state dir is on another filesystem) and the
 //! log store's size (ADR-0067). A failed read is shown inline in the section.
+//!
+//! Remove (`POST /system/storage/remove`) asks for a browser confirmation naming the image and
+//! its size. "Prune unused" first shows a confirmation that lists every image it will remove
+//! and their total (`GET /system/storage/prune`, [`PruneConfirm`]), then prunes
+//! (`POST /system/storage/prune`). Both answer with the section read anew and what came of it
+//! ([`StorageResult`]) at its top, with the status of a refusal. What may be removed is the
+//! orchestrator's to decide, from podman's store read anew, never from the form: the page only
+//! offers what the inventory says is removable ([`InventoryImage::removable`]).
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::orchestrator::{
-    ImageInventory, ImageState, InventoryError, InventoryImage, KeepReason, Orchestrator,
+    ImageInventory, ImageState, InventoryError, InventoryImage, KeepReason, Operator, Orchestrator,
+    OrchestratorError, PruneReport, RemovedImage,
 };
-use crate::runtime::ContainerRuntime;
+use crate::runtime::{ContainerRuntime, ImageId};
 use crate::stats::Usage;
 use crate::web::ui::{Bytes, Escaped, Uptime};
 
-/// Where the System page's image inventory comes from.
+/// Where the System page's image inventory comes from, and what removes images from it.
 #[async_trait::async_trait]
 pub trait StorageFacts: Send + Sync + 'static {
     /// The inventory, from the orchestrator's cache or one read of podman's store.
     async fn inventory(&self) -> Result<Arc<ImageInventory>, InventoryError>;
+
+    /// Removes the image `id`, done `by` the signed-in operator. See
+    /// [`Orchestrator::remove_image`].
+    async fn remove_image(
+        &self,
+        id: &ImageId,
+        by: &Operator,
+    ) -> Result<RemovedImage, OrchestratorError>;
+
+    /// "Prune unused", done `by` the signed-in operator. See [`Orchestrator::prune_images`].
+    async fn prune_images(&self, by: &Operator) -> Result<PruneReport, OrchestratorError>;
 }
 
 #[async_trait::async_trait]
-impl<R: ContainerRuntime> StorageFacts for Orchestrator<R> {
+impl<R: ContainerRuntime> StorageFacts for Arc<Orchestrator<R>> {
     async fn inventory(&self) -> Result<Arc<ImageInventory>, InventoryError> {
         self.image_inventory().await
     }
+
+    async fn remove_image(
+        &self,
+        id: &ImageId,
+        by: &Operator,
+    ) -> Result<RemovedImage, OrchestratorError> {
+        self.by(by).remove_image(id).await
+    }
+
+    async fn prune_images(&self, by: &Operator) -> Result<PruneReport, OrchestratorError> {
+        self.by(by).prune_images().await
+    }
 }
 
-/// A fixed answer, which tests and the UI preview can change between requests.
+/// A fixed inventory, which tests and the UI preview can change between requests. Removing
+/// takes removable images out of it, and refuses the others as the orchestrator does; while
+/// [`Self::set_busy`] is on, every removal is refused or deferred as during a deployment.
 #[cfg(test)]
-pub struct FakeStorage(std::sync::Mutex<Result<Arc<ImageInventory>, InventoryError>>);
+pub struct FakeStorage {
+    answer: std::sync::Mutex<Result<Arc<ImageInventory>, InventoryError>>,
+    busy: std::sync::atomic::AtomicBool,
+    /// The images removed, by name, and who removed them.
+    removed: std::sync::Mutex<Vec<(String, Operator)>>,
+}
 
 #[cfg(test)]
 impl FakeStorage {
     pub fn new(answer: Result<ImageInventory, InventoryError>) -> Self {
-        Self(std::sync::Mutex::new(answer.map(Arc::new)))
+        Self {
+            answer: std::sync::Mutex::new(answer.map(Arc::new)),
+            busy: std::sync::atomic::AtomicBool::new(false),
+            removed: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Makes removals refused (Remove) or deferred (Prune), as while a deployment runs.
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The images removed so far, by name, with who removed them.
+    pub fn removed(&self) -> Vec<(String, Operator)> {
+        self.removed.lock().unwrap().clone()
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Takes the images `which` picks out of the inventory and returns them.
+    fn take(&self, which: impl Fn(&InventoryImage) -> bool) -> Vec<InventoryImage> {
+        let mut answer = self.answer.lock().unwrap();
+        let Ok(inventory) = answer.as_ref() else {
+            return Vec::new();
+        };
+        let mut inventory = ImageInventory::clone(inventory);
+        let (taken, kept) = inventory.images.into_iter().partition(which);
+        inventory.images = kept;
+        *answer = Ok(Arc::new(inventory));
+        taken
     }
 
     /// A store with an image in every state and some volumes, read a few seconds ago (tests
@@ -170,7 +241,7 @@ impl FakeStorage {
 
     /// Answers `answer` from now on.
     pub fn set(&self, answer: Result<ImageInventory, InventoryError>) {
-        *self.0.lock().unwrap() = answer.map(Arc::new);
+        *self.answer.lock().unwrap() = answer.map(Arc::new);
     }
 }
 
@@ -178,7 +249,71 @@ impl FakeStorage {
 #[async_trait::async_trait]
 impl StorageFacts for FakeStorage {
     async fn inventory(&self) -> Result<Arc<ImageInventory>, InventoryError> {
-        self.0.lock().unwrap().clone()
+        self.answer.lock().unwrap().clone()
+    }
+
+    async fn remove_image(
+        &self,
+        id: &ImageId,
+        by: &Operator,
+    ) -> Result<RemovedImage, OrchestratorError> {
+        if self.busy() {
+            return Err(OrchestratorError::ImagesBusy);
+        }
+        let inventory = self.inventory().await?;
+        let Some(image) = inventory.images.iter().find(|i| i.usage.id == *id) else {
+            return Err(OrchestratorError::UnknownImage(id.to_string()));
+        };
+        if image.state == ImageState::InUse {
+            return Err(OrchestratorError::ImageInUse {
+                image: image.name(),
+                users: Vec::new(),
+            });
+        }
+        if !image.removable() {
+            return Err(OrchestratorError::ImageKept {
+                image: image.name(),
+                keepers: image
+                    .keepers
+                    .iter()
+                    .map(|k| format!("{}/{}", k.stack, k.service))
+                    .collect(),
+            });
+        }
+        let removed = self.take(|i| i.usage.id == *id).remove(0);
+        self.removed
+            .lock()
+            .unwrap()
+            .push((removed.name(), by.clone()));
+        Ok(RemovedImage {
+            name: removed.name(),
+            freed: removed.own_size(),
+        })
+    }
+
+    async fn prune_images(&self, by: &Operator) -> Result<PruneReport, OrchestratorError> {
+        if self.busy() {
+            return Ok(PruneReport {
+                deferred: true,
+                ..PruneReport::default()
+            });
+        }
+        let removed: Vec<RemovedImage> = self
+            .take(InventoryImage::removable)
+            .iter()
+            .map(|image| RemovedImage {
+                name: image.name(),
+                freed: image.own_size(),
+            })
+            .collect();
+        self.removed
+            .lock()
+            .unwrap()
+            .extend(removed.iter().map(|i| (i.name.clone(), by.clone())));
+        Ok(PruneReport {
+            removed,
+            ..PruneReport::default()
+        })
     }
 }
 
@@ -203,6 +338,8 @@ pub struct StorageContext {
 pub struct StorageSection {
     /// The section, or why the inventory could not be read.
     view: Result<StorageView, String>,
+    /// What a removal or prune just did, shown at the section's top.
+    result: Option<StorageResult>,
 }
 
 impl StorageSection {
@@ -210,6 +347,12 @@ impl StorageSection {
     pub const PATH: &str = "/system/storage";
     /// The section's element id.
     pub const ID: &str = "storage";
+    /// Where Remove posts the image's ID (`image`).
+    pub const REMOVE: &str = "/system/storage/remove";
+    /// Where "Prune unused" asks for its confirmation (GET) and prunes (POST).
+    pub const PRUNE: &str = "/system/storage/prune";
+    /// The element the prune confirmation is shown in.
+    const CONFIRM_ID: &str = "storage-confirm";
 
     /// The section for `inventory`, or its error, with `context`, as of `now`.
     pub fn new(
@@ -219,7 +362,145 @@ impl StorageSection {
     ) -> Self {
         Self {
             view: inventory.map(|inventory| StorageView::new(&inventory, context, now)),
+            result: None,
         }
+    }
+
+    /// The same section with what an action did at its top.
+    pub fn with_result(mut self, result: StorageResult) -> Self {
+        self.result = Some(result);
+        self
+    }
+}
+
+/// What Remove or "Prune unused" did, or why it was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageResult {
+    /// The flash's tone: `success`, `info`, `warning` or `error`.
+    kind: &'static str,
+    message: String,
+    /// The images removed, by name, with the bytes each freed.
+    removed: Vec<(String, Bytes)>,
+    /// The images not removed, by name, with why.
+    failed: Vec<(String, String)>,
+}
+
+impl From<&RemovedImage> for StorageResult {
+    fn from(image: &RemovedImage) -> Self {
+        Self {
+            kind: "success",
+            message: format!(
+                "Removed the image {}, freeing {}.",
+                image.name,
+                Bytes::from(image.freed)
+            ),
+            removed: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+}
+
+impl From<&PruneReport> for StorageResult {
+    fn from(report: &PruneReport) -> Self {
+        let images = |n: usize| if n == 1 { "image" } else { "images" };
+        let removed = report.removed.len();
+        let mut message = if report.deferred && report.is_empty() {
+            "A deployment is in progress, so nothing was pruned; prune again once it finished."
+                .to_owned()
+        } else if removed == 0 {
+            "Nothing was removed.".to_owned()
+        } else {
+            format!(
+                "Removed {removed} unused {}, freeing {}.",
+                images(removed),
+                Bytes::from(report.freed())
+            )
+        };
+        if !report.failed.is_empty() {
+            let failed = report.failed.len();
+            message.push_str(&format!(
+                " {failed} {} could not be removed.",
+                images(failed)
+            ));
+        }
+        if report.deferred && !report.is_empty() {
+            message.push_str(
+                " A deployment started, so the rest was not removed; prune again once it finished.",
+            );
+        }
+        let kind = if !report.failed.is_empty() || report.deferred {
+            "warning"
+        } else if removed == 0 {
+            "info"
+        } else {
+            "success"
+        };
+        Self {
+            kind,
+            message,
+            removed: report
+                .removed
+                .iter()
+                .map(|image| (image.name.clone(), Bytes::from(image.freed)))
+                .collect(),
+            failed: report
+                .failed
+                .iter()
+                .map(|image| (image.name.clone(), image.reason.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl StorageResult {
+    /// A refusal or failure, as a sentence.
+    pub fn refused(message: &str) -> Self {
+        Self {
+            kind: "error",
+            message: message.to_owned(),
+            removed: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+}
+
+/// `GET /system/storage/prune`: the confirmation of "Prune unused", listing every image it
+/// will remove and their total, or why there is nothing to prune.
+#[derive(askama::Template)]
+#[template(path = "system_storage_prune.html")]
+pub struct PruneConfirm {
+    /// The images to remove and their total, or why the inventory could not be read.
+    images: Result<(Vec<ImageRow>, Bytes), String>,
+}
+
+impl PruneConfirm {
+    /// The confirmation for `inventory`, or its error.
+    pub fn new(inventory: Result<Arc<ImageInventory>, String>) -> Self {
+        Self {
+            images: inventory.map(|inventory| {
+                let rows = inventory
+                    .images
+                    .iter()
+                    .filter(|image| image.removable())
+                    .map(ImageRow::from)
+                    .collect();
+                (rows, Bytes::from(inventory.totals().reclaimable))
+            }),
+        }
+    }
+}
+
+/// "Prune unused" as its button names it: how many images, and their bytes.
+#[derive(Debug, Clone, PartialEq)]
+struct PruneOffer {
+    count: usize,
+    size: Bytes,
+}
+
+impl PruneOffer {
+    /// `image` or `images`.
+    fn noun(&self) -> &'static str {
+        if self.count == 1 { "image" } else { "images" }
     }
 }
 
@@ -237,6 +518,8 @@ struct StorageView {
     images: Vec<ImageRow>,
     /// The images' bytes, shared layers counted once.
     images_total: Bytes,
+    /// "Prune unused", when some image is removable.
+    prune: Option<PruneOffer>,
 }
 
 impl StorageView {
@@ -296,6 +579,14 @@ impl StorageView {
             },
             of,
             logs_elsewhere,
+            prune: inventory
+                .images
+                .iter()
+                .any(InventoryImage::removable)
+                .then(|| PruneOffer {
+                    count: inventory.images.iter().filter(|i| i.removable()).count(),
+                    size: Bytes::from(totals.reclaimable),
+                }),
             images,
             images_total: Bytes::from(images_total),
         }
@@ -419,8 +710,17 @@ impl askama::filters::HtmlSafe for StorageBar {}
 /// One row of the image table.
 #[derive(Debug, Clone, PartialEq)]
 struct ImageRow {
-    /// podman's image ID, in full (what a removal would name).
+    /// podman's image ID, in full (what a removal names).
     id: String,
+    /// How a confirmation names it ([`InventoryImage::name`]).
+    name: String,
+    /// The bytes only it uses, which removing it frees.
+    own: Bytes,
+    /// Whether Remove is offered ([`InventoryImage::removable`]).
+    removable: bool,
+    /// Why an image that is neither in use nor kept has no Remove: the services whose
+    /// retention set names it (`kept by notes/web`).
+    held: Option<String>,
     /// Its tags; empty for an untagged image, shown as `<none>`.
     references: Vec<String>,
     state: ImageState,
@@ -464,8 +764,23 @@ impl From<&InventoryImage> for ImageRow {
                 .map_or(reference.as_str(), |(_, d)| d);
             (Short(digest).to_string(), reference.clone())
         });
+        let removable = image.removable();
+        let held = (!removable
+            && matches!(image.state, ImageState::NotKept | ImageState::NotHosters))
+        .then(|| {
+            let keepers: Vec<String> = image
+                .keepers
+                .iter()
+                .map(|keeper| format!("{}/{}", keeper.stack, keeper.service))
+                .collect();
+            format!("kept by {}", List(&keepers))
+        });
         Self {
             id: usage.id.to_string(),
+            name: image.name(),
+            own: Bytes::from(image.own_size()),
+            removable,
+            held,
             references: usage.repo_tags.clone(),
             state: image.state,
             state_text: StateText(image).to_string(),
@@ -708,9 +1023,28 @@ mod tests {
         assert!(html.contains("sha256:aaaa…aaaa"), "{html}");
         // The untagged image without a digest shows its ID.
         assert!(html.contains("id dddd…dddd"), "{html}");
-        // Read-only: nothing to press but "try again" on errors.
-        assert!(!html.contains("<button"), "{html}");
-        assert!(!html.contains("hx-post"), "{html}");
+        // Remove on the unused images only, naming the image in its confirmation, and "prune
+        // unused" with their count and lower-bound total.
+        assert_eq!(
+            html.matches("hx-post=\"/system/storage/remove\"").count(),
+            3,
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"hx-confirm="Remove the image ghcr.io/acme/notes:1.0 (200 MiB)?"#),
+            "{html}"
+        );
+        assert!(
+            html.contains("prune unused · 3 images · ≥ 400 MiB"),
+            "{html}"
+        );
+        // Two `system df` reads can outlast htmx's default timeout: Remove waits for its answer.
+        assert_eq!(
+            html.matches(r#"hx-swap="outerHTML" hx-disable="find button" hx-config="timeout:0" hx-confirm="Remove"#)
+                .count(),
+            3,
+            "{html}"
+        );
         // The section replaces itself, and does not load again.
         assert!(
             html.contains(r#"<section class="card storage-card" id="storage""#),
@@ -816,6 +1150,63 @@ mod tests {
         assert_eq!(
             StateText(&image).to_string(),
             "kept by notes/web (current), notes/worker (deploying) and notes/db (rollback)"
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_image_a_service_keeps_has_no_remove() {
+        let mut inventory = inventory();
+        // Not hoster's (its record is lost), but notes/web still keeps it for a rollback.
+        inventory.images[4].keepers = vec![keeper("web", KeepReason::Rollback)];
+        let html = render(Ok(inventory), &context());
+        let remove = format!(r#"name="image" value="{}""#, "e".repeat(64));
+        assert!(!html.contains(&remove), "{html}");
+        assert!(html.contains("kept by notes/web"), "{html}");
+        assert_eq!(
+            html.matches("hx-post=\"/system/storage/remove\"").count(),
+            2,
+            "{html}"
+        );
+        assert!(
+            html.contains("prune unused · 2 images · ≥ 200 MiB"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn results_say_what_was_removed_failed_and_deferred() {
+        let report = PruneReport {
+            removed: vec![RemovedImage {
+                name: "docker.io/library/busybox:1.37".into(),
+                freed: Some(4 * MIB),
+            }],
+            failed: vec![crate::orchestrator::UnremovedImage {
+                name: "<none> dead".into(),
+                reason: "image <none> dead is in use".into(),
+            }],
+            deferred: true,
+        };
+        let html = StorageSection::new(Err("x".into()), &context(), SystemTime::now())
+            .with_result(StorageResult::from(&report))
+            .render()
+            .unwrap();
+        assert!(html.contains(r#"class="flash flash-warning""#), "{html}");
+        assert!(
+            html.contains(
+                "Removed 1 unused image, freeing 4 MiB. 1 image could not be removed. A \
+                 deployment started, so the rest was not removed; prune again once it finished."
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "removed docker.io/library/busybox:1.37 <span class=\"muted\">· 4 MiB</span>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("not removed &#60;none&#62; dead <span class=\"muted\">· image &#60;none&#62; dead is in use</span>"),
+            "{html}"
         );
     }
 

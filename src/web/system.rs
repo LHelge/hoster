@@ -3,7 +3,7 @@
 //! updates" and "Apply update", the host's facts ([`HostFacts`], read on every render) and the
 //! log store's size, reach and losses ([`LogFacts`], ADR-0067, likewise), and the images and
 //! storage section ([`StorageSection`], ADR-0078), loaded with htmx after the page because
-//! podman's `system df` can take seconds.
+//! podman's `system df` can take seconds, with its Remove and "Prune unused" actions.
 //!
 //! - Checking asks GitHub only when the button is clicked (`POST /system/check`); the release
 //!   notes are shown as escaped preformatted text, never as HTML from the release body.
@@ -36,7 +36,8 @@ use super::stacks::Outcome;
 use super::terminals::{OpenTerminal, Terminals};
 use super::ui::Uptime;
 use crate::installation::Version;
-use crate::orchestrator::Operator;
+use crate::orchestrator::{Operator, OrchestratorError};
+use crate::runtime::ImageId;
 use crate::stats::ResourceUsage;
 use crate::supervisor::ShutdownRequest;
 use crate::update::{
@@ -104,6 +105,14 @@ impl std::fmt::Display for Blocked {
 pub struct UpdateForm {
     #[serde(default)]
     version: String,
+}
+
+/// The form of an image's Remove button.
+#[derive(Deserialize)]
+pub struct ImageForm {
+    /// podman's ID of the image.
+    #[serde(default)]
+    image: String,
 }
 
 /// The restart poll's query: the version that was running when the update was applied.
@@ -223,11 +232,76 @@ impl System {
     /// `GET /system/storage`: the images and storage section, which the page loads after it
     /// has rendered (ADR-0078 §7). A failed read is the section with the error in it.
     pub async fn storage(Extension(system): Extension<System>) -> Response {
-        let Some((images, resources)) = &system.0.storage else {
+        let Some((images, _)) = &system.0.storage else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        Page(system.storage_section(images.as_ref()).await).into_response()
+    }
+
+    /// `GET /system/storage/prune`: the confirmation of "Prune unused", listing every image it
+    /// will remove (ADR-0078 §4).
+    pub async fn prune_confirm(Extension(system): Extension<System>) -> Response {
+        let Some((images, _)) = &system.0.storage else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let inventory = images.inventory().await.map_err(|err| Self::describe(&err));
+        Page(PruneConfirm::new(inventory)).into_response()
+    }
+
+    /// `POST /system/storage/remove`: removes the image the form names, if the orchestrator
+    /// finds it neither in use nor kept (ADR-0078 §3), and answers with the section read anew
+    /// and what came of it; a refusal keeps its status.
+    pub async fn remove_image(
+        Extension(system): Extension<System>,
+        Extension(session): Extension<Session>,
+        Form(form): Form<ImageForm>,
+    ) -> Response {
+        let Some((images, _)) = &system.0.storage else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let id = ImageId::from(form.image.trim());
+        let by = Operator::from(session.login());
+        let (status, result) = match images.remove_image(&id, &by).await {
+            Ok(removed) => (StatusCode::OK, StorageResult::from(&removed)),
+            Err(err) => Self::refused(err),
+        };
+        let section = system.storage_section(images.as_ref()).await;
+        (status, Page(section.with_result(result))).into_response()
+    }
+
+    /// `POST /system/storage/prune`: "Prune unused" (ADR-0078 §4), answered with the section
+    /// read anew and what was removed, what failed and whether a deployment deferred it.
+    pub async fn prune_images(
+        Extension(system): Extension<System>,
+        Extension(session): Extension<Session>,
+    ) -> Response {
+        let Some((images, _)) = &system.0.storage else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let by = Operator::from(session.login());
+        let (status, result) = match images.prune_images(&by).await {
+            Ok(report) => (StatusCode::OK, StorageResult::from(&report)),
+            Err(err) => Self::refused(err),
+        };
+        let section = system.storage_section(images.as_ref()).await;
+        (status, Page(section.with_result(result))).into_response()
+    }
+
+    /// A refused or failed removal: its status and message.
+    fn refused(err: OrchestratorError) -> (StatusCode, StorageResult) {
+        let message = Outcome::sentence(&Self::describe(&err));
+        (
+            Outcome::from(err).status(),
+            StorageResult::refused(&message),
+        )
+    }
+
+    /// The images and storage section from `images`' inventory, the sampler's disk figure,
+    /// the host's facts and the log store's size.
+    async fn storage_section(&self, images: &dyn StorageFacts) -> StorageSection {
+        let resources = self.0.storage.as_ref().map(|(_, resources)| resources);
         let logs = async {
-            match &system.0.logs {
+            match &self.0.logs {
                 Some(logs) => Some(match logs.read().await {
                     LogHealth::Open(figures) => figures.used_bytes,
                     LogHealth::Unavailable(_) => None,
@@ -235,9 +309,12 @@ impl System {
                 None => None,
             }
         };
-        let (inventory, host, logs) = tokio::join!(images.inventory(), system.0.host.read(), logs);
+        let (inventory, host, logs) = tokio::join!(images.inventory(), self.0.host.read(), logs);
         let context = StorageContext {
-            disk: resources.host().latest().and_then(|sample| sample.disk),
+            disk: match resources {
+                Some(resources) => resources.host().latest().and_then(|sample| sample.disk),
+                None => None,
+            },
             storage_root: host
                 .engine
                 .and_then(|engine| engine.storage_root)
@@ -250,7 +327,7 @@ impl System {
             tracing::warn!(error = %message, "reading podman's images and volumes failed");
             message
         });
-        Page(StorageSection::new(inventory, &context, SystemTime::now())).into_response()
+        StorageSection::new(inventory, &context, SystemTime::now())
     }
 
     /// `POST /system/check`: the latest stable release against the running version. This is
@@ -477,7 +554,7 @@ pub use logs::LogHealth;
 pub use logs::{LocalLogs, LogFacts, LogStoreState};
 #[cfg(test)]
 pub use storage::FakeStorage;
-use storage::StorageContext;
+use storage::{PruneConfirm, StorageContext, StorageResult};
 pub use storage::{StorageFacts, StorageSection};
 
 #[cfg(test)]

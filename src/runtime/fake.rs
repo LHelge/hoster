@@ -627,6 +627,57 @@ impl ContainerRuntime for FakeRuntime {
         Ok(())
     }
 
+    /// A pulled image by [`FakeRuntime::image_id`] or one from [`FakeRuntime::add_image`].
+    /// In use, like podman, while the fake's containers or
+    /// [`FakeRuntime::set_image_users`] (for a pulled image), or its container count (for an
+    /// added one) say a container uses it.
+    async fn remove_image_by_id(&self, id: &ImageId) -> Result<(), RuntimeError> {
+        let mut state = self.lock();
+        state.enter(Operation::RemoveImage)?;
+        let in_use = || RuntimeError::InUse {
+            kind: ObjectKind::Image,
+            name: id.to_string(),
+            users: Vec::new(),
+        };
+        if let Some(other) = state.other_images.get(id) {
+            if other.containers.is_some_and(|n| n > 0) {
+                return Err(in_use());
+            }
+            state.other_images.remove(id);
+            return Ok(());
+        }
+        let Some(reference) = state
+            .images
+            .iter()
+            .find(|reference| {
+                reference
+                    .parse::<PinnedImage>()
+                    .is_ok_and(|image| Self::image_id(&image) == *id)
+            })
+            .cloned()
+        else {
+            return Err(RuntimeError::NotFound {
+                kind: ObjectKind::Image,
+                name: id.to_string(),
+            });
+        };
+        let used_here = state
+            .containers
+            .values()
+            .any(|c| c.spec.image.to_string() == reference);
+        let used_elsewhere = state
+            .image_users
+            .iter()
+            .rev()
+            .find(|(pattern, _)| reference.contains(pattern.as_str()))
+            .is_some_and(|(_, count)| *count > 0);
+        if used_here || used_elsewhere {
+            return Err(in_use());
+        }
+        state.images.remove(&reference);
+        Ok(())
+    }
+
     async fn image_volumes(&self, image: &PinnedImage) -> Result<Vec<String>, RuntimeError> {
         let mut state = self.lock();
         state.enter(Operation::ImageVolumes)?;

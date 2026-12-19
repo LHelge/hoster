@@ -2253,6 +2253,16 @@ table.image-table td { font-size: 12px; }
 td.storage-actions, th.storage-actions { text-align: right; }
 .storage-error { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .storage-error > .flash { flex: 1 1 320px; margin: 0; }
+/* Removing images (ADR-0078 §3, §4): "prune unused" in the unused tone, its confirmation and
+   the outcome of a removal above the bar, and each row's remove. */
+button.storage-prune { min-height: 34px; padding: 0 12px; border-color: var(--warn); background: transparent; color: var(--warn); font-size: 12px; }
+button.storage-prune:hover { background: var(--warn-tint); }
+.storage-result, .storage-confirm:not(:empty) { padding-top: 14px; }
+.storage-confirm .confirm-box, .storage-confirm > .flash { margin: 0 0 14px; }
+ul.storage-outcome { display: flex; flex-direction: column; gap: 2px; margin: 6px 0 0; padding: 0; font-size: 12px; list-style: none; overflow-wrap: anywhere; }
+td.storage-actions .inline-form { justify-content: flex-end; margin: 0; }
+td.storage-actions .row-danger { min-height: 30px; padding: 0 8px; font-size: 12px; }
+td.storage-actions > .muted { font: 11px/1.4 var(--mono); }
 
 @media (max-width: 760px) {
   .version-card, .update-check { padding: 16px; }

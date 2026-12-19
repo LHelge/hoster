@@ -287,7 +287,10 @@ impl Class {
             // actions too (ADR-0077 §6), and so is a stop, which closes problems above.
             | EventKind::ServiceStarted
             | EventKind::ServiceRestarted
-            | EventKind::VolumeDeleted => Self::Never,
+            | EventKind::VolumeDeleted
+            // Removing images is the operator's own action too (ADR-0078 §6).
+            | EventKind::ImageRemoved
+            | EventKind::ImagesPruned => Self::Never,
         }
     }
 }

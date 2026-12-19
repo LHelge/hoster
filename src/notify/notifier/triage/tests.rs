@@ -276,6 +276,8 @@ fn the_fixed_sets_are_followed() {
         EventKind::ServiceStarted,
         EventKind::ServiceRestarted,
         EventKind::VolumeDeleted,
+        EventKind::ImageRemoved,
+        EventKind::ImagesPruned,
     ];
     for kind in never {
         let verdict = triage.judge(&event(1, kind, Severity::Warning, "x"), &[], t0());

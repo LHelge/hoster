@@ -130,6 +130,16 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         image: &PinnedImage,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
+    /// Removes the local image `id` with every name that tags it, for removing an unused image
+    /// from the System page (ADR-0078 §3, §4); an image without a digest (a dangling `<none>`
+    /// one) has only its ID. Not forced, operation [`Operation::RemoveImage`]: fails with
+    /// [`RuntimeError::InUse`] while a container (running or not) uses it, and with
+    /// [`RuntimeError::NotFound`] when there is no such image.
+    fn remove_image_by_id(
+        &self,
+        id: &ImageId,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
     /// The mount paths the local image `image` declares as volumes (`VOLUME` in its
     /// Dockerfile), as the image spells them. podman mounts an anonymous volume at each, which
     /// hides config files uploaded there (ADR-0057 §3). Fails with [`RuntimeError::NotFound`]
@@ -491,6 +501,13 @@ pub struct ImageId(String);
 
 impl ImageId {
     const PREFIX: &str = "sha256:";
+
+    /// `sha256:<hex>`, how podman's compat API must be asked for an image by its ID: a bare
+    /// 64-digit ID that names no image is refused as an invalid name (HTTP 500), not reported
+    /// as missing (404).
+    pub fn qualified(&self) -> String {
+        format!("{}{}", Self::PREFIX, self.0)
+    }
 }
 
 /// Drops a leading `sha256:`, so both of podman's spellings compare equal.

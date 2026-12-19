@@ -175,8 +175,9 @@ pub struct StorageTotals {
     /// Every volume's data.
     pub volumes: ByteTotal,
     /// What "Prune unused" frees (ADR-0078 §4): the own bytes of every image not kept and of
-    /// every image hoster did not pull and no container uses. Layers only those images share
-    /// are freed too but not counted, so this is a lower bound.
+    /// every image hoster did not pull and no container uses, unless a retention set names it
+    /// ([`InventoryImage::removable`]). Layers only those images share are freed too but not
+    /// counted, so this is a lower bound.
     pub reclaimable: ByteTotal,
 }
 
@@ -201,6 +202,28 @@ impl InventoryImage {
     pub fn own_size(&self) -> Option<u64> {
         let size = self.usage.size?;
         Some(size.saturating_sub(self.usage.shared_size.unwrap_or(0)))
+    }
+
+    /// Whether the operator may remove it from the System page (ADR-0078 §2, §3): it is not
+    /// kept and not in use, and no service's retention set names one of its digests. The last
+    /// is checked apart from the state: an image hoster did not record pulling (its state is
+    /// "not hoster's") may still be a service's rollback image, and a rollback must not depend
+    /// on the registry.
+    pub fn removable(&self) -> bool {
+        matches!(self.state, ImageState::NotKept | ImageState::NotHosters)
+            && self.keepers.is_empty()
+    }
+
+    /// How it is named to the operator: its first tag, else the digest reference it was
+    /// pulled by, else `<none>` and its ID.
+    pub fn name(&self) -> String {
+        let usage = &self.usage;
+        usage
+            .repo_tags
+            .first()
+            .or_else(|| usage.repo_digests.first())
+            .cloned()
+            .unwrap_or_else(|| format!("<none> {}", usage.id))
     }
 }
 
@@ -322,7 +345,12 @@ impl ImageInventory {
             not_hosters,
             shared,
             volumes: self.volumes.iter().map(|volume| volume.size).collect(),
-            reclaimable: not_kept + not_hosters,
+            reclaimable: self
+                .images
+                .iter()
+                .filter(|image| image.removable())
+                .map(InventoryImage::own_size)
+                .collect(),
         }
     }
 
