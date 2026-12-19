@@ -24,6 +24,9 @@ Three podman-gated tests fail on podman 6.2.1 with crun 1.31 (found during epic 
 - Fix the detection and the sampler if they miss it, and make the tests accept both runtimes.
 - Record the facts in architecture §1 ("Verified against").
 
+## Seen during epic xfj (2026-12-19)
+On the same machine (podman 6.2.1, crun), when many real-podman tests run in one `cargo nextest` command, these have each failed once and passed alone and in the next full run: `e2e_tests::deploys_without_dropping_a_request_under_load` (502s, twice), `orchestrator::tests::dependencies_start_in_order_on_real_podman` (its db's exec check saw the container "stopping or stopped"), `runtime::podman::terminal::tests::a_terminal_echoes_resizes_interrupts_and_exits_on_real_podman` (counted 2 where it expected 1). Not investigated. CI runs only `e2e_tests`, `config_files_reach_the_container` and `a_refused_config_file_leaves_no_container`, which passed every time.
+
 ## Acceptance
 - [ ] The three tests pass on podman 6.2.x with crun and still on 6.1.x with runc (CI)
 - [ ] architecture §1 notes the crun wording and the 409
