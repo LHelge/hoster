@@ -1,6 +1,6 @@
 # Open questions
 
-Status: OQ-38, OQ-40 and OQ-43 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
+Status: OQ-38, OQ-40, OQ-43 and OQ-50 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
 
 Resolved questions were decided by the project owner and recorded as an ADR. Each section keeps
 a pointer to the ADR that resolved it. New open questions are added here with options and a
@@ -53,6 +53,7 @@ Index:
 | [OQ-46](#oq-46-a-known-subnet-for-stack-networks) | ~~A known subnet for stack networks~~ **Resolved → ADR-0071 (one `network_pool`, a /24 per stack)** | — |
 | [OQ-48](#oq-48-a-terminal-into-a-running-container) | ~~A terminal into a running container, and file transfer~~ **Resolved → ADR-0076 (with the amendments below)** | — |
 | [OQ-49](#oq-49-stopping-starting-and-restarting-one-service-deleting-a-single-kept-volume) | ~~Stopping, starting and restarting one service; deleting a single kept volume~~ **Resolved → ADR-0077 (persistent stop with its dependents, deploys keep it stopped, in-place restart, one reminder after 24 h)** | — |
+| [OQ-50](#oq-50-removing-images-from-the-admin-ui) | Removing images from the admin UI: images hoster did not pull, prune now, events | `mt8` |
 
 ---
 
@@ -897,3 +898,55 @@ distinct terminal state.
 never ran its check), ADR-0032 (a second 503), ADR-0055 (new event kinds), ADR-0056 (the stop
 cascade and the two refusals), ADR-0058 (a silent close and a reminder that is not tied to a
 problem) and ADR-0070 (`skipped`).
+
+## OQ-50: Removing images from the admin UI
+
+**Problem.** The System page is to list the images in podman's store with their sizes and
+whether anything uses them (epic `mt8`, from the "Images & storage" section of
+`docs/design/System.dc.html`), with **remove** on an unused image and **prune unused**. Image
+garbage collection (ADR-0041 and its correction) removes only images hoster recorded in the
+`images` table, and only when no service's retention set (current digest, in-flight digest, the
+last 3 successful ones) names the digest. Every image falls in one of four states:
+
+1. **In use**: a container, managed or not, running or not, uses it.
+2. **Kept**: recorded and in some service's retention set (the rollback images).
+3. **Not kept**: recorded and in no retention set; the next daily GC pass removes it.
+4. **Not hoster's**: not recorded: pulled by hand, by another tool, before the `images` table
+   existed, or a dangling `<none>` layer. GC never removes these, so on a long-lived server they
+   are the part of the disk nothing reclaims.
+
+Which of these the UI may remove, and how, is not covered by any ADR. The read-only listing
+does not depend on this question.
+
+**Questions and options.**
+
+- **Q1. Images hoster did not pull (state 4).**
+  - **A.** Never removed from the UI. The table marks them "not hoster's" and the page says
+    `podman image prune` on the host is the way. Keeps ADR-0041's rule that hoster removes only
+    what it pulled.
+  - **B.** **Remove** on a single such image that no container uses, after a confirmation that
+    names it; never part of "prune unused". Not forced, so podman still refuses an image a
+    container uses.
+  - **C.** As B, and "prune unused" also includes them.
+- **Q2. Kept images (state 2).** A. Never removable from the UI: removing one breaks the
+  offline rollback ADR-0041 promises. B. Removable one at a time with a warning that the
+  rollback to it will need the registry.
+- **Q3. "Prune unused".** A. Runs one GC pass now (`collect_garbage`, state 3 only), with its
+  existing deferral while a deployment is active, and shows its report. B. A separate removal
+  of the listed unused images.
+- **Q4. Events.** A. Each removal from the UI, and a "prune now" pass, is an operator event in
+  the event log (ADR-0055; a new kind) with who did it and the bytes reclaimed; the daily GC
+  pass stays a log line. B. No events.
+- **Q5. Sizes.** podman's `system df` (bollard `df`) can take seconds on a large store. A.
+  Loaded lazily with htmx when the section is shown, and cached for 60 s, with the time it was
+  read shown. B. Read by the resource sampler (ADR-0066) on a slow interval. C. Read on every
+  render.
+
+**Recommendation.** Q1 B: such images are almost always leftovers on a server hoster runs, a
+single confirmed and unforced removal is low risk, and keeping them out of the bulk prune keeps
+"prune unused" exactly as safe as the daily GC. Q2 A. Q3 A, so there is one definition of
+"unused" (`Retention`) and one code path that removes recorded images. Q4 A, like the volume
+delete of ADR-0077. Q5 A.
+
+**Amends.** ADR-0041 (removal outside the daily pass; with Q1 B or C, images hoster did not
+pull) and ADR-0055 (new event kinds).
