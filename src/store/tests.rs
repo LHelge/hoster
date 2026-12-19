@@ -2613,21 +2613,9 @@ mod stopped {
         );
         assert_eq!(marks[2].stopped_by, None);
 
-        // Clearing deletes one mark with its event; clearing it again records nothing.
-        let started = event(EventKind::ServiceStarted, Severity::Info, Some("shop"));
-        let cleared = store
-            .clear_stopped_recorded("shop", "api", &started)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(cleared.kind, EventKind::ServiceStarted);
-        assert!(
-            store
-                .clear_stopped_recorded("shop", "api", &started)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // Clearing deletes one mark; clearing it again finds none.
+        assert!(store.clear_stopped("shop", "api").await.unwrap());
+        assert!(!store.clear_stopped("shop", "api").await.unwrap());
         let left: Vec<_> = store
             .stopped_services("shop")
             .await
@@ -2643,7 +2631,6 @@ mod stopped {
                 EventKind::ServiceStopped,
                 EventKind::ServiceStillStopped,
                 EventKind::ServiceStopped,
-                EventKind::ServiceStarted,
             ]
         );
     }
@@ -2822,12 +2809,7 @@ mod stopped {
 
         // Start, then a new stop: due again only 24 hours after the new stop, and the stale
         // mark the notifier still holds is not reminded.
-        let started = event(EventKind::ServiceStarted, Severity::Info, Some("shop"));
-        store
-            .clear_stopped_recorded("shop", "db", &started)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(store.clear_stopped("shop", "db").await.unwrap());
         let t1 = Timestamp::now() - Duration::from_secs(60);
         store
             .mark_stopped_at("shop", &names(&["db"]), None, &stop_event("shop"), t1)
@@ -2870,7 +2852,6 @@ mod stopped {
                 EventKind::ServiceStopped,
                 EventKind::ServiceStopped,
                 EventKind::ServiceStillStopped,
-                EventKind::ServiceStarted,
                 EventKind::ServiceStopped,
             ]
         );

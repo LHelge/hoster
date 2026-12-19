@@ -111,6 +111,7 @@ fn blog() -> StackStatus {
         queued: None,
         last: Some(deployment(7, DeploymentState::Live)),
         flag: None,
+        stopped: 0,
         rejections: Vec::new(),
     }
 }

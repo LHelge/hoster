@@ -62,6 +62,8 @@ struct State {
     execs: Vec<(String, Vec<String>)>,
     /// The names of the containers started, in order.
     starts: Vec<String>,
+    /// The names of the running containers stopped, in order, with the timeout each was given.
+    stops: Vec<(String, Duration)>,
     /// The podman version reported; [`FakeRuntime::DEFAULT_VERSION`] unless set.
     version: Option<String>,
     /// The volumes declared by images whose reference contains the pattern.
@@ -347,6 +349,12 @@ impl FakeRuntime {
     /// The names of the containers started so far, in order, forgetting them.
     pub fn take_starts(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().starts)
+    }
+
+    /// The names of the running containers stopped so far, in order, with the timeout each
+    /// was given, forgetting them.
+    pub fn take_stops(&self) -> Vec<(String, Duration)> {
+        std::mem::take(&mut self.lock().stops)
     }
 
     /// Every container, managed or not.
@@ -657,12 +665,14 @@ impl ContainerRuntime for FakeRuntime {
         Ok(())
     }
 
-    async fn stop(&self, id: &ContainerId, _timeout: Duration) -> Result<(), RuntimeError> {
+    async fn stop(&self, id: &ContainerId, timeout: Duration) -> Result<(), RuntimeError> {
         let mut state = self.lock();
         state.enter(Operation::Stop)?;
         let container = state.container(id)?;
         if container.state.is_running() {
             container.set_state(ContainerState::Exited(Some(0)));
+            let name = container.spec.name.clone();
+            state.stops.push((name, timeout));
         }
         Ok(())
     }

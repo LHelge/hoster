@@ -330,6 +330,7 @@ impl Fixtures {
                 queued: None,
                 last: Some(notes_last),
                 flag: None,
+                stopped: 0,
                 rejections: vec![Self::rejection()],
             },
             StackStatus {
@@ -355,6 +356,7 @@ impl Fixtures {
                     5 * HOUR,
                 )),
                 flag: None,
+                stopped: 0,
                 rejections: Vec::new(),
             },
             StackStatus {
@@ -386,6 +388,7 @@ impl Fixtures {
                     Duration::from_secs(5),
                 )),
                 flag: None,
+                stopped: 0,
                 rejections: Vec::new(),
             },
             StackStatus {
@@ -405,6 +408,7 @@ impl Fixtures {
                 flag: Some(
                     "revision 1: deploy failed: health check of <app> timed out after 60 s".into(),
                 ),
+                stopped: 0,
                 rejections: Vec::new(),
             },
             StackStatus {
@@ -422,6 +426,7 @@ impl Fixtures {
                 queued: None,
                 last: None,
                 flag: None,
+                stopped: 0,
                 rejections: Vec::new(),
             },
         ]

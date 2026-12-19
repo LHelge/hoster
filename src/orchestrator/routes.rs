@@ -14,6 +14,11 @@
 //! - **gaps**, overlaid on it: a stop-first service between stopping its old container and
 //!   serving its new one answers 503 with `Retry-After` (ADR-0048). The overlay ends on the
 //!   commit (the service is live on its new upstream) or on an abort (back to the old one).
+//! - **stopped services**, overlaid on both: a service the operator stopped answers a plain 503
+//!   without `Retry-After` until Start (ADR-0077 §1). Restored from the stopped marks in the
+//!   store at startup, kept across a commit of the stack (a deployment keeps a stopped service
+//!   stopped), and dropped with a service the commit removes or with the stack. A stopped
+//!   service is never shown as in its gap.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -44,7 +49,12 @@ pub(super) struct Routes {
     committed: DesiredState,
     /// Stop-first services in their gap, by stack.
     gaps: BTreeMap<Name, BTreeSet<Name>>,
+    /// Services the operator stopped, by stack (ADR-0077 §1).
+    stopped: Overlay,
 }
+
+/// Services of each stack under an overlay.
+pub(super) type Overlay = BTreeMap<Name, BTreeSet<Name>>;
 
 /// One changed service of a committing deployment: its new upstreams by container port.
 pub(super) type Live = (Name, BTreeMap<u16, Arc<Upstream>>);
@@ -61,6 +71,7 @@ impl Routes {
             retry_after,
             committed: DesiredState::default(),
             gaps: BTreeMap::new(),
+            stopped: BTreeMap::new(),
         }
     }
 
@@ -78,15 +89,20 @@ impl Routes {
             .is_some_and(|desired| desired.stack().services.contains_key(service))
     }
 
-    /// Replaces the whole desired state (startup) and publishes it. Returns the version now
-    /// published.
+    /// Replaces the whole desired state (startup), with the `stopped` services of each stack,
+    /// and publishes it. Returns the version now published.
     ///
     /// A stack whose routes collide with a stack restored before it, or with a reserved host,
     /// is left out with an error, so the table always builds: the other stacks and the admin
     /// host are served whatever the store holds.
-    pub(super) fn restore(&mut self, stacks: impl IntoIterator<Item = DesiredStack>) -> u64 {
+    pub(super) fn restore(
+        &mut self,
+        stacks: impl IntoIterator<Item = DesiredStack>,
+        stopped: Overlay,
+    ) -> u64 {
         self.committed = DesiredState::default();
         self.gaps.clear();
+        self.stopped = stopped;
         for stack in stacks {
             match RouteClaims::check(stack.stack(), self.definitions(), &self.reserved) {
                 Ok(()) => {
@@ -105,7 +121,7 @@ impl Routes {
 
     /// A deployment of `definition` reached `Switching`: every service in `live` serves from
     /// its new upstreams, every service in `removed` is gone, the others keep theirs. Ends the
-    /// stack's gaps and publishes.
+    /// stack's gaps and publishes. A stopped service stays stopped, unless it was removed.
     ///
     /// Returns what the stack served before, for [`revert`](Self::revert) should the pointers
     /// fail to commit.
@@ -130,9 +146,15 @@ impl Routes {
                 .insert(service, ServiceState::Live { upstreams });
         }
         let reason = format!("deployment of stack {name} committed");
-        self.update(&reason, |committed, gaps| {
-            committed.insert(stack);
-            gaps.remove(&name);
+        self.update(&reason, |routes| {
+            routes.committed.insert(stack);
+            routes.gaps.remove(&name);
+            if let Some(stopped) = routes.stopped.get_mut(&name) {
+                stopped.retain(|service| !removed.contains(service));
+                if stopped.is_empty() {
+                    routes.stopped.remove(&name);
+                }
+            }
         });
         before
     }
@@ -140,23 +162,22 @@ impl Routes {
     /// Undoes a [`commit`](Self::commit) whose pointers were not written: `stack` serves what
     /// it served `before` again (nothing, after a first deployment), as its pointers still say.
     pub(super) fn revert(&mut self, stack: &Name, before: Option<DesiredStack>) {
-        self.update(
-            &format!("commit of stack {stack} reverted"),
-            |committed, gaps| {
-                committed.remove(stack);
-                if let Some(before) = before {
-                    committed.insert(before);
-                }
-                gaps.remove(stack);
-            },
-        );
+        self.update(&format!("commit of stack {stack} reverted"), |routes| {
+            routes.committed.remove(stack);
+            if let Some(before) = before {
+                routes.committed.insert(before);
+            }
+            routes.gaps.remove(stack);
+        });
     }
 
     /// Puts `stack`'s `service` in its stop-first gap and publishes.
     pub(super) fn open_gap(&mut self, stack: &Name, service: &Name) {
         let reason = format!("service {service} of stack {stack} in its gap");
-        self.update(&reason, |_, gaps| {
-            gaps.entry(stack.clone())
+        self.update(&reason, |routes| {
+            routes
+                .gaps
+                .entry(stack.clone())
                 .or_default()
                 .insert(service.clone());
         });
@@ -166,34 +187,76 @@ impl Routes {
     /// one.
     pub(super) fn close_gaps(&mut self, stack: &Name) {
         if self.gaps.contains_key(stack) {
-            self.update(&format!("gaps of stack {stack} closed"), |_, gaps| {
-                gaps.remove(stack);
+            self.update(&format!("gaps of stack {stack} closed"), |routes| {
+                routes.gaps.remove(stack);
             });
         }
     }
 
-    /// Drops `stack`'s routes and publishes.
-    pub(super) fn remove(&mut self, stack: &Name) {
-        self.update(&format!("stack {stack} removed"), |committed, gaps| {
-            committed.remove(stack);
-            gaps.remove(stack);
+    /// Puts `services` of `stack` on the stopped overlay (a Stop, ADR-0077 §1) and publishes:
+    /// their routes answer a plain 503.
+    pub(super) fn stop<'a>(&mut self, stack: &Name, services: impl IntoIterator<Item = &'a Name>) {
+        let services: Vec<&Name> = services.into_iter().collect();
+        let names = services
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reason = format!("services {names} of stack {stack} stopped");
+        self.update(&reason, |routes| {
+            routes
+                .stopped
+                .entry(stack.clone())
+                .or_default()
+                .extend(services.into_iter().cloned());
         });
     }
 
-    /// Applies `change` to the committed state and the gaps, then publishes. A change whose
+    /// Takes `stack`'s `service` off the stopped overlay (a Start) and publishes if it was on
+    /// it: its routes serve its current upstreams again.
+    pub(super) fn start(&mut self, stack: &Name, service: &Name) {
+        if !self.is_stopped(stack, service) {
+            return;
+        }
+        let reason = format!("service {service} of stack {stack} started");
+        self.update(&reason, |routes| {
+            if let Some(stopped) = routes.stopped.get_mut(stack) {
+                stopped.remove(service);
+                if stopped.is_empty() {
+                    routes.stopped.remove(stack);
+                }
+            }
+        });
+    }
+
+    /// Whether `stack`'s `service` is on the stopped overlay.
+    pub(super) fn is_stopped(&self, stack: &Name, service: &Name) -> bool {
+        self.stopped
+            .get(stack)
+            .is_some_and(|services| services.contains(service))
+    }
+
+    /// Drops `stack`'s routes and publishes.
+    pub(super) fn remove(&mut self, stack: &Name) {
+        self.update(&format!("stack {stack} removed"), |routes| {
+            routes.committed.remove(stack);
+            routes.gaps.remove(stack);
+            routes.stopped.remove(stack);
+        });
+    }
+
+    /// Applies `change` to the committed state and the overlays, then publishes. A change whose
     /// table does not build is undone, so the state always builds and one bad change never
     /// blocks the publishes of every later one.
-    fn update(
-        &mut self,
-        reason: &str,
-        change: impl FnOnce(&mut DesiredState, &mut BTreeMap<Name, BTreeSet<Name>>),
-    ) {
+    fn update(&mut self, reason: &str, change: impl FnOnce(&mut Self)) {
         let committed = self.committed.clone();
         let gaps = self.gaps.clone();
-        change(&mut self.committed, &mut self.gaps);
+        let stopped = self.stopped.clone();
+        change(self);
         if self.publish(reason).is_none() {
             self.committed = committed;
             self.gaps = gaps;
+            self.stopped = stopped;
         }
     }
 
@@ -213,7 +276,8 @@ impl Routes {
             .collect()
     }
 
-    /// The committed state with the gaps laid over it.
+    /// The committed state with the gaps laid over it, and the stopped services over both: a
+    /// stopped service is never shown as in its gap.
     fn desired(&self) -> DesiredState {
         let mut desired = self.committed.clone();
         for (stack, services) in &self.gaps {
@@ -225,6 +289,15 @@ impl Routes {
                             retry_after: self.retry_after,
                         },
                     );
+                }
+            }
+        }
+        for (stack, services) in &self.stopped {
+            if let Some(stack) = desired.get_mut(stack) {
+                for service in services {
+                    stack
+                        .services
+                        .insert(service.clone(), ServiceState::Stopped);
                 }
             }
         }
@@ -262,13 +335,15 @@ impl Routes {
 impl<R: ContainerRuntime> Orchestrator<R> {
     /// Rebuilds desired state from the store and publishes the `RouteTable` (architecture §4
     /// step 6): for every stack with running services, the definition of the deployment that
-    /// committed them, with each service's current generation on its loopback ports. Returns
-    /// the published version.
+    /// committed them, with each service's current generation on its loopback ports, and the
+    /// services the operator stopped on the stopped overlay (ADR-0077 §1). Returns the
+    /// published version.
     ///
     /// Call once at startup, after [`recover`](Self::recover) and before the proxy starts and
     /// any deployment is submitted: it replaces the in-memory state wholesale.
     pub async fn restore_routes(&self) -> Result<u64> {
         let mut desired = Vec::new();
+        let mut stopped = Overlay::new();
         let mut applied = Vec::new();
         for stack in self.store.stacks().await? {
             // Certificates follow the applied revision, as they do at every apply (ADR-0036),
@@ -284,16 +359,26 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             let Some(definition) = self.committed_definition(&stack.name).await? else {
                 continue;
             };
+            let marked: BTreeSet<Name> = self
+                .store
+                .stopped_services(&stack.name)
+                .await?
+                .into_iter()
+                .filter_map(|mark| mark.service.parse().ok())
+                .collect();
+            if !marked.is_empty() {
+                stopped.insert(definition.name.clone(), marked);
+            }
             desired.push(Self::desired_stack(definition, &pointers));
         }
         let mut state = self.lock();
-        let version = state.routes.restore(desired);
+        let version = state.routes.restore(desired, stopped);
         state.certs.restore(applied.iter().map(Arc::as_ref));
         Ok(version)
     }
 
     /// The definition of `stack`'s latest (active) revision.
-    async fn applied_definition(&self, stack: &str) -> Result<Option<Arc<Stack>>> {
+    pub(super) async fn applied_definition(&self, stack: &str) -> Result<Option<Arc<Stack>>> {
         let revision = self.store.latest_revision(stack).await?;
         Ok(revision.and_then(Self::parse_revision))
     }

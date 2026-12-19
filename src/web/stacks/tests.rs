@@ -98,6 +98,7 @@ pub(crate) fn notes_status() -> StackStatus {
         queued: None,
         last: Some(deployment(3, DeploymentState::Live)),
         flag: Some("revision 1: deploy failed: <pull> denied".into()),
+        stopped: 0,
         rejections: Vec::new(),
     }
 }

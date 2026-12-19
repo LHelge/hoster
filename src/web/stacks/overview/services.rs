@@ -477,6 +477,10 @@ impl ServiceRow {
                 Tone::Neutral.pill("waiting"),
                 "awaiting its first digest".to_owned(),
             ),
+            ServiceState::Stopped { .. } => (
+                Tone::Neutral.pill("stopped"),
+                "stopped by the operator until Start".to_owned(),
+            ),
             ServiceState::NotDeployed => (Tone::Neutral.pill("stopped"), "not deployed".to_owned()),
         }
     }

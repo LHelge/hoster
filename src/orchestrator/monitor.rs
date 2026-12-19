@@ -10,6 +10,10 @@
 //! written to the event log (ADR-0055) with the probe detail; a flapping service writes one
 //! event per real transition, never one per probe. Nothing is restarted here.
 //!
+//! A service the operator stopped (ADR-0077 §1) is not probed and reports no health change: its
+//! generation leaves the watchlist without an event, so an unhealthy or crash-looping state it
+//! was in just ends, and a Start begins again from `Unknown`.
+//!
 //! Stacks with an active deployment or a removal are left alone (their last status is kept):
 //! the deployment owns their containers and runs its own checks. One that a deployment or
 //! removal takes while its probes run has that pass's results dropped.
@@ -339,7 +343,17 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             let Ok(stack_name) = stack.name.parse::<Name>() else {
                 continue;
             };
+            let stopped: BTreeSet<String> = self
+                .store
+                .stopped_services(&stack.name)
+                .await?
+                .into_iter()
+                .map(|mark| mark.service)
+                .collect();
             for pointer in self.store.services(&stack.name).await? {
+                if stopped.contains(&pointer.service) {
+                    continue;
+                }
                 let Some((service_name, service)) = definition
                     .services
                     .iter()
@@ -420,11 +434,30 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             .map(|job| job.key.stack.as_ref())
             .filter(|stack| self.is_busy(stack) || self.is_removing(stack))
             .collect();
+        // A service the operator stopped while the probes ran (ADR-0077 §1) gets no result:
+        // its probe likely failed because its container is being stopped. Its marks are read
+        // again now, after the probes.
+        let mut stopped = BTreeSet::new();
+        for stack in jobs
+            .iter()
+            .map(|job| &job.key.stack)
+            .collect::<BTreeSet<_>>()
+        {
+            for mark in self.store.stopped_services(stack.as_ref()).await? {
+                if let Ok(service) = mark.service.parse::<Name>() {
+                    stopped.insert((stack.clone(), service));
+                }
+            }
+        }
         {
             let mut watchlist = self.watchlist();
             for (job, result) in jobs.iter().zip(results) {
                 if taken.contains(job.key.stack.as_ref()) {
                     held.insert(job.key.stack.to_string());
+                    continue;
+                }
+                if stopped.contains(&(job.key.stack.clone(), job.key.service.clone())) {
+                    watchlist.remove(&job.key);
                     continue;
                 }
                 let Some(watched) = watchlist.get_mut(&job.key) else {

@@ -1,16 +1,17 @@
 ---
 id: xfj.9v
 title: "Orchestrator: stop and start one service (persistent, with its dependents)"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T22:27:20.367096248Z"
-updated: "2026-12-18T23:24:38.213390922Z"
+updated: "2026-12-19T00:16:35.226596711Z"
 tags:
   - orchestrator
   - reconciler
 depends_on:
   - xfj.89
   - xfj.fv
+attempts: 1
 ---
 
 ## Summary
@@ -30,10 +31,10 @@ The operator can stop one service of a stack and start it again. A stop lasts un
 - Open terminals in a stopped container end by themselves with `container stopped` (ADR-0076 §5); nothing to add here beyond a test.
 
 ## Acceptance
-- [ ] Orchestrator tests with the fake runtime: stop marks and stops the service and its transitive dependents, dependents first; the reconciler leaves them exited over several passes and after `recover()` on a new orchestrator over the same store (a restart); routes are the plain 503 and come back on Start; Start starts one service, reports its check and leaves dependents stopped; a failed check after Start is reported, the mark stays cleared and nothing is rolled back; Start with a stopped dependency is refused naming it and changes nothing; stop and start are idempotent; unknown, never-deployed and removing cases return their typed errors; each action is refused while a deployment is active, and a deployment submitted during one waits and then runs; a crash between the mark and the container stop is finished by the next pass (the container ends stopped, not restarted); no restart record or crash-loop count from a stop; the events carry the operator and the dependents
-- [ ] The health monitor writes no `HealthChanged` for a stopped service
-- [ ] `TEST_HOSTER_PODMAN=1`: stop a real container of a two-service stack with `depends_on`, see both exited and still exited after a reconcile pass; Start brings one back and it passes its check
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Orchestrator tests with the fake runtime: stop marks and stops the service and its transitive dependents, dependents first; the reconciler leaves them exited over several passes and after `recover()` on a new orchestrator over the same store (a restart); routes are the plain 503 and come back on Start; Start starts one service, reports its check and leaves dependents stopped; a failed check after Start is reported, the mark stays cleared and nothing is rolled back; Start with a stopped dependency is refused naming it and changes nothing; stop and start are idempotent; unknown, never-deployed and removing cases return their typed errors; each action is refused while a deployment is active, and a deployment submitted during one waits and then runs; a crash between the mark and the container stop is finished by the next pass (the container ends stopped, not restarted); no restart record or crash-loop count from a stop; the events carry the operator and the dependents
+- [x] The health monitor writes no `HealthChanged` for a stopped service
+- [x] `TEST_HOSTER_PODMAN=1`: stop a real container of a two-service stack with `depends_on`, see both exited and still exited after a reconcile pass; Start brings one back and it passes its check
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §1, §2, §3 (Start), §5, §6; ADR-0028; ADR-0056 Decision 3; ADR-0050; ADR-0076 §5

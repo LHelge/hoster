@@ -465,6 +465,13 @@ impl From<String> for Operator {
     }
 }
 
+/// The plain login, without the `@`: what a stopped mark stores (ADR-0077 §1).
+impl AsRef<str> for Operator {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// `@login`, as GitHub writes a handle.
 impl fmt::Display for Operator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -544,7 +551,6 @@ impl<'a> OperatorEvents<'a> {
     /// `service` was stopped until Start, and with it `dependents`, the services that depend
     /// on it and were not stopped yet (ADR-0077 §1, §2). The meta line lists every service the
     /// stop marked, `service` first, in the form [`EventTopic::stopped`] reads back.
-    #[allow(dead_code, reason = "written by the Stop of xfj.9v")]
     pub(super) fn service_stopped(&self, service: &str, dependents: &[String]) -> NewEvent {
         let message = match dependents {
             [] => format!("Stopped {service} of {}", self.stack),
@@ -566,7 +572,6 @@ impl<'a> OperatorEvents<'a> {
 
     /// The stopped `service` was started (ADR-0077 §3); `failed` is why its check did not pass
     /// within `start_period`, `None` when it passed. A failed check is a warning.
-    #[allow(dead_code, reason = "written by the Start of xfj.9v")]
     pub(super) fn service_started(&self, service: &str, failed: Option<&str>) -> NewEvent {
         self.checked(EventKind::ServiceStarted, "Started", service, failed)
     }

@@ -55,6 +55,7 @@
 )]
 
 mod certs;
+mod controls;
 mod engine;
 mod event_log;
 mod exits;
@@ -98,13 +99,19 @@ use crate::stack::{
 use crate::store::{
     Attempt, Deployment, DeploymentEvent, DeploymentId, DeploymentLogPage, DeploymentLogQuery,
     DeploymentSource, DeploymentState, DigestSet, ImageCheck, NewDeployment, NewEvent, Provenance,
-    StackRevision, Store, StoreError, UpdateKind, WebhookRejection,
+    StackRevision, Store, StoreError, Timestamp, UpdateKind, WebhookRejection,
 };
 
 pub use updates::{StackUpdates, UpdateChoice, UpdateOffer};
 
 use certs::CertHosts;
 pub use certs::CertStatus;
+#[allow(
+    unused_imports,
+    reason = "the service controls of the UI (xfj.t2) render it"
+)]
+pub use controls::CheckOutcome;
+pub use controls::{StartOutcome, StopOutcome};
 use engine::{Run, Target};
 use event_log::OperatorEvents;
 #[allow(
@@ -239,6 +246,27 @@ pub enum OrchestratorError {
     StackBusy(String),
     #[error("stack {0} is being removed")]
     Removing(String),
+    /// The service has no current pointer: it was never deployed, so there is nothing to stop
+    /// or start (ADR-0077 §1).
+    #[error("service {service} of stack {stack} has not been deployed")]
+    NotDeployed { stack: String, service: String },
+    /// Start was refused: these dependencies of `service` are stopped, in the order to start
+    /// them (ADR-0077 §2). Nothing changed.
+    #[error(
+        "{} {} stopped; start {} first",
+        .stopped.join(", "),
+        if .stopped.len() == 1 { "is" } else { "are" },
+        if .stopped.len() == 1 { "it" } else { "them" }
+    )]
+    DependencyStopped {
+        service: String,
+        stopped: Vec<String>,
+    },
+    /// The service's current generation has no container to start; a redeploy recreates it.
+    #[error(
+        "the current generation of service {service} has no container; redeploy it to recreate it"
+    )]
+    NoContainer { service: String },
     #[error("deployment {id} cannot be cancelled: it is {state}")]
     NotCancellable {
         id: DeploymentId,
@@ -427,6 +455,9 @@ pub enum UiEvent {
     /// The update checker recorded new results for `stack`'s services (ADR-0061); pages
     /// showing its updates re-read them from the store.
     Updates { stack: String },
+    /// The operator stopped or started `stack`'s `service` (ADR-0077); pages showing its state
+    /// re-read it from [`Orchestrator::status`].
+    Service { stack: String, service: String },
 }
 
 /// How many `ui_events` a slow receiver may fall behind before it lags.
@@ -547,6 +578,20 @@ impl<R: ContainerRuntime> Acting<'_, R> {
             .delete_secret_by(stack, name, Some(self.operator))
             .await
     }
+
+    /// See [`Orchestrator::stop_service`].
+    pub async fn stop_service(&self, stack: &str, service: &str) -> Result<StopOutcome> {
+        self.orchestrator
+            .stop_service_by(stack, service, Some(self.operator))
+            .await
+    }
+
+    /// See [`Orchestrator::start_service`].
+    pub async fn start_service(&self, stack: &str, service: &str) -> Result<StartOutcome> {
+        self.orchestrator
+            .start_service_by(stack, service, Some(self.operator))
+            .await
+    }
 }
 
 /// One stack as [`Orchestrator::status`] reports it.
@@ -570,6 +615,9 @@ pub struct StackStatus {
     /// "revision N: deploy failed: …" when the latest deployment of the active revision failed
     /// (ADR-0049).
     pub flag: Option<String>,
+    /// How many of its services the operator stopped ("N stopped", ADR-0077 §6): a neutral
+    /// state, neither a problem nor a flag.
+    pub stopped: usize,
     /// The latest refused webhook attempts, newest first (ADR-0047).
     pub rejections: Vec<WebhookRejection>,
 }
@@ -608,6 +656,17 @@ pub enum ServiceState {
     Running {
         generation: u32,
         digest: String,
+    },
+    /// Stopped by the operator until Start (ADR-0077 §1): its current generation's container
+    /// is kept, exited (or created and never started, after a deploy while it was stopped). A
+    /// neutral state of its own, not a problem (§6).
+    Stopped {
+        generation: u32,
+        digest: String,
+        /// When it was stopped.
+        since: Timestamp,
+        /// The GitHub login of the operator who stopped it, if the action had one.
+        by: Option<String>,
     },
     /// A CI-built service that has never received a digest (no webhook yet).
     AwaitingFirstDigest,
@@ -672,9 +731,10 @@ struct Slot {
     pending: Option<Run>,
     /// The stack is being removed: the active deployment aborts and nothing new is accepted.
     removing: bool,
-    /// A reconcile pass is working on the stack's containers (ADR-0028). It only takes a slot
-    /// with no active deployment, and a deployment submitted meanwhile waits as the pending one,
-    /// so the two never touch the same containers at once.
+    /// A reconcile pass (ADR-0028), or an operator's Stop or Start of one service (ADR-0077
+    /// §5), is working on the stack's containers. It only takes a slot with no active
+    /// deployment, and a deployment submitted meanwhile waits as the pending one, so the two
+    /// never touch the same containers at once.
     reconciling: bool,
     /// The active deployment asked to be cancelled (ADR-0040); it aborts before `Switching`.
     cancelled: Option<DeploymentId>,
@@ -721,7 +781,8 @@ impl Slot {
     }
 }
 
-/// A stack's slot held by a reconcile pass ([`Orchestrator::reconcile_claim`]). Dropping it
+/// A stack's slot held by a reconcile pass ([`Orchestrator::reconcile_claim`]) or a service
+/// action ([`Orchestrator::action_claim`]). Dropping it
 /// frees the slot and starts the deployment that was submitted meanwhile, if any.
 pub(super) struct ReconcileClaim<'a, R: ContainerRuntime> {
     orchestrator: &'a Arc<Orchestrator<R>>,
@@ -1824,6 +1885,8 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             orchestrator: self,
             stack,
         };
+        // Wake a service action probing in the stack's slot, so it lets go of it now.
+        self.interrupt.notify_waiters();
         self.reconciled(stack).await;
         // Wake a deploy task waiting in a health check or a pull, so it aborts now.
         self.interrupt.notify_waiters();
@@ -2021,6 +2084,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                 continue;
             };
             let pointers = self.store.services(&stack.name).await?;
+            let marks = self.store.stopped_services(&stack.name).await?;
             let pins = self.store.revision_images(revision.id).await?;
             let services = match revision.toml.parse::<Stack>() {
                 Ok(definition) => definition
@@ -2037,17 +2101,25 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                         let waiting_for = pointer
                             .map(|p| self.waiting_for(&stack.name, &p.service, p.generation))
                             .unwrap_or_default();
-                        let state = match pointer {
-                            Some(p) => ServiceState::Running {
+                        let mark = marks.iter().find(|m| m.service == name.as_ref());
+                        let state = match (pointer, mark) {
+                            (Some(p), Some(mark)) => ServiceState::Stopped {
+                                generation: p.generation,
+                                digest: p.digest.clone(),
+                                since: mark.stopped_at,
+                                by: mark.stopped_by.clone(),
+                            },
+                            (Some(p), None) => ServiceState::Running {
                                 generation: p.generation,
                                 digest: p.digest.clone(),
                             },
-                            None if service.image.is_ci_built()
-                                && !pins.contains_key(name.as_ref()) =>
+                            (None, _)
+                                if service.image.is_ci_built()
+                                    && !pins.contains_key(name.as_ref()) =>
                             {
                                 ServiceState::AwaitingFirstDigest
                             }
-                            None => ServiceState::NotDeployed,
+                            (None, _) => ServiceState::NotDeployed,
                         };
                         ServiceStatus {
                             name: name.to_string(),
@@ -2062,6 +2134,10 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     .collect(),
                 Err(_) => Vec::new(),
             };
+            let stopped = services
+                .iter()
+                .filter(|s| matches!(s.state, ServiceState::Stopped { .. }))
+                .count();
             let last = self.store.deployments(&stack.name, 1).await?.pop();
             let flag = last
                 .as_ref()
@@ -2102,6 +2178,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                 queued,
                 last,
                 flag,
+                stopped,
             });
         }
         Ok(out)
@@ -2227,6 +2304,40 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             orchestrator: self,
             stack: stack.to_owned(),
         })
+    }
+
+    /// Takes `stack`'s slot for an operator's service action (Stop, Start, ADR-0077 §5), as a
+    /// reconcile pass does: refused with [`OrchestratorError::StackBusy`] while a deployment of
+    /// the stack is active or queued, and with [`OrchestratorError::Removing`] while it is
+    /// being removed. Waits while a reconcile pass or another service action holds it. A
+    /// deployment submitted while the claim is held waits as the pending one and runs when it
+    /// is dropped.
+    pub(super) async fn action_claim<'a>(
+        self: &'a Arc<Self>,
+        stack: &str,
+    ) -> Result<ReconcileClaim<'a, R>> {
+        loop {
+            let mut notified = pin!(self.finished.notified());
+            notified.as_mut().enable();
+            {
+                let mut state = self.lock();
+                let slot = state.slots.entry(stack.to_owned()).or_default();
+                if slot.removing {
+                    return Err(OrchestratorError::Removing(stack.to_owned()));
+                }
+                if slot.active.is_some() || slot.pending.is_some() {
+                    return Err(OrchestratorError::StackBusy(stack.to_owned()));
+                }
+                if !slot.reconciling {
+                    slot.reconciling = true;
+                    return Ok(ReconcileClaim {
+                        orchestrator: self,
+                        stack: stack.to_owned(),
+                    });
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Waits until no reconcile pass holds `stack`. Called once the stack is marked as being
@@ -2532,6 +2643,8 @@ impl<R: ContainerRuntime> Orchestrator<R> {
     }
 }
 
+#[cfg(test)]
+mod controls_tests;
 #[cfg(test)]
 mod deploy_events_tests;
 #[cfg(test)]
