@@ -16,7 +16,10 @@
 //!
 //! Stacks with an active deployment or a removal are left alone (their last status is kept):
 //! the deployment owns their containers and runs its own checks. One that a deployment or
-//! removal takes while its probes run has that pass's results dropped.
+//! removal takes while its probes run has that pass's results dropped. So is a service under
+//! an operator's Restart (ADR-0077 §4), which is not probed until the Restart ends, and the
+//! result of any probe whose container was (re)started while it ran: it is of a run that is
+//! over.
 //!
 //! **Start period (ADR-0056 Decision 3).** A (re)start (hoster's own, or a new container ID or
 //! `StartedAt` the monitor sees) resets the status to `Unknown`. For min(`start_period`, 5 min)
@@ -277,6 +280,9 @@ struct Job {
     interval: Duration,
     /// Only whether it passes counts: it is crash looping, and the status says so.
     pass_only: bool,
+    /// The (re)start the probe looks at: a result for an earlier run than the one watched when
+    /// it returns is dropped.
+    since: Option<Instant>,
 }
 
 impl Job {
@@ -367,6 +373,11 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     generation: pointer.generation,
                 };
                 seen.insert(key.clone());
+                // An operator's Restart stops and starts the container: its gap is no failed
+                // probe, and the Restart resets the status when it starts it (ADR-0077 §4).
+                if self.is_restarting(&key) {
+                    continue;
+                }
                 let check = self.check_for(service, &pointer.ports);
                 let interval = self.settings.monitor.interval_for(service);
                 let restarts =
@@ -374,7 +385,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                 let found = containers
                     .iter()
                     .find(|c| ServiceGeneration::try_from(*c).as_ref() == Ok(&key));
-                let due = {
+                let (due, since) = {
                     let mut watchlist = self.watchlist();
                     let watched = watchlist
                         .entry(key.clone())
@@ -382,7 +393,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     if let Some(change) = watched.see(found, now) {
                         events.push(UiEvent::health(&key, change));
                     }
-                    if restarts.crash_looping {
+                    let due = if restarts.crash_looping {
                         let detail = format!(
                             "the reconciler restarted it {} times; crash looping",
                             restarts.restarts
@@ -410,7 +421,8 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                         Some(false)
                     } else {
                         None
-                    }
+                    };
+                    (due, watched.since)
                 };
                 if let Some(pass_only) = due {
                     jobs.push(Job {
@@ -419,6 +431,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                         container: found.map(|c| (c.id.clone(), c.state)),
                         interval,
                         pass_only,
+                        since,
                     });
                 }
             }
@@ -433,6 +446,11 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             .iter()
             .map(|job| job.key.stack.as_ref())
             .filter(|stack| self.is_busy(stack) || self.is_removing(stack))
+            .collect();
+        let restarting: BTreeSet<&ServiceGeneration> = jobs
+            .iter()
+            .map(|job| &job.key)
+            .filter(|key| self.is_restarting(key))
             .collect();
         // A service the operator stopped while the probes ran (ADR-0077 §1) gets no result:
         // its probe likely failed because its container is being stopped. Its marks are read
@@ -460,9 +478,18 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     watchlist.remove(&job.key);
                     continue;
                 }
+                // Restarted by the operator while the probe ran (ADR-0077 §4), or (re)started
+                // since by anyone: the result is of a run that is over, likely failed in the
+                // gap.
+                if restarting.contains(&job.key) {
+                    continue;
+                }
                 let Some(watched) = watchlist.get_mut(&job.key) else {
                     continue;
                 };
+                if watched.since != job.since {
+                    continue;
+                }
                 if job.pass_only {
                     wake |= watched.passes(now, result.is_ok());
                     continue;

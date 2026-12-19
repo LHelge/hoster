@@ -1,5 +1,5 @@
-//! The operator's controls of one service (ADR-0077, architecture §5.6): Stop until Start, and
-//! Start.
+//! The operator's controls of one service (ADR-0077, architecture §5.6): Stop until Start,
+//! Start, and Restart in place.
 //!
 //! - **Stop** ([`Orchestrator::stop_service`]) marks the service and every deployed service
 //!   that depends on it, transitively (ADR-0077 §2), stopped in the store with one
@@ -13,8 +13,17 @@
 //!   probes it within its `start_period` while its routes keep the stopped 503, then serves it
 //!   whether the check passed or not, and records one `service_started` event with the
 //!   outcome. A failed check is reported and nothing rolls back (§3).
+//! - **Restart** ([`Orchestrator::restart_service`]) is refused for a stopped service (Start
+//!   is the action for it). Otherwise it puts the service in its gap (503 with `Retry-After`),
+//!   stops its current container with its `stop_timeout` and starts the same container again,
+//!   probes it within its `start_period`, and ends the gap whether the check passed or not
+//!   (§4). It is no crash: no restart record, no crash-loop count; the backoff and the
+//!   monitor status are reset as by any (re)start, and the monitor leaves the service alone
+//!   until the Restart ends. Dependents are not touched. One `service_restarted` event
+//!   carries the outcome.
 //!
-//! Both hold the stack's slot as a reconcile pass does ([`Orchestrator::action_claim`], §5),
+//! Each runs to its end once begun, even when its caller goes away
+//! ([`Orchestrator::to_completion`]). All three hold the stack's slot as a reconcile pass does ([`Orchestrator::action_claim`], §5),
 //! and take dependencies, `stop_timeout` and checks from the last committed deployment's
 //! revision, as the reconciler does. [`Orchestrator::stop_dependents`] and
 //! [`Orchestrator::stopped_dependencies`] answer the UI's questions before it asks for either.
@@ -26,6 +35,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+
+use tracing::Instrument;
 
 use super::event_log::OperatorEvents;
 use super::{Operator, Orchestrator, OrchestratorError, Result, UiEvent};
@@ -43,7 +54,8 @@ pub struct StopOutcome {
     pub stopped: Vec<String>,
 }
 
-/// Whether a started (or restarted) service's health check passed within its `start_period`.
+/// Whether a started (or restarted) service's health check passed within its `start_period`:
+/// what [`Orchestrator::start_service`] and [`Orchestrator::restart_service`] report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
     Passed,
@@ -164,6 +176,25 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         service: &str,
         by: Option<&Operator>,
     ) -> Result<StopOutcome> {
+        let (this, stack, service, by) = (
+            Arc::clone(self),
+            stack.to_owned(),
+            service.to_owned(),
+            by.cloned(),
+        );
+        Self::to_completion(
+            async move { this.stop_service_now(&stack, &service, by.as_ref()).await },
+        )
+        .await
+    }
+
+    /// [`stop_service_by`](Self::stop_service_by), cancelled with the caller's future.
+    async fn stop_service_now(
+        self: &Arc<Self>,
+        stack: &str,
+        service: &str,
+        by: Option<&Operator>,
+    ) -> Result<StopOutcome> {
         self.known_stack(stack).await?;
         let _claim = self.action_claim(stack).await?;
         let subject = self.subject(stack, service).await?;
@@ -249,6 +280,25 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         service: &str,
         by: Option<&Operator>,
     ) -> Result<StartOutcome> {
+        let (this, stack, service, by) = (
+            Arc::clone(self),
+            stack.to_owned(),
+            service.to_owned(),
+            by.cloned(),
+        );
+        Self::to_completion(
+            async move { this.start_service_now(&stack, &service, by.as_ref()).await },
+        )
+        .await
+    }
+
+    /// [`start_service_by`](Self::start_service_by), cancelled with the caller's future.
+    async fn start_service_now(
+        self: &Arc<Self>,
+        stack: &str,
+        service: &str,
+        by: Option<&Operator>,
+    ) -> Result<StartOutcome> {
         self.known_stack(stack).await?;
         let _claim = self.action_claim(stack).await?;
         let subject = self.subject(stack, service).await?;
@@ -266,15 +316,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             .pointer(&subject.service)
             .expect("the subject has a pointer");
         let key = subject.key(&subject.service, pointer.generation);
-        let container = self
-            .runtime
-            .list_managed()
-            .await?
-            .into_iter()
-            .find(|c| ServiceGeneration::try_from(c).as_ref() == Ok(&key))
-            .ok_or_else(|| OrchestratorError::NoContainer {
-                service: service.to_owned(),
-            })?;
+        let container = self.current_container(&key).await?;
 
         // The mark goes first: a crash from here on leaves the service to the reconciler.
         self.store.clear_stopped(stack, service).await?;
@@ -316,6 +358,147 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         Ok(StartOutcome::Started(outcome))
     }
 
+    /// Restarts `stack`'s `service` in place (ADR-0077 §4; see the module docs): the same
+    /// container of the same generation is stopped with the service's `stop_timeout` and
+    /// started again, while its routes answer 503 with `Retry-After`, then health-checked
+    /// within its `start_period`. Returns the check's outcome; one that did not pass is
+    /// reported, not rolled back, and the gap ends all the same.
+    ///
+    /// Refused, with nothing changed, with [`OrchestratorError::ServiceStopped`] for a stopped
+    /// service and with [`OrchestratorError::NoContainer`] when its current generation has no
+    /// container; otherwise as [`stop_service`](Self::stop_service). A container that will not
+    /// stop is a runtime error, after the gap ended; one that will not start again is a check
+    /// that did not pass.
+    #[tracing::instrument(skip(self))]
+    pub async fn restart_service(
+        self: &Arc<Self>,
+        stack: &str,
+        service: &str,
+    ) -> Result<CheckOutcome> {
+        self.restart_service_by(stack, service, None).await
+    }
+
+    /// [`restart_service`](Self::restart_service), recorded as done by `by`.
+    pub(super) async fn restart_service_by(
+        self: &Arc<Self>,
+        stack: &str,
+        service: &str,
+        by: Option<&Operator>,
+    ) -> Result<CheckOutcome> {
+        let (this, stack, service, by) = (
+            Arc::clone(self),
+            stack.to_owned(),
+            service.to_owned(),
+            by.cloned(),
+        );
+        Self::to_completion(async move {
+            this.restart_service_now(&stack, &service, by.as_ref())
+                .await
+        })
+        .await
+    }
+
+    /// [`restart_service_by`](Self::restart_service_by), cancelled with the caller's future.
+    async fn restart_service_now(
+        self: &Arc<Self>,
+        stack: &str,
+        service: &str,
+        by: Option<&Operator>,
+    ) -> Result<CheckOutcome> {
+        self.known_stack(stack).await?;
+        let claim = self.action_claim(stack).await?;
+        let subject = self.subject(stack, service).await?;
+        if subject.marked.contains(&subject.service) {
+            return Err(OrchestratorError::ServiceStopped {
+                service: service.to_owned(),
+            });
+        }
+        let pointer = subject
+            .pointer(&subject.service)
+            .expect("the subject has a pointer");
+        let key = subject.key(&subject.service, pointer.generation);
+        let container = self.current_container(&key).await?;
+        let definition = &subject.definition.services[&key.service];
+
+        // The monitor leaves the service alone from here on, so a probe of the stopped
+        // container is no failure; the routes answer as in a stop-first gap.
+        claim.restarting(&key.service);
+        self.lock()
+            .routes
+            .open_gap(&subject.stack, &subject.service);
+        tracing::info!(stack, service, container = %container.name, "restarting a service in place");
+        if container.state.is_running()
+            && let Err(err) = self
+                .runtime
+                .stop(&container.id, definition.stop_timeout)
+                .await
+        {
+            tracing::warn!(
+                stack, service, container = %container.name, %err,
+                "cannot stop the container to restart it"
+            );
+            self.lock()
+                .routes
+                .close_gap(&subject.stack, &subject.service);
+            return Err(err.into());
+        }
+        self.before_start(&container.id).await;
+        let outcome = match self.runtime.start(&container.id).await {
+            Ok(()) => {
+                self.follow_logs(&container.id);
+                // A (re)start, not a crash: the backoff and the status start again, and nothing
+                // counts toward a crash loop (ADR-0056, ADR-0077 §4).
+                let now = tokio::time::Instant::now();
+                self.reset_backoff(&key, now);
+                self.restarted(&key, now);
+                match self.check_for(definition, &pointer.ports) {
+                    Ok(check) => self.probe_started(&key, &container.id, check).await,
+                    Err(err) => CheckOutcome::Failed(err.to_string()),
+                }
+            }
+            Err(err) => CheckOutcome::Failed(format!("cannot start {}: {err}", container.name)),
+        };
+        // Served again, passed or not: a 503 with `Retry-After` must not last.
+        self.lock()
+            .routes
+            .close_gap(&subject.stack, &subject.service);
+        match &outcome {
+            CheckOutcome::Passed => tracing::info!(stack, service, "restarted; its check passed"),
+            CheckOutcome::Failed(reason) => {
+                tracing::warn!(
+                    stack,
+                    service,
+                    reason,
+                    "restarted, but its check did not pass"
+                );
+            }
+        }
+        self.events
+            .record(OperatorEvents::new(stack, by).service_restarted(service, outcome.failure()))
+            .await;
+        self.emit(UiEvent::Service {
+            stack: stack.to_owned(),
+            service: service.to_owned(),
+        });
+        Ok(outcome)
+    }
+
+    /// Runs an operator's action to its end even when the caller's future is dropped (the
+    /// browser went away, so axum dropped the handler): a Stop, Start or Restart cancelled
+    /// half-way would leave marks without stopped containers, a stopped overlay or a gap's 503
+    /// with `Retry-After` with nothing to end it, or a container stopped for the reconciler to
+    /// count as a crash. A panic in the action is the caller's panic.
+    async fn to_completion<T: Send + 'static>(
+        action: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        match tokio::spawn(action.in_current_span()).await {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            // Only a runtime shutting down cancels the task; nothing waits for the answer then.
+            Err(err) => Err(OrchestratorError::Cancelled(err.to_string())),
+        }
+    }
+
     /// The deployed services that depend on `stack`'s `service`, transitively, and are not
     /// stopped yet, in dependency order: what [`stop_service`](Self::stop_service) would stop
     /// along with it, for the confirmation to name. Errors as `stop_service` does for an
@@ -352,6 +535,18 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             .into_iter()
             .filter_map(|mark| mark.service.parse().ok())
             .collect())
+    }
+
+    /// `key`'s container, or [`OrchestratorError::NoContainer`].
+    async fn current_container(&self, key: &ServiceGeneration) -> Result<ContainerInfo> {
+        self.runtime
+            .list_managed()
+            .await?
+            .into_iter()
+            .find(|c| ServiceGeneration::try_from(c).as_ref() == Ok(key))
+            .ok_or_else(|| OrchestratorError::NoContainer {
+                service: key.service.to_string(),
+            })
     }
 
     /// Refuses a stack that does not exist, before its slot is taken.

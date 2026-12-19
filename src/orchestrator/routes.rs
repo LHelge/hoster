@@ -13,7 +13,9 @@
 //!   `Switching`, dropped when a stack is removed.
 //! - **gaps**, overlaid on it: a stop-first service between stopping its old container and
 //!   serving its new one answers 503 with `Retry-After` (ADR-0048). The overlay ends on the
-//!   commit (the service is live on its new upstream) or on an abort (back to the old one).
+//!   commit (the service is live on its new upstream) or on an abort (back to the old one). A
+//!   Restart (ADR-0077 §4) puts its service in the same gap while it stops and starts the
+//!   container, and ends it after the check, passed or not.
 //! - **stopped services**, overlaid on both: a service the operator stopped answers a plain 503
 //!   without `Retry-After` until Start (ADR-0077 §1). Restored from the stopped marks in the
 //!   store at startup, kept across a commit of the stack (a deployment keeps a stopped service
@@ -180,6 +182,27 @@ impl Routes {
                 .entry(stack.clone())
                 .or_default()
                 .insert(service.clone());
+        });
+    }
+
+    /// Ends `stack`'s `service`'s gap (the end of a Restart, ADR-0077 §4): its routes serve its
+    /// upstreams again. Publishes if it was in its gap.
+    pub(super) fn close_gap(&mut self, stack: &Name, service: &Name) {
+        if !self
+            .gaps
+            .get(stack)
+            .is_some_and(|gaps| gaps.contains(service))
+        {
+            return;
+        }
+        let reason = format!("gap of service {service} of stack {stack} closed");
+        self.update(&reason, |routes| {
+            if let Some(gaps) = routes.gaps.get_mut(stack) {
+                gaps.remove(service);
+                if gaps.is_empty() {
+                    routes.gaps.remove(stack);
+                }
+            }
         });
     }
 

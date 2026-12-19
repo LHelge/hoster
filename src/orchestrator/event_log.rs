@@ -578,7 +578,6 @@ impl<'a> OperatorEvents<'a> {
 
     /// `service` was restarted in place (ADR-0077 §4); `failed` is why its check did not pass
     /// within `start_period`, `None` when it passed. A failed check is a warning.
-    #[allow(dead_code, reason = "written by the Restart of xfj.yr")]
     pub(super) fn service_restarted(&self, service: &str, failed: Option<&str>) -> NewEvent {
         self.checked(EventKind::ServiceRestarted, "Restarted", service, failed)
     }

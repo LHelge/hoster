@@ -12,7 +12,7 @@ use super::*;
 use crate::config::PortRange;
 use crate::routing::Target;
 use crate::runtime::{
-    ContainerInfo, ContainerState, FakeRuntime, TerminalExit, TerminalSize, TerminalSpec,
+    ContainerInfo, ContainerState, FakeRuntime, Operation, TerminalExit, TerminalSize, TerminalSpec,
 };
 use crate::stack::DEFAULT_STOP_TIMEOUT;
 use crate::store::{Event, EventKind, EventQuery, Severity};
@@ -979,6 +979,655 @@ port = 8080
     let checked = std::panic::AssertUnwindSafe(result).catch_unwind().await;
     orchestrator
         .remove(RemoveStack::deleting_volumes("hosterstop", "hosterstop"))
+        .await
+        .unwrap();
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn is_gap_503(target: &Target) -> bool {
+    matches!(
+        target,
+        Target::Unavailable {
+            retry_after: Some(_)
+        }
+    )
+}
+
+/// The stops and starts of the runtime so far, in order.
+fn stops_and_starts(h: &Harness) -> Vec<Operation> {
+    h.runtime
+        .calls()
+        .into_iter()
+        .filter(|op| matches!(op, Operation::Stop | Operation::Start))
+        .collect()
+}
+
+#[tokio::test]
+async fn restart_stops_and_starts_the_same_container_under_the_gap() {
+    let h = shop().await;
+    let before = container_of(&h, "api");
+    let calls = stops_and_starts(&h).len();
+    // Its check is held, so the gap can be looked at between the start and the end.
+    h.prober.hold(8080);
+    let operator = octocat();
+    let restart = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        let operator = operator.clone();
+        async move {
+            orchestrator
+                .by(&operator)
+                .restart_service("notes", "api")
+                .await
+        }
+    });
+    h.prober.probed(8080).await;
+    assert!(is_gap_503(&target(&h.routes, "shop.example.com")));
+    assert!(matches!(
+        target(&h.routes, "www.shop.example.com"),
+        Target::Loopback(_)
+    ));
+    // The container was stopped with its timeout, then started again.
+    assert_eq!(
+        stops_and_starts(&h)[calls..],
+        [Operation::Stop, Operation::Start]
+    );
+    assert_eq!(
+        h.runtime.take_stops(),
+        [("hoster-notes-api-g1".to_owned(), DEFAULT_STOP_TIMEOUT)]
+    );
+    assert_eq!(h.runtime.take_starts(), ["hoster-notes-api-g1"]);
+    h.prober.release(8080);
+    assert_eq!(restart.await.unwrap().unwrap(), CheckOutcome::Passed);
+
+    // The same container of the same generation, started anew, routed again.
+    let after = container_of(&h, "api");
+    assert_eq!(after.id, before.id);
+    assert!(after.state.is_running());
+    assert_ne!(after.started_at, before.started_at);
+    let Target::Loopback(upstream) = target(&h.routes, "shop.example.com") else {
+        panic!("api is not routed");
+    };
+    assert_eq!(upstream.generation, 1);
+    assert_eq!(h.store.services("notes").await.unwrap().len(), 4);
+
+    // Its dependent and its dependency were not touched.
+    assert!(runs(&h, "worker") && runs(&h, "db"));
+    assert!(h.runtime.take_stops().is_empty());
+    assert!(h.runtime.take_starts().is_empty());
+
+    let restarted = events(&h, &[EventKind::ServiceRestarted]).await;
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(
+        restarted[0].message,
+        "Restarted api of notes; its check passed"
+    );
+    assert_eq!(restarted[0].severity, Severity::Info);
+    let meta = restarted[0].meta.as_deref().unwrap();
+    assert!(
+        meta.contains("@octocat") && meta.contains("check passed"),
+        "{meta}"
+    );
+    assert!(restart_events(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_check_after_restart_is_reported_and_ends_the_gap() {
+    let h = shop().await;
+    h.prober.answer(8080, Err("connection refused"));
+    let outcome = h
+        .orchestrator
+        .restart_service("notes", "api")
+        .await
+        .unwrap();
+    let CheckOutcome::Failed(reason) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.contains("connection refused"), "{reason}");
+    // Nothing rolled back: the container runs, routed, with no 503 left behind.
+    assert!(runs(&h, "api") && runs(&h, "worker"));
+    assert!(matches!(
+        target(&h.routes, "shop.example.com"),
+        Target::Loopback(_)
+    ));
+    let restarted = events(&h, &[EventKind::ServiceRestarted]).await;
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].severity, Severity::Warning);
+    assert!(
+        restarted[0]
+            .message
+            .starts_with("Restarted api of notes, but its check did not pass: "),
+        "{}",
+        restarted[0].message
+    );
+    assert!(
+        restarted[0]
+            .meta
+            .as_deref()
+            .unwrap()
+            .contains("check failed")
+    );
+    // Left to the reconciler as any running service.
+    let report = h.orchestrator.reconcile().await.unwrap();
+    assert!(report.adopted.contains(&"hoster-notes-api-g1".to_owned()));
+    assert!(restart_events(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn operator_restarts_are_no_crashes() {
+    let h = shop().await;
+    for _ in 0..5 {
+        let outcome = h
+            .orchestrator
+            .restart_service("notes", "api")
+            .await
+            .unwrap();
+        assert_eq!(outcome, CheckOutcome::Passed);
+    }
+    assert_eq!(h.runtime.take_starts().len(), 5);
+    let (api, _) = service_status(&h.orchestrator, "api").await;
+    assert_eq!(api.restarts, RestartStats::default());
+    assert!(!api.is_crash_looping());
+    let report = h.orchestrator.reconcile().await.unwrap();
+    assert!(report.started.is_empty(), "{report:?}");
+    assert!(restart_events(&h).await.is_empty());
+    assert_eq!(events(&h, &[EventKind::ServiceRestarted]).await.len(), 5);
+}
+
+#[tokio::test]
+async fn restart_starts_a_crash_looping_service_now_and_resets_its_backoff() {
+    let h = shop().await;
+    let web = container_of(&h, "web");
+    // web keeps crashing and is restarted into a crash loop, then sits exited in backoff.
+    let start = Instant::now();
+    for n in 0..5 {
+        h.runtime
+            .set_state(&web.id, ContainerState::Exited(Some(1)));
+        h.orchestrator
+            .reconcile_at(start + Duration::from_secs(60 * n))
+            .await
+            .unwrap();
+    }
+    h.runtime
+        .set_state(&web.id, ContainerState::Exited(Some(1)));
+    let later = start + Duration::from_secs(60 * 4 + 1);
+    let report = h.orchestrator.reconcile_at(later).await.unwrap();
+    assert_eq!(report.backing_off, ["hoster-notes-web-g1"]);
+    let restarted = restart_events(&h).await.len();
+    h.runtime.take_starts();
+    h.runtime.take_stops();
+
+    let outcome = h
+        .orchestrator
+        .restart_service("notes", "web")
+        .await
+        .unwrap();
+    assert_eq!(outcome, CheckOutcome::Passed);
+    // Started now; there was nothing to stop.
+    assert_eq!(h.runtime.take_starts(), ["hoster-notes-web-g1"]);
+    assert!(h.runtime.take_stops().is_empty());
+    assert!(runs(&h, "web"));
+    // Not counted: the history is as the reconciler left it.
+    let (status, _) = service_status(&h.orchestrator, "web").await;
+    assert_eq!(status.restarts.restarts, 5);
+    assert_eq!(restart_events(&h).await.len(), restarted);
+
+    // The backoff is reset: a crash right after is restarted at once, not held back.
+    h.runtime
+        .set_state(&web.id, ContainerState::Exited(Some(1)));
+    let report = h
+        .orchestrator
+        .reconcile_at(later + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(report.started, ["hoster-notes-web-g1"]);
+    assert!(report.backing_off.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn restart_resets_the_monitor_status() {
+    let h = shop().await;
+    let start = Instant::now();
+    h.orchestrator.monitor_at(start).await.unwrap();
+    h.prober.answer(8080, Err("HTTP 500"));
+    let mut at = start;
+    for _ in 0..10 {
+        at += Duration::from_secs(30);
+        h.orchestrator.monitor_at(at).await.unwrap();
+    }
+    let (api, _) = service_status(&h.orchestrator, "api").await;
+    assert_eq!(api.health.status, HealthStatus::Unhealthy);
+
+    h.prober.answer(8080, Ok("HTTP 200"));
+    let outcome = h
+        .orchestrator
+        .restart_service("notes", "api")
+        .await
+        .unwrap();
+    assert_eq!(outcome, CheckOutcome::Passed);
+    let (api, _) = service_status(&h.orchestrator, "api").await;
+    assert_eq!(api.health.status, HealthStatus::Unknown);
+}
+
+#[tokio::test]
+async fn restart_is_refused_for_stopped_unknown_and_containerless_services_and_a_busy_stack() {
+    let h = harness().await;
+    let with_ci = format!("{SHOP}\n[services.ci]\nimage = \"ghcr.io/acme/notes-ci\"\n");
+    let applied = h.apply(&with_ci).await;
+    h.finish(applied.deployment.as_ref().unwrap()).await;
+    h.runtime.take_starts();
+    let o = &h.orchestrator;
+
+    o.stop_service("notes", "worker").await.unwrap();
+    let err = o.restart_service("notes", "worker").await.unwrap_err();
+    assert!(
+        matches!(&err, OrchestratorError::ServiceStopped { service } if service == "worker"),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "service worker is stopped; start it instead"
+    );
+    assert!(matches!(
+        o.restart_service("ghost", "api").await,
+        Err(OrchestratorError::UnknownStack(_))
+    ));
+    assert!(matches!(
+        o.restart_service("notes", "nope").await,
+        Err(OrchestratorError::UnknownService(service)) if service == "nope"
+    ));
+    assert!(matches!(
+        o.restart_service("notes", "ci").await,
+        Err(OrchestratorError::NotDeployed { .. })
+    ));
+    // While a deployment of the stack is active.
+    let hold = h.runtime.hold_pulls("acme/web");
+    let changed = with_ci.replace(
+        "image = \"docker.io/acme/web:1\"",
+        "image = \"docker.io/acme/web:1\"\nenv = { A = \"1\" }",
+    );
+    let applied = h.apply(&changed).await;
+    hold.reached().await;
+    assert!(matches!(
+        o.restart_service("notes", "db").await,
+        Err(OrchestratorError::StackBusy(stack)) if stack == "notes"
+    ));
+    hold.release();
+    let deployed = h.finish(applied.deployment.as_ref().unwrap()).await;
+    assert_eq!(deployed.state, S::Live, "{deployed:?}");
+
+    // A current generation without its container.
+    let api = h.container("hoster-notes-api-g1");
+    h.runtime.stop(&api.id, Duration::ZERO).await.unwrap();
+    h.runtime.remove(&api.id).await.unwrap();
+    assert!(matches!(
+        o.restart_service("notes", "api").await,
+        Err(OrchestratorError::NoContainer { service }) if service == "api"
+    ));
+
+    assert!(h.runtime.take_starts().iter().all(|s| !s.contains("-db-")));
+    assert!(events(&h, &[EventKind::ServiceRestarted]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_deployment_submitted_during_a_restart_waits_for_it_then_runs() {
+    let h = shop().await;
+    h.prober.hold(8080);
+    let restart = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move { orchestrator.restart_service("notes", "api").await }
+    });
+    h.prober.probed(8080).await;
+    let applied = h.apply(&changed_web()).await;
+    let queued = applied.deployment.clone().unwrap();
+    assert_eq!(queued.state, S::Queued);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (waiting, _) = h
+        .orchestrator
+        .deployment("notes", queued.deployment)
+        .await
+        .unwrap();
+    assert_eq!(waiting.state, S::Queued);
+    assert!(matches!(
+        h.orchestrator.restart_service("notes", "web").await,
+        Err(OrchestratorError::StackBusy(_))
+    ));
+
+    h.prober.release(8080);
+    assert_eq!(restart.await.unwrap().unwrap(), CheckOutcome::Passed);
+    let deployed = h.finish(&queued).await;
+    assert_eq!(deployed.state, S::Live, "{deployed:?}");
+    assert!(runs(&h, "api"));
+}
+
+/// SHOP with api's check out of its grace at once and healthy after one pass, deployed and
+/// seen healthy by a first monitor pass at the returned instant.
+async fn quick_and_healthy() -> (Harness, Instant) {
+    let h = harness().await;
+    let quick = SHOP.replace(
+        "start_period = \"300ms\"",
+        "start_period = \"300ms\"\nhealthy_after = 1",
+    );
+    let applied = h.apply(&quick).await;
+    h.finish(applied.deployment.as_ref().unwrap()).await;
+    let start = Instant::now();
+    h.orchestrator.monitor_at(start).await.unwrap();
+    let (api, _) = service_status(&h.orchestrator, "api").await;
+    assert_eq!(api.health.status, HealthStatus::Healthy);
+    (h, start)
+}
+
+/// A monitor pass that runs while a Restart is under way does not probe the service: a
+/// container in its gap is no failed check.
+#[tokio::test]
+async fn a_monitor_pass_during_a_restart_leaves_the_service_alone() {
+    let (h, start) = quick_and_healthy().await;
+    let changed = events(&h, &[EventKind::HealthChanged]).await.len();
+    h.prober.hold(8080);
+    h.prober.answer(8080, Err("connection refused"));
+    let restart = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move { orchestrator.restart_service("notes", "api").await }
+    });
+    h.prober.probed(8080).await;
+
+    // Far past the check's grace: a failure the pass recorded would be a health change.
+    let pass = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move {
+            orchestrator
+                .monitor_at(start + Duration::from_secs(30))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.prober.release(8080);
+    let changes = pass.await.unwrap().unwrap();
+    assert!(
+        !changes.iter().any(
+            |c| matches!(c, UiEvent::Health { service, to, .. } if service == "api" && *to == HealthStatus::Unhealthy)
+        ),
+        "{changes:?}"
+    );
+    assert!(matches!(
+        restart.await.unwrap().unwrap(),
+        CheckOutcome::Failed(_)
+    ));
+    assert_eq!(events(&h, &[EventKind::HealthChanged]).await.len(), changed);
+    let (api, _) = service_status(&h.orchestrator, "api").await;
+    assert_eq!(api.health.status, HealthStatus::Unknown);
+}
+
+/// A monitor pass whose probe was in flight when a Restart began records nothing for the
+/// service, even when the probe failed in the gap.
+#[tokio::test]
+async fn a_monitor_pass_in_flight_during_a_restart_writes_no_health_change() {
+    let (h, start) = quick_and_healthy().await;
+    let changed = events(&h, &[EventKind::HealthChanged]).await.len();
+    h.prober.hold(8080);
+    h.prober.answer(8080, Err("connection refused"));
+    let pass = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move {
+            orchestrator
+                .monitor_at(start + Duration::from_secs(30))
+                .await
+        }
+    });
+    h.prober.probed(8080).await;
+    let restart = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move { orchestrator.restart_service("notes", "api").await }
+    });
+    // The Restart's own probe is held too.
+    h.prober.probed_times(8080, 2).await;
+    h.prober.release(8080);
+    let changes = pass.await.unwrap().unwrap();
+    assert!(
+        !changes
+            .iter()
+            .any(|c| matches!(c, UiEvent::Health { service, .. } if service == "api")),
+        "{changes:?}"
+    );
+    assert!(matches!(
+        restart.await.unwrap().unwrap(),
+        CheckOutcome::Failed(_)
+    ));
+    assert_eq!(events(&h, &[EventKind::HealthChanged]).await.len(), changed);
+    let (api, _) = service_status(&h.orchestrator, "api").await;
+    assert_eq!(api.health.status, HealthStatus::Unknown);
+}
+
+#[tokio::test]
+async fn an_open_terminal_ends_with_container_stopped_on_restart() {
+    let h = shop().await;
+    let api = container_of(&h, "api");
+    let session = h
+        .runtime
+        .open_terminal(
+            &api.id,
+            &TerminalSpec {
+                argv: vec!["sh".into()],
+                user: None,
+                size: TerminalSize { cols: 80, rows: 24 },
+            },
+        )
+        .await
+        .unwrap();
+    h.orchestrator
+        .restart_service("notes", "api")
+        .await
+        .unwrap();
+    assert_eq!(
+        session.handle.exit().await.unwrap(),
+        TerminalExit::ContainerStopped
+    );
+}
+
+/// Waits until `done` holds, polling.
+async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} within 10 s"));
+}
+
+/// The caller of a Stop goes away right after it began: the Stop finishes all the same.
+#[tokio::test]
+async fn a_stop_whose_caller_goes_away_finishes() {
+    let h = shop().await;
+    let stop = h.orchestrator.stop_service("notes", "api");
+    // Polled once, then dropped, as axum drops a handler whose client disconnected.
+    assert!(
+        tokio::time::timeout(Duration::ZERO, stop).await.is_err(),
+        "the Stop was not under way when dropped"
+    );
+    eventually("api and worker stopped", async || {
+        !runs(&h, "api") && !runs(&h, "worker")
+    })
+    .await;
+    assert_eq!(marked(&h).await, ["api", "worker"]);
+    assert!(is_stopped_503(&target(&h.routes, "shop.example.com")));
+}
+
+/// The caller of a Start goes away during its probe: the Start finishes and serves the
+/// service, rather than leaving the stopped 503 up.
+#[tokio::test]
+async fn a_start_whose_caller_goes_away_finishes() {
+    let h = shop().await;
+    h.orchestrator.stop_service("notes", "api").await.unwrap();
+    h.prober.hold(8080);
+    let start = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move { orchestrator.start_service("notes", "api").await }
+    });
+    h.prober.probed(8080).await;
+    start.abort();
+    assert!(start.await.unwrap_err().is_cancelled());
+    h.prober.release(8080);
+    eventually("the Start recorded", async || {
+        !events(&h, &[EventKind::ServiceStarted]).await.is_empty()
+    })
+    .await;
+    assert!(matches!(
+        target(&h.routes, "shop.example.com"),
+        Target::Loopback(_)
+    ));
+    assert!(runs(&h, "api"));
+    assert_eq!(marked(&h).await, ["worker"]);
+}
+
+/// The caller of a Restart goes away in the gap: the Restart finishes and ends the gap, so
+/// the 503 with `Retry-After` does not last.
+#[tokio::test]
+async fn a_restart_whose_caller_goes_away_finishes_and_ends_the_gap() {
+    let h = shop().await;
+    h.prober.hold(8080);
+    let restart = tokio::spawn({
+        let orchestrator = Arc::clone(&h.orchestrator);
+        async move { orchestrator.restart_service("notes", "api").await }
+    });
+    h.prober.probed(8080).await;
+    assert!(is_gap_503(&target(&h.routes, "shop.example.com")));
+    restart.abort();
+    assert!(restart.await.unwrap_err().is_cancelled());
+    h.prober.release(8080);
+    eventually("the Restart recorded", async || {
+        !events(&h, &[EventKind::ServiceRestarted]).await.is_empty()
+    })
+    .await;
+    assert!(matches!(
+        target(&h.routes, "shop.example.com"),
+        Target::Loopback(_)
+    ));
+    assert!(runs(&h, "api"));
+    // The slot is free again: another action runs.
+    assert_eq!(
+        h.orchestrator
+            .restart_service("notes", "api")
+            .await
+            .unwrap(),
+        CheckOutcome::Passed
+    );
+}
+
+/// Restart against a real rootless podman: the same container runs again, started anew, and
+/// its route answers 503 with `Retry-After` in the gap. Run with `TEST_HOSTER_PODMAN=1 cargo
+/// test`.
+#[tokio::test]
+async fn restart_on_real_podman() {
+    use futures_util::FutureExt;
+
+    use crate::registry::Anonymous;
+    use crate::runtime::{ContainerRuntime, PodmanRuntime, PodmanSocket};
+
+    if !std::env::var("TEST_HOSTER_PODMAN").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set TEST_HOSTER_PODMAN=1 to restart on rootless podman");
+        return;
+    }
+    // busybox's httpd as PID 1 ignores SIGTERM, so the stop takes its `stop_timeout`: a gap
+    // long enough to look at.
+    const STACK: &str = r#"
+version = 1
+name = "hosterrestart"
+
+[services.api]
+image = "docker.io/library/busybox:1.37"
+command = ["httpd", "-f", "-p", "8080"]
+stop_timeout = "2s"
+
+[services.api.health]
+tcp = { port = 8080 }
+
+[[services.api.routes]]
+host = "restart.hoster.test"
+port = 8080
+"#;
+    const NAME: &str = "hoster-hosterrestart-api-g1";
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Store::open(&dir.path().join("state")).await.unwrap();
+    let socket = std::env::var_os("HOSTER_PODMAN_SOCKET").map(std::path::PathBuf::from);
+    let runtime = Arc::new(
+        PodmanRuntime::connect(&PodmanSocket::from_env(socket.as_deref()))
+            .await
+            .expect("connect to rootless podman"),
+    );
+    let routes = Arc::<ArcSwap<RouteTable>>::default();
+    let orchestrator = Orchestrator::new(
+        store.clone(),
+        Arc::clone(&runtime),
+        Arc::new(crate::registry::RegistryClient::new(Arc::new(Anonymous)).unwrap()),
+        PortAllocator::new(store.clone(), PortRange::try_from(28060..=28075).unwrap()),
+        SecretStore::new(store.clone(), &crate::secrets::SecretKey::generate()),
+        Settings::default(),
+        Arc::clone(&routes),
+    );
+    let inspect = || {
+        let runtime = Arc::clone(&runtime);
+        async move {
+            let container = runtime
+                .list_managed()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.name == NAME)
+                .unwrap_or_else(|| panic!("no container {NAME}"));
+            runtime.inspect(&container.id).await.unwrap()
+        }
+    };
+
+    let applied = orchestrator.apply(STACK).await.unwrap();
+    let deployed = orchestrator
+        .wait(applied.deployment.unwrap().deployment)
+        .await
+        .unwrap();
+    let result = async {
+        assert_eq!(deployed.state, S::Live, "{deployed:?}");
+        let before = inspect().await;
+        assert!(before.state.is_running());
+        assert!(matches!(
+            target(&routes, "restart.hoster.test"),
+            Target::Loopback(_)
+        ));
+
+        let restart = tokio::spawn({
+            let orchestrator = Arc::clone(&orchestrator);
+            async move { orchestrator.restart_service("hosterrestart", "api").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !is_gap_503(&target(&routes, "restart.hoster.test")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the route answers 503 with Retry-After in the gap");
+        assert_eq!(restart.await.unwrap().unwrap(), CheckOutcome::Passed);
+
+        let after = inspect().await;
+        assert_eq!(after.id, before.id);
+        assert!(after.state.is_running());
+        assert!(
+            after.started_at > before.started_at,
+            "{:?} after {:?}",
+            after.started_at,
+            before.started_at
+        );
+        assert!(matches!(
+            target(&routes, "restart.hoster.test"),
+            Target::Loopback(_)
+        ));
+    };
+    // Clean up whatever the checks say, then report them.
+    let checked = std::panic::AssertUnwindSafe(result).catch_unwind().await;
+    orchestrator
+        .remove(RemoveStack::deleting_volumes(
+            "hosterrestart",
+            "hosterrestart",
+        ))
         .await
         .unwrap();
     if let Err(panic) = checked {

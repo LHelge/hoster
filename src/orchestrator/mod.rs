@@ -89,7 +89,7 @@ use crate::registry::{RegistryClient, RegistryError, TrackedService};
 use crate::routing::{CollisionError, Reserved, RouteClaims, RouteTable};
 use crate::runtime::{
     ContainerId, ContainerRuntime, NetworkSpec, ObjectKind, PodmanVersion, RuntimeError,
-    VolumeMount, label,
+    ServiceGeneration, VolumeMount, label,
 };
 use crate::secrets::{SecretError, SecretStore, SecretValue};
 use crate::stack::{
@@ -266,6 +266,13 @@ pub enum OrchestratorError {
     /// (ADR-0077 §2): refused at apply, its preview and a rollback, and in `Validating`.
     #[error(transparent)]
     StoppedDependency(StoppedDependency),
+    /// An operator's action did not finish: hoster is shutting down (its task was cancelled).
+    #[error("the action was cancelled: {0}")]
+    Cancelled(String),
+    /// Restart was refused: the service is stopped, and Start is the action for it (ADR-0077
+    /// §4). Nothing changed.
+    #[error("service {service} is stopped; start it instead")]
+    ServiceStopped { service: String },
     /// The service's current generation has no container to start; a redeploy recreates it.
     #[error(
         "the current generation of service {service} has no container; redeploy it to recreate it"
@@ -600,6 +607,13 @@ impl<R: ContainerRuntime> Acting<'_, R> {
             .start_service_by(stack, service, Some(self.operator))
             .await
     }
+
+    /// See [`Orchestrator::restart_service`].
+    pub async fn restart_service(&self, stack: &str, service: &str) -> Result<CheckOutcome> {
+        self.orchestrator
+            .restart_service_by(stack, service, Some(self.operator))
+            .await
+    }
 }
 
 /// One stack as [`Orchestrator::status`] reports it.
@@ -739,11 +753,15 @@ struct Slot {
     pending: Option<Run>,
     /// The stack is being removed: the active deployment aborts and nothing new is accepted.
     removing: bool,
-    /// A reconcile pass (ADR-0028), or an operator's Stop or Start of one service (ADR-0077
-    /// §5), is working on the stack's containers. It only takes a slot with no active
+    /// A reconcile pass (ADR-0028), or an operator's Stop, Start or Restart of one service
+    /// (ADR-0077 §5), is working on the stack's containers. It only takes a slot with no active
     /// deployment, and a deployment submitted meanwhile waits as the pending one, so the two
     /// never touch the same containers at once.
     reconciling: bool,
+    /// The service an operator's Restart holds the slot for (ADR-0077 §4): the health monitor
+    /// leaves it alone until the Restart ends, so the container's gap is no failed probe.
+    /// Cleared with the claim.
+    restarting: Option<Name>,
     /// The active deployment asked to be cancelled (ADR-0040); it aborts before `Switching`.
     cancelled: Option<DeploymentId>,
 }
@@ -797,12 +815,23 @@ pub(super) struct ReconcileClaim<'a, R: ContainerRuntime> {
     stack: String,
 }
 
+impl<R: ContainerRuntime> ReconcileClaim<'_, R> {
+    /// Notes that the claim is held for a Restart of `service` (ADR-0077 §4), until it is
+    /// dropped: the health monitor leaves the service alone meanwhile.
+    fn restarting(&self, service: &Name) {
+        if let Some(slot) = self.orchestrator.lock().slots.get_mut(&self.stack) {
+            slot.restarting = Some(service.clone());
+        }
+    }
+}
+
 impl<R: ContainerRuntime> Drop for ReconcileClaim<'_, R> {
     fn drop(&mut self) {
         let next = {
             let mut state = self.orchestrator.lock();
             state.slots.get_mut(&self.stack).and_then(|slot| {
                 slot.reconciling = false;
+                slot.restarting = None;
                 slot.promote_pending()
             })
         };
@@ -2348,7 +2377,15 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         })
     }
 
-    /// Takes `stack`'s slot for an operator's service action (Stop, Start, ADR-0077 §5), as a
+    /// Whether an operator's Restart of `key`'s service is under way (ADR-0077 §4).
+    fn is_restarting(&self, key: &ServiceGeneration) -> bool {
+        self.lock()
+            .slots
+            .get(key.stack.as_ref())
+            .is_some_and(|s| s.restarting.as_ref() == Some(&key.service))
+    }
+
+    /// Takes `stack`'s slot for an operator's service action (Stop, Start, Restart, ADR-0077 §5), as a
     /// reconcile pass does: refused with [`OrchestratorError::StackBusy`] while a deployment of
     /// the stack is active or queued, and with [`OrchestratorError::Removing`] while it is
     /// being removed. Waits while a reconcile pass or another service action holds it. A

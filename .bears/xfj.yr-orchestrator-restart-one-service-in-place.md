@@ -1,16 +1,17 @@
 ---
 id: xfj.yr
 title: "Orchestrator: restart one service in place"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:07:06.638714516Z"
-updated: "2026-12-18T23:24:38.267769145Z"
+updated: "2026-12-19T01:29:34.548054620Z"
 tags:
   - orchestrator
   - reconciler
 depends_on:
   - xfj.9v
   - xfj.3q
+attempts: 1
 ---
 
 ## Summary
@@ -25,9 +26,9 @@ Restart stops and starts the same container of the same generation: a short gap,
 - One `service_restarted` operator event with the outcome. Open terminals in the container end with `container stopped` by themselves.
 
 ## Acceptance
-- [ ] Orchestrator tests with the fake runtime: the container id and generation are the same before and after; the stop and start happen in that order with the gap overlay on in between and off after; the outcome reports a pass and a failed check; no restart record and no crash-loop entry from operator restarts, also five in a row; the backoff of a crash-looping service is reset; dependents keep running and are not restarted; a stopped service, an unknown service and a busy stack are refused with their errors; a deployment submitted during a restart waits for it and then runs; the event carries the operator and the outcome
-- [ ] `TEST_HOSTER_PODMAN=1`: restart a real container, same id, new start time, check passes; its route answers 503 with `Retry-After` during the gap
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Orchestrator tests with the fake runtime: the container id and generation are the same before and after; the stop and start happen in that order with the gap overlay on in between and off after; the outcome reports a pass and a failed check; no restart record and no crash-loop entry from operator restarts, also five in a row; the backoff of a crash-looping service is reset; dependents keep running and are not restarted; a stopped service, an unknown service and a busy stack are refused with their errors; a deployment submitted during a restart waits for it and then runs; the event carries the operator and the outcome
+- [x] `TEST_HOSTER_PODMAN=1`: restart a real container, same id, new start time, check passes; its route answers 503 with `Retry-After` during the gap
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §4, §5; ADR-0028; ADR-0048 (the gap); ADR-0056 Decision 3; ADR-0038

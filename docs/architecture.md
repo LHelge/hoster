@@ -991,10 +991,16 @@ place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhoo
   service action of the same stack, that holds the slot. A deployment submitted meanwhile waits as
   the pending one (§5.2) and runs when the action ends. The volume delete of §8 holds the slot the
   same way.
+- **To completion.** Once begun, each action runs in a task of its own
+  (`Orchestrator::to_completion`) and its caller awaits it: a caller that goes away (the browser
+  closed, so axum drops the handler) does not cancel it half-way, which would leave marks without
+  stopped containers, a stopped overlay or a gap's 503 with `Retry-After` with nothing to end
+  them, or a container stopped for the reconciler to count as a crash.
 - **Which services.** Only a service with a current pointer (it has been deployed) can be
   stopped, started or restarted; an unknown stack or service and a never-deployed one get their
   own errors (`UnknownStack`, `UnknownService`, `NotDeployed`). The code is
-  `src/orchestrator/controls.rs`: `stop_service` and `start_service` (also on `Acting`), with
+  `src/orchestrator/controls.rs`: `stop_service`, `start_service` and `restart_service` (also
+  on `Acting`), with
   `stop_dependents` (what a Stop would take along, for the confirmation) and
   `stopped_dependencies` (what holds a Start back) for the UI to ask first. Dependencies, `stop_timeout` and checks come from the last committed deployment's
   revision, as for the reconciler (§5.1).
@@ -1047,9 +1053,14 @@ place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhoo
    may then answer 502 (ADR-0077 §4, a default).
 6. Write no restart record and count nothing toward the crash-loop budget. Reset the service's
    backoff and its monitor status to `Unknown`, as a (re)start resets them (ADR-0056). A crash
-   loop that was open ends by the reconciler's ordinary rule.
-7. Write one `service_restarted` event with the outcome, and return it. Dependents are not
-   touched.
+   loop that was open ends by the reconciler's ordinary rule. The health monitor leaves the
+   service alone while the Restart holds the slot (`Slot::restarting`): it plans no probe of it,
+   drops the result of one in flight, and drops any result whose container was (re)started
+   while the probe ran, so a probe that failed in the gap is never a health change. The
+   reconciler is kept out by the slot.
+7. Write one `service_restarted` event with the outcome, and return it
+   (`CheckOutcome`). Dependents are not touched. A container that will not stop is an error
+   after the gap ended; one that will not start again is a check that did not pass.
 
 **What skips a stopped service.**
 
