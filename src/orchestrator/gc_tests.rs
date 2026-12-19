@@ -152,6 +152,7 @@ async fn a_failed_removal_keeps_its_record_and_is_retried_next_pass() {
         RuntimeError::InUse {
             kind: ObjectKind::Image,
             name: api_image(1),
+            users: Vec::new(),
         },
     );
     let report = h.orchestrator.collect_garbage().await.unwrap();

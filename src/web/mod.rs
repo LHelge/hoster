@@ -383,6 +383,7 @@ impl WebApp {
             .layer(Extension(self.certificates.clone()))
             .route("/stacks/{name}/deploy", post(Stacks::deploy))
             .route("/stacks/{name}/remove", post(Stacks::remove))
+            .route("/stacks/{name}/volumes/delete", post(Stacks::delete_volume))
             .route(
                 "/stacks/{name}/environment",
                 get(Stacks::environment).post(Stacks::save_secret),

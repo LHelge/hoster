@@ -10,22 +10,24 @@
 //! (ADR-0047) and, last, the danger zone: removing the stack once its name is typed (ADR-0030).
 //! The danger zone says what goes (containers, network, routes) and what stays (revisions,
 //! history, and the volumes unless they are ticked for deletion), and lists the volumes ticking
-//! deletes: those of every revision, as [`Orchestrator::volumes`] finds them, with where the
-//! active revision mounts each.
+//! deletes: those of every revision, as [`Orchestrator::stack_volumes`] finds them (a kept one
+//! that no longer exists is left out), with where the active revision mounts each. When some
+//! are kept from earlier revisions, each volume gets a row of its own below: a kept one a form
+//! to delete it once its name is typed (`volumes.rs`, ADR-0077 §7), the others why not.
 //!
 //! The tiles, the responses by status and the routes card are built in `figures.rs`; the services
 //! table, which lists the stack's containers too, in `services.rs`; its CPU and Memory cells,
 //! which the same stream keeps live after each resource sampler tick (ADR-0066 §9), in
 //! `usage.rs`.
 //!
-//! [`Orchestrator::volumes`]: crate::orchestrator::Orchestrator::volumes
+//! [`Orchestrator::stack_volumes`]: crate::orchestrator::Orchestrator::stack_volumes
 
 mod figures;
 mod services;
 mod usage;
 
 use crate::web::terminals::Terminals;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use askama::Template;
@@ -42,7 +44,7 @@ pub(in crate::web) use self::usage::UsageFeed;
 use super::frame::{StackHeader, Tab};
 use super::list::{StackCard, TrafficWindow};
 use super::{Outcome, Stacks, UpdatesCard, When};
-use crate::orchestrator::{StackSecret, StackStatus};
+use crate::orchestrator::{InForce, StackSecret, StackStatus, StackVolume, VolumeStanding};
 use crate::runtime::VolumeMount;
 use crate::stack::{ConfigFile, ContainerPath, FileSource, Ownership, Stack};
 use crate::stats::{Range, Stats};
@@ -70,7 +72,7 @@ impl Stacks {
         };
         let feed = StackFeed::new(stacks.clone(), &name);
         let (volumes, secrets, events, updates) = tokio::join!(
-            stacks.0.volumes(&name),
+            stacks.0.stack_volumes(&name),
             stacks.0.secrets(&name),
             feed.read(),
             stacks.0.stack_updates(&name)
@@ -169,7 +171,8 @@ pub struct StackView {
     rejections: Vec<RejectionView>,
     /// `host` or `host/prefix` of every route of the active revision.
     routes: Vec<String>,
-    /// The named volumes of every revision, which removing with `delete_volumes` deletes.
+    /// The named volumes of every revision that exist or are in force, which removing with
+    /// `delete_volumes` deletes.
     volumes: Vec<VolumeView>,
     /// The config files of the active revision (ADR-0057), service by service.
     files: Vec<FileRow>,
@@ -197,6 +200,11 @@ impl StackView {
         format!("{}/remove", self.url)
     }
 
+    /// Where a kept volume's row posts (ADR-0077 §7).
+    pub fn delete_volume_url(&self) -> String {
+        format!("{}/volumes/delete", self.url)
+    }
+
     /// The stream that keeps the Recent events card live.
     pub fn events_url(&self) -> String {
         StackFeed::url(&self.name)
@@ -220,6 +228,12 @@ impl StackView {
     /// The same in words, for the chart's tooltip (`last hour`).
     fn window_words(&self) -> TrafficWindow {
         TrafficWindow
+    }
+
+    /// Whether the danger zone has rows to delete single volumes: some volume is kept from an
+    /// earlier revision.
+    fn has_kept(&self) -> bool {
+        self.unmounted() > 0
     }
 
     /// The volumes the active revision mounts, for the volumes card.
@@ -249,13 +263,13 @@ impl StackView {
 }
 
 impl StackView {
-    /// The overview of `status`, whose revisions declare `volumes` (podman names), with its
+    /// The overview of `status`, whose revisions declare `volumes`, with its
     /// `containers` (or why they cannot be listed), `events` as its Recent events card and the
     /// figures of `readings`. `secrets` are the stack's, when the store could be read, for the
     /// "not set" mark of a config file's secret.
     fn new(
         status: &StackStatus,
-        volumes: BTreeSet<String>,
+        volumes: Vec<StackVolume>,
         secrets: Option<&[StackSecret]>,
         containers: Result<StackContainers, String>,
         events: RecentEvents,
@@ -381,7 +395,8 @@ impl std::fmt::Display for FileSize {
     }
 }
 
-/// A named volume of the stack: its podman name, and where the active revision mounts it.
+/// A named volume of the stack: its podman name, where the active revision mounts it, and
+/// whether the danger zone may delete it on its own.
 #[derive(Debug, PartialEq, Eq)]
 struct VolumeView {
     /// `hoster-<stack>-<volume>` (ADR-0030).
@@ -389,27 +404,70 @@ struct VolumeView {
     /// `service:/path`, for every service of the active revision that mounts it; empty for a
     /// volume only an earlier revision declared.
     mounts: Vec<String>,
+    standing: VolumeStanding,
 }
 
 impl VolumeView {
-    /// The volumes `status`'s active revision mounts and the `others` earlier revisions
-    /// declared, by name. The active revision adds none when it does not parse (it did when it
-    /// was applied, so only a newer hoster could refuse it).
-    fn all(status: &StackStatus, others: BTreeSet<String>) -> Vec<Self> {
-        let mut volumes: BTreeMap<String, Vec<String>> =
-            others.into_iter().map(|name| (name, Vec::new())).collect();
+    /// The `volumes` of `status`'s revisions, by name, with where its active revision mounts
+    /// each. The active revision adds none when it does not parse (it did when it was applied,
+    /// so only a newer hoster could refuse it).
+    fn all(status: &StackStatus, volumes: Vec<StackVolume>) -> Vec<Self> {
+        let mut views: BTreeMap<String, Self> = volumes
+            .into_iter()
+            .map(|volume| {
+                let view = Self {
+                    name: volume.name.clone(),
+                    mounts: Vec::new(),
+                    standing: volume.standing,
+                };
+                (volume.name, view)
+            })
+            .collect();
         if let Ok(stack) = status.revision.toml.parse::<Stack>() {
             for (service, mount) in VolumeMount::of(&stack) {
-                volumes
+                views
                     .entry(mount.volume().to_owned())
-                    .or_default()
+                    .or_insert_with(|| Self {
+                        name: mount.volume().to_owned(),
+                        mounts: Vec::new(),
+                        standing: VolumeStanding::InForce(InForce::Active(
+                            status.revision.revision,
+                        )),
+                    })
+                    .mounts
                     .push(format!("{service}:{}", mount.target()));
             }
         }
-        volumes
-            .into_iter()
-            .map(|(name, mounts)| VolumeView { name, mounts })
-            .collect()
+        views.into_values().collect()
+    }
+
+    /// Whether its row offers to delete it.
+    fn deletable(&self) -> bool {
+        self.standing == VolumeStanding::Kept
+    }
+
+    /// Why its row does not offer to delete it.
+    fn reason(&self) -> String {
+        match &self.standing {
+            VolumeStanding::Kept => String::new(),
+            VolumeStanding::InForce(InForce::Active(_)) => {
+                "the current stack file mounts it".to_owned()
+            }
+            VolumeStanding::InForce(InForce::Committed(revision)) => format!(
+                "revision {revision}, the one last deployed, still mounts it; deploy the active \
+                 revision first"
+            ),
+            VolumeStanding::NotLabelled { owner: Some(owner) } => {
+                format!("labelled for stack {owner}, so it is not deleted here")
+            }
+            VolumeStanding::Unknown { revision } => format!(
+                "revision {revision} no longer parses, so whether it mounts this volume is not \
+                 known; it is not deleted here"
+            ),
+            VolumeStanding::NotLabelled { owner: None } => {
+                "not labelled by hoster (restored by hand?), so it is not deleted here".to_owned()
+            }
+        }
     }
 }
 
@@ -463,32 +521,77 @@ mod tests {
         );
         let mut status = notes_status();
         status.revision = revision("notes", 1, &toml);
-        let earlier = BTreeSet::from(["hoster-notes-cache".into(), "hoster-notes-old".into()]);
+        let active = VolumeStanding::InForce(InForce::Active(1));
+        let volumes = vec![
+            StackVolume {
+                name: "hoster-notes-cache".into(),
+                standing: active.clone(),
+            },
+            StackVolume {
+                name: "hoster-notes-old".into(),
+                standing: VolumeStanding::Kept,
+            },
+        ];
+        let views = VolumeView::all(&status, volumes);
         assert_eq!(
-            VolumeView::all(&status, earlier),
+            views,
             [
                 VolumeView {
                     name: "hoster-notes-cache".into(),
                     mounts: vec!["storage:/cache".into()],
+                    standing: active.clone(),
                 },
                 VolumeView {
                     name: "hoster-notes-data".into(),
                     mounts: vec!["api:/data".into(), "storage:/srv".into()],
+                    standing: active,
                 },
                 VolumeView {
                     name: "hoster-notes-old".into(),
                     mounts: Vec::new(),
+                    standing: VolumeStanding::Kept,
                 },
             ]
         );
-        assert!(VolumeView::all(&notes_status(), BTreeSet::new()).is_empty());
+        assert_eq!(
+            views.iter().map(VolumeView::deletable).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert_eq!(views[0].reason(), "the current stack file mounts it");
+        assert!(VolumeView::all(&notes_status(), Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_volume_that_is_not_deletable_says_why() {
+        let view = |standing| VolumeView {
+            name: "hoster-notes-old".into(),
+            mounts: Vec::new(),
+            standing,
+        };
+        assert!(
+            view(VolumeStanding::InForce(InForce::Committed(2)))
+                .reason()
+                .starts_with("revision 2, the one last deployed, still mounts it")
+        );
+        assert!(
+            view(VolumeStanding::NotLabelled {
+                owner: Some("notes-old".into())
+            })
+            .reason()
+            .contains("labelled for stack notes-old")
+        );
+        assert!(
+            view(VolumeStanding::NotLabelled { owner: None })
+                .reason()
+                .contains("not labelled by hoster")
+        );
     }
 
     #[test]
     fn the_danger_zone_names_the_services_and_routes() {
         let view = StackView::new(
             &notes_status(),
-            BTreeSet::new(),
+            Vec::new(),
             None,
             Ok(StackContainers::default()),
             RecentEvents::of_stack("notes", Some(Vec::new()), std::time::SystemTime::now()),

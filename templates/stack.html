@@ -253,5 +253,32 @@
     </div>
   </form>
   <div id="remove-result" class="card-result" aria-live="polite"></div>
+  {%- if stack.has_kept() %}
+  <div class="card-body danger-volumes">
+    <div class="danger-what">
+      <h3>Delete a kept volume</h3>
+      <p>A volume neither the current stack file nor the revision last deployed declares is kept from an earlier revision. Deleting it deletes its data for good; type its name to confirm. hoster never deletes a volume a container still mounts.</p>
+    </div>
+    <ul class="volume-deletes" aria-label="Volumes to delete">
+      {%- for volume in stack.volumes %}
+      <li>
+        {%- if volume.deletable() %}
+        <form class="danger-confirm" hx-post="{{ stack.delete_volume_url() }}" hx-target="#volume-result">
+          <input type="hidden" name="volume" value="{{ volume.name }}">
+          <label for="volume-confirm-{{ loop.index }}">Type <strong class="mono">{{ volume.name }}</strong> to delete it</label>
+          <div class="danger-row">
+            <input id="volume-confirm-{{ loop.index }}" type="text" name="confirm" required autocomplete="off" spellcheck="false">
+            <button type="submit" class="danger">{{ crate::web::Icon::Remove }}Delete volume</button>
+          </div>
+        </form>
+        {%- else %}
+        <p><code>{{ volume.name }}</code> <span class="muted">{{ volume.reason() }}</span></p>
+        {%- endif %}
+      </li>
+      {%- endfor %}
+    </ul>
+  </div>
+  <div id="volume-result" class="card-result" aria-live="polite"></div>
+  {%- endif %}
 </section>
 {% endblock %}

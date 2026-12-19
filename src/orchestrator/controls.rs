@@ -488,7 +488,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
     /// half-way would leave marks without stopped containers, a stopped overlay or a gap's 503
     /// with `Retry-After` with nothing to end it, or a container stopped for the reconciler to
     /// count as a crash. A panic in the action is the caller's panic.
-    async fn to_completion<T: Send + 'static>(
+    pub(super) async fn to_completion<T: Send + 'static>(
         action: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
         match tokio::spawn(action.in_current_span()).await {

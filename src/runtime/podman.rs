@@ -276,13 +276,28 @@ impl<'a> Call<'a> {
                     RuntimeError::Conflict { kind, name }
                 }
                 // Docker answers 403, podman 500 "network is being used".
-                (Operation::RemoveNetwork, 403 | 409) => RuntimeError::InUse { kind, name },
+                (Operation::RemoveNetwork, 403 | 409) => RuntimeError::InUse {
+                    kind,
+                    name,
+                    users: Vec::new(),
+                },
                 (Operation::RemoveNetwork, _) if Self::mentions(&message, &Self::IN_USE) => {
-                    RuntimeError::InUse { kind, name }
+                    RuntimeError::InUse {
+                        kind,
+                        name,
+                        users: Vec::new(),
+                    }
                 }
-                (Operation::RemoveVolume | Operation::RemoveImage, 409) => {
-                    RuntimeError::InUse { kind, name }
-                }
+                (Operation::RemoveVolume, 409) => RuntimeError::InUse {
+                    kind,
+                    name,
+                    users: Self::users(&message),
+                },
+                (Operation::RemoveImage, 409) => RuntimeError::InUse {
+                    kind,
+                    name,
+                    users: Vec::new(),
+                },
                 // Docker answers 409 "is not running", podman 500 "container state improper".
                 (Operation::Exec | Operation::Terminal | Operation::Transfer, 409) => {
                     RuntimeError::NotRunning { name }
@@ -384,6 +399,22 @@ impl<'a> Call<'a> {
 
     /// How podman names a failed teardown of the rootless network namespace.
     const NETNS_TEARDOWN: [&str; 1] = ["rootless netns"];
+
+    /// The containers podman names when it refuses to remove a volume: "volume v is being used
+    /// by the following container(s): <id>,<id>: volume is being used" (podman 5 and 6). Empty
+    /// when the message does not have them.
+    fn users(message: &str) -> Vec<String> {
+        const LEAD: &str = "the following container(s): ";
+        let Some((_, rest)) = message.split_once(LEAD) else {
+            return Vec::new();
+        };
+        let list = rest.split_once(": ").map_or(rest, |(list, _)| list);
+        list.split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
 
     /// Whether `message` contains one of `phrases`, ignoring case.
     fn mentions(message: &str, phrases: &[&str]) -> bool {
@@ -1054,6 +1085,19 @@ impl ContainerRuntime for PodmanRuntime {
             .remove_volume(name, None::<RemoveVolumeOptions>)
             .await
             .map_err(|err| call.error(err))
+    }
+
+    async fn inspect_volume(&self, name: &str) -> Result<VolumeSpec, RuntimeError> {
+        let call = Call::new(Operation::InspectVolume, ObjectKind::Volume, name);
+        let volume = self
+            .docker
+            .inspect_volume(name)
+            .await
+            .map_err(|err| call.error(err))?;
+        Ok(VolumeSpec {
+            name: volume.name,
+            labels: volume.labels.into_iter().collect(),
+        })
     }
 
     async fn list_managed(&self) -> Result<Vec<ContainerInfo>, RuntimeError> {
@@ -2956,8 +3000,31 @@ mod tests {
         let in_use = RuntimeError::InUse {
             kind: ObjectKind::Network,
             name: "n".into(),
+            users: Vec::new(),
         };
         assert_eq!(remove.error(server(403, "active endpoints")), in_use);
+        // A volume's refusal names its containers, as podman 6.2 words it.
+        let remove_volume = Call::new(Operation::RemoveVolume, ObjectKind::Volume, "v");
+        assert_eq!(
+            remove_volume.error(server(
+                409,
+                "volume v is being used by the following container(s): 872fbc6b34,9a1e0c: \
+                 volume is being used"
+            )),
+            RuntimeError::InUse {
+                kind: ObjectKind::Volume,
+                name: "v".into(),
+                users: vec!["872fbc6b34".into(), "9a1e0c".into()],
+            }
+        );
+        assert_eq!(
+            remove_volume.error(server(409, "volume is being used")),
+            RuntimeError::InUse {
+                kind: ObjectKind::Volume,
+                name: "v".into(),
+                users: Vec::new(),
+            }
+        );
         assert_eq!(remove.error(server(500, "network n is being used")), in_use);
         assert_eq!(
             remove.error(server(404, "no such network")),
@@ -3313,7 +3380,8 @@ mod tests {
             err,
             RuntimeError::InUse {
                 kind: ObjectKind::Network,
-                name: network.name.clone()
+                name: network.name.clone(),
+                users: Vec::new(),
             }
         );
 
