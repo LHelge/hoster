@@ -1,13 +1,14 @@
 ---
 id: dah
 title: "Podman 6.2.1: fix the two failing live podman tests"
-status: open
+status: done
 priority: P3
 created: "2026-12-19T12:19:26.140373710Z"
-updated: "2026-12-19T12:19:26.140373710Z"
+updated: "2026-12-19T14:07:25.245193157Z"
 tags:
   - runtime
   - test
+attempts: 1
 ---
 
 ## Summary
@@ -19,7 +20,7 @@ Found in epic mt8 (2026-12-19). Two `TEST_HOSTER_PODMAN=1` tests fail on rootles
 CI runs podman 5.4 (ADR-0057), so CI is green; this is about newer podman.
 
 ## Acceptance Criteria
-- [ ] Both pass on podman 6.2.1 and still pass on 5.4
+- [x] Both pass on podman 6.2.1 and still pass on 5.4
 
 ## References
 - ADR-0057, docs/architecture.md §1
