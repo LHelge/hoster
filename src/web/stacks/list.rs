@@ -631,6 +631,9 @@ impl ServiceChip {
                 };
                 format!("generation {generation}, {}, {health}", ShortDigest(digest))
             }
+            ServiceState::Stopped { generation, .. } => {
+                format!("generation {generation}, stopped by the operator")
+            }
             ServiceState::AwaitingFirstDigest => "awaiting its first digest".to_owned(),
             ServiceState::NotDeployed => "not deployed".to_owned(),
         };

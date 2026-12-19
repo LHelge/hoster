@@ -976,6 +976,7 @@ impl StackRow {
                 HealthStatus::Unknown => "running, not probed yet".to_owned(),
                 status => status.to_string(),
             },
+            ServiceState::Stopped { .. } => "stopped".to_owned(),
             ServiceState::AwaitingFirstDigest => "awaiting its first digest".to_owned(),
             ServiceState::NotDeployed => "not deployed".to_owned(),
         }

@@ -101,31 +101,23 @@ impl Store {
         Ok(())
     }
 
-    /// Clears the stopped mark of `service` of `stack` (Start), recording `event` (the
-    /// `service_started` event) in the same transaction. Deleting the row also cancels its
-    /// pending reminder; a later stop is a new mark and a new 24 hours. `None`, with nothing
-    /// recorded, when the service was not marked.
-    pub async fn clear_stopped_recorded(
-        &self,
-        stack: &str,
-        service: &str,
-        event: &NewEvent,
-    ) -> Result<Option<Event>> {
-        let now = Timestamp::now();
-        let mut tx = self.begin().await?;
+    /// Clears the stopped mark of `service` of `stack` (Start). Deleting the row also cancels
+    /// its pending reminder; a later stop is a new mark and a new 24 hours. Returns whether the
+    /// service was marked.
+    ///
+    /// Start deletes the mark before it starts the container and records its `service_started`
+    /// event only after the health check, with its outcome (ADR-0077 §3), so the two are not
+    /// one transaction: a crash in between leaves the mark cleared and no event, and the
+    /// reconciler keeps the service running.
+    pub async fn clear_stopped(&self, stack: &str, service: &str) -> Result<bool> {
         let done = sqlx::query!(
             "DELETE FROM stopped_services WHERE stack = ? AND service = ?",
             stack,
             service,
         )
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        if done.rows_affected() == 0 {
-            return Ok(None);
-        }
-        let recorded = Self::insert_event(&mut tx, event, now).await?;
-        tx.commit().await?;
-        Ok(Some(recorded))
+        Ok(done.rows_affected() > 0)
     }
 
     /// The stopped services of `stack`, by name.

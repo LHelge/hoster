@@ -421,10 +421,13 @@ fn a_colliding_stored_stack_is_left_out_and_the_rest_is_restored() {
     );
     let blog = stack(BLOG);
     let thief = stack(&BLOG.replace("name = \"blog\"", "name = \"thief\""));
-    let version = routes.restore([
-        live(&blog, "web", 80, 20001),
-        live(&thief, "web", 80, 20002),
-    ]);
+    let version = routes.restore(
+        [
+            live(&blog, "web", 80, 20001),
+            live(&thief, "web", 80, 20002),
+        ],
+        routes::Overlay::new(),
+    );
 
     let published = table.load();
     assert_eq!(published.version(), version);
@@ -445,7 +448,7 @@ fn a_change_that_does_not_build_is_dropped_and_later_ones_still_publish() {
         Duration::from_secs(5),
     );
     let blog = stack(BLOG);
-    routes.restore([live(&blog, "web", 80, 20001)]);
+    routes.restore([live(&blog, "web", 80, 20001)], routes::Overlay::new());
 
     // A colliding commit (validation raced) is not published and not kept.
     let thief = stack(&BLOG.replace("name = \"blog\"", "name = \"thief\""));
@@ -468,6 +471,70 @@ fn a_change_that_does_not_build_is_dropped_and_later_ones_still_publish() {
         table.load().lookup("blog.example.com", "/").unwrap().target,
         Target::Unavailable { .. }
     ));
+}
+
+/// The stopped overlay (ADR-0077 §1): a plain 503 over a gap, kept across a commit, dropped
+/// with a service the commit removes, and lifted by a start.
+#[test]
+fn a_stopped_service_answers_503_over_its_gap_and_across_a_commit() {
+    let table = Arc::<ArcSwap<RouteTable>>::default();
+    let mut routes = routes::Routes::new(
+        Arc::clone(&table),
+        Reserved::default(),
+        Duration::from_secs(5),
+    );
+    let blog = stack(BLOG);
+    let web: Name = "web".parse().unwrap();
+    let target = || {
+        table
+            .load()
+            .lookup("blog.example.com", "/")
+            .map(|r| r.target.clone())
+    };
+    routes.restore(
+        [live(&blog, "web", 80, 20001)],
+        routes::Overlay::from([(blog.name.clone(), [web.clone()].into())]),
+    );
+    assert!(matches!(
+        target(),
+        Some(Target::Unavailable { retry_after: None })
+    ));
+    assert!(routes.is_stopped(&blog.name, &web));
+
+    // A gap opened under it does not show; a commit keeps it stopped.
+    routes.open_gap(&blog.name, &web);
+    assert!(matches!(
+        target(),
+        Some(Target::Unavailable { retry_after: None })
+    ));
+    let upstreams = routes::Routes::loopback(
+        &blog.name,
+        &web,
+        2,
+        &crate::store::PortMap::from([(80, 20003)]),
+    );
+    routes.commit(Arc::clone(&blog), [(web.clone(), upstreams)], &[]);
+    assert!(matches!(
+        target(),
+        Some(Target::Unavailable { retry_after: None })
+    ));
+
+    // Started: the committed upstream serves.
+    routes.start(&blog.name, &web);
+    let Some(Target::Loopback(upstream)) = target() else {
+        panic!("web is not routed");
+    };
+    assert_eq!((upstream.addr.port(), upstream.generation), (20003, 2));
+
+    // Stopped again, then removed from the stack by a commit: the overlay goes with it.
+    routes.stop(&blog.name, [&web]);
+    assert!(matches!(
+        target(),
+        Some(Target::Unavailable { retry_after: None })
+    ));
+    routes.commit(Arc::clone(&blog), [], std::slice::from_ref(&web));
+    assert!(!routes.is_stopped(&blog.name, &web));
+    assert!(target().is_none());
 }
 
 /// Deploys a worked-example-shaped stack on real rootless podman and sends requests through

@@ -22,6 +22,14 @@
 //! startup pass starts only containers that are ready and defers the rest to the periodic pass,
 //! which starts them as startup starts (no restart record or backoff), past their hold too.
 //!
+//! **Stopped services (ADR-0077 §1).** A service the operator stopped (its mark is in the
+//! store) is left alone: its current container is not started, restarted, waited for or warned
+//! about, and a `Created` one that never ran is normal. Its old generations are retired as
+//! usual. Should its current container be found running (a crash in the middle of a Stop, or a
+//! `podman start` by hand), the pass stops it again, dependents first, without a restart
+//! record. A running service whose dependency is stopped (only a mark edited by hand makes one)
+//! is held as for a dependency that is not running.
+//!
 //! The per-service current pointers decide everything (§5.4): a container of the generation a
 //! pointer names is kept, any other generation of a known stack is removed. A container whose
 //! `hoster.*` labels are missing or do not match its name is not hoster's; it is left alone
@@ -272,6 +280,11 @@ pub struct ReconcileReport {
     pub adopted: Vec<String>,
     /// Stopped containers of a current generation that were started (startup) or restarted.
     pub started: Vec<String>,
+    /// Current containers of services the operator stopped that were found running and stopped
+    /// again (ADR-0077 §1).
+    pub stopped: Vec<String>,
+    /// Current containers of services the operator stopped, left as they are.
+    pub kept_stopped: Vec<String>,
     /// Exited containers whose restart waits for the backoff.
     pub backing_off: Vec<String>,
     /// Stopped containers waiting for their `depends_on` services (ADR-0056).
@@ -421,6 +434,17 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             })
             .map(|(_, deps)| deps.iter().map(ToString::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// Forgets the restart history and holds of `key` without an event (a Stop or Start of
+    /// its service, ADR-0077): an open crash loop just ends, and neither counts as a restart.
+    pub(super) fn forget_restarts(&self, key: &ServiceGeneration) {
+        let mut reconciler = self.reconciler();
+        reconciler.restarts.remove(key);
+        reconciler.waiting.remove(key);
+        reconciler.hold_ends.remove(key);
+        reconciler.deferred.remove(key);
+        reconciler.past_holds.remove(key);
     }
 
     /// The earliest backed-off restart still ahead of `now`.
@@ -591,6 +615,13 @@ impl<R: ContainerRuntime> Orchestrator<R> {
 
         let pointers = self.store.services(stack).await?;
         let definition = self.committed_definition(stack).await?;
+        let marked: BTreeSet<Name> = self
+            .store
+            .stopped_services(stack)
+            .await?
+            .into_iter()
+            .filter_map(|mark| mark.service.parse().ok())
+            .collect();
         let (keep, old): (Vec<_>, Vec<_>) = containers
             .iter()
             .partition(|(generation, _)| is_current(&pointers, generation));
@@ -605,6 +636,11 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                 conflicts.insert(&generation.service);
             }
         }
+        let (stopped, keep): (Vec<_>, Vec<_>) = keep
+            .into_iter()
+            .partition(|(generation, _)| marked.contains(&generation.service));
+        self.keep_stopped(definition.as_deref(), &stopped, current, report)
+            .await;
         for (generation, container) in keep {
             current.insert(generation.clone());
             if !container.state.is_running() && conflicts.contains(&generation.service) {
@@ -622,6 +658,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
                     generation,
                     &pointers,
                     &containers,
+                    &marked,
                     now,
                 )
             };
@@ -636,16 +673,71 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         Ok(())
     }
 
+    /// Leaves the current containers of the services the operator stopped as they are, and
+    /// stops again those found running, dependents first, without a restart record (ADR-0077
+    /// §1). Their reconciler and monitor state is forgotten, as at the Stop.
+    async fn keep_stopped(
+        &self,
+        definition: Option<&Stack>,
+        stopped: &[&(ServiceGeneration, ContainerInfo)],
+        current: &mut BTreeSet<ServiceGeneration>,
+        report: &mut ReconcileReport,
+    ) {
+        let mut running = Vec::new();
+        for (generation, container) in stopped.iter().copied() {
+            current.insert(generation.clone());
+            self.forget_service(generation);
+            if container.state.is_running() {
+                let (stack, service, gen_no) = fields(generation);
+                tracing::warn!(
+                    stack, service, generation = gen_no, container = %container.name,
+                    "the container of a stopped service runs; stopping it again"
+                );
+                running.push((generation.clone(), container.clone()));
+            } else {
+                report.kept_stopped.push(container.name.clone());
+            }
+        }
+        if running.is_empty() {
+            return;
+        }
+        let names: Vec<String> = running.iter().map(|(_, c)| c.name.clone()).collect();
+        let failed = match definition {
+            Some(definition) => self.stop_current(definition, running).await,
+            None => {
+                let mut failed = Vec::new();
+                for (_, container) in &running {
+                    if let Err(err) = self.runtime.stop(&container.id, DEFAULT_STOP_TIMEOUT).await {
+                        failed.push(err.into());
+                    }
+                }
+                failed
+            }
+        };
+        if failed.is_empty() {
+            report.stopped.extend(names);
+        } else {
+            for err in failed {
+                report.problems.push(format!(
+                    "cannot stop the container of a stopped service: {err}"
+                ));
+            }
+        }
+    }
+
     /// Whether the stopped current container of `generation` may start (ADR-0056 Decision 3):
     /// each `depends_on` service of the committed `definition` with a current pointer must
     /// have a running container that passed its check since its (re)start, or have run for
-    /// its whole grace without passing.
+    /// its whole grace without passing. A dependency the operator stopped (in `marked`) holds
+    /// it as one that is not running; the invariant of ADR-0077 §2 says this never happens,
+    /// so it is logged once.
     fn gate(
         &self,
         definition: Option<&Stack>,
         generation: &ServiceGeneration,
         pointers: &[ServicePointer],
         containers: &[(ServiceGeneration, ContainerInfo)],
+        marked: &BTreeSet<Name>,
         now: Instant,
     ) -> Gate {
         let Some(definition) = definition else {
@@ -659,6 +751,18 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             let Some(pointer) = pointers.iter().find(|p| p.service == dependency.as_ref()) else {
                 continue;
             };
+            if marked.contains(dependency) {
+                let (stack, service, gen_no) = fields(generation);
+                let key = format!("stopped-dependency:{stack}/{service}/{dependency}");
+                if self.reconciler().first_warning(key) {
+                    tracing::warn!(
+                        stack, service, generation = gen_no, %dependency,
+                        "holding a service whose dependency the operator stopped; start the dependency, or stop the service too"
+                    );
+                }
+                hold.push(dependency.clone());
+                continue;
+            }
             let running = containers.iter().find(|(g, c)| {
                 g.service == *dependency
                     && g.generation == pointer.generation

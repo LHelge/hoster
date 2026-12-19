@@ -975,22 +975,27 @@ place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhoo
   commit that removes the service from the stack drops it in the same transaction, as does
   removing the stack. Start deletes the row. The store's API (`src/store/stopped.rs`):
   `mark_stopped_recorded` (a set of services with one `stopped_at` and the `service_stopped`
-  event, in one transaction; an already marked service keeps its mark), `clear_stopped_recorded`
-  (one mark and the `service_started` event), `stopped_services(stack)`, and for the reminder
+  event, in one transaction; an already marked service keeps its mark), `clear_stopped` (one
+  mark, without an event: Start records its `service_started` event after the probe, with the
+  outcome), `stopped_services(stack)`, and for the reminder
   `stopped_reminders_due(before)`, `remind_stopped_recorded(mark, event)` and
   `skip_stopped_reminders(before)`. The down migration drops the table, so after a downgrade the
   older release starts the stopped services again, and deletes the events of the new kinds,
   which it cannot read.
-- **The slot.** Each action holds the stack's slot as a reconcile pass does (`Slot::reconciling`),
-  so a deployment and the reconciler never touch the same containers at once (ADR-0077 §5). It is
-  refused with the stack-busy error while a deployment of the stack is active, and with the
-  removal error while the stack is being removed. It waits for a reconcile pass, or another
+- **The slot.** Each action holds the stack's slot as a reconcile pass does (`Slot::reconciling`,
+  taken by `Orchestrator::action_claim`), so a deployment and the reconciler never touch the same
+  containers at once (ADR-0077 §5). It is refused with the stack-busy error while a deployment of
+  the stack is active or queued, and with the removal error while the stack is being removed; a
+  removal that starts during a Start's probe ends the probe, so it never waits for a check. It waits for a reconcile pass, or another
   service action of the same stack, that holds the slot. A deployment submitted meanwhile waits as
   the pending one (§5.2) and runs when the action ends. The volume delete of §8 holds the slot the
   same way.
 - **Which services.** Only a service with a current pointer (it has been deployed) can be
   stopped, started or restarted; an unknown stack or service and a never-deployed one get their
-  own errors. Dependencies, `stop_timeout` and checks come from the last committed deployment's
+  own errors (`UnknownStack`, `UnknownService`, `NotDeployed`). The code is
+  `src/orchestrator/controls.rs`: `stop_service` and `start_service` (also on `Acting`), with
+  `stop_dependents` (what a Stop would take along, for the confirmation) and
+  `stopped_dependencies` (what holds a Start back) for the UI to ask first. Dependencies, `stop_timeout` and checks come from the last committed deployment's
   revision, as for the reconciler (§5.1).
 
 **Stop**, for a service `db`:
@@ -1018,7 +1023,8 @@ place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhoo
    pointer without a container is refused, naming it.
 2. Delete its mark. Its dependents keep theirs: Start never starts them.
 3. Start its **current** container. After a deployment that ran while it was stopped, that is the
-   newest target's container, created and never started (§5.1).
+   newest target's container, created and never started (§5.1). A container podman will not
+   start is reported like a check that did not pass.
 4. Probe it with its check within `start_period`, as a deployment's probe does (`probe_one`,
    §5.5's exec slots). The routes keep the stopped 503 while the probe runs.
 5. Replace the stopped overlay with the container's upstream, whether the probe passed or not,
