@@ -681,8 +681,14 @@ mod tests {
             input.write(b"\x03").await.unwrap();
             input.write(b"echo rc=$?\n").await.unwrap();
             read_until(&mut output, &mut seen, "rc=130").await;
-            // Only the typed line's echo.
-            assert_eq!(seen.matches("not-interrupted").count(), 1, "{seen:?}");
+            // Only the typed line's echo, never the command's output. The line can be echoed
+            // twice: typed while `stty size` still runs, the tty echoes it in cooked mode, and
+            // the shell's line editor echoes it again after its prompt.
+            assert_eq!(
+                seen.matches("not-interrupted").count(),
+                seen.matches("echo not-interrupted").count(),
+                "{seen:?}"
+            );
 
             input.write(b"exit 7\n").await.unwrap();
             read_to_end(&mut output).await;

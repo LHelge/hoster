@@ -310,8 +310,8 @@ impl<'a> Call<'a> {
                     RuntimeError::NotRunning { name }
                 }
                 // Podman 6.1 answers a stopped container's stats with HTTP 200 and an error
-                // body (see `ContainerStats::reported`); a 409 or "state improper" is the
-                // same outcome, should a version answer that way.
+                // body (see `ContainerStats::reported`), podman 6.2 with HTTP 409 "container
+                // is stopped"; a "state improper" answer is the same outcome.
                 (Operation::Stats, 409) => RuntimeError::NotRunning { name },
                 (Operation::Stats, _) if Self::mentions(&message, &Self::NOT_RUNNING) => {
                     RuntimeError::NotRunning { name }
@@ -638,7 +638,8 @@ impl ContainerStats {
     /// A reading as podman's compat stats endpoint reports it, or `None` when it carries no
     /// CPU or no memory figure. Podman 6.1 answers a container that exists but is not running
     /// with HTTP 200 and the body `{"cause":"container is stopped",…,"response":500}`, which
-    /// decodes as a response with every field missing (architecture §1).
+    /// decodes as a response with every field missing; podman 6.2 answers HTTP 409 instead
+    /// (architecture §1.9).
     fn reported(stats: ContainerStatsResponse) -> Option<Self> {
         let cpu = stats.cpu_stats?.cpu_usage?.total_usage?;
         let memory = stats.memory_stats?.usage?;
@@ -3392,6 +3393,8 @@ mod tests {
         let call = Call::new(Operation::Stats, ObjectKind::Container, "c");
         let not_running = RuntimeError::NotRunning { name: "c".into() };
         assert_eq!(call.error(server(409, "is not running")), not_running);
+        // Podman 6.2's answer.
+        assert_eq!(call.error(server(409, "container is stopped")), not_running);
         assert_eq!(
             call.error(server(500, "container state improper")),
             not_running
@@ -4380,18 +4383,22 @@ mod tests {
 
             runtime.stop(&id, Duration::from_secs(1)).await.unwrap();
             assert_eq!(runtime.stats(&id).await.unwrap(), None, "stopped");
-            // bollard decodes podman's HTTP 200 error body as a reading with no figures.
+            // Podman 6.1 answers HTTP 200 with an error body, which bollard decodes as a reading
+            // with no figures; podman 6.2 answers HTTP 409 (architecture §1.9).
             let options = StatsOptionsBuilder::new()
                 .stream(false)
                 .one_shot(true)
                 .build();
             let mut readings = std::pin::pin!(runtime.docker.stats(id.as_ref(), Some(options)));
-            let body = readings
-                .next()
-                .await
-                .expect("one answer")
-                .expect("HTTP 200");
-            assert_eq!(ContainerStats::reported(body), None);
+            match readings.next().await.expect("one answer") {
+                Ok(body) => assert_eq!(ContainerStats::reported(body), None),
+                Err(err) => assert_eq!(
+                    Call::new(Operation::Stats, ObjectKind::Container, id.as_ref()).error(err),
+                    RuntimeError::NotRunning {
+                        name: id.to_string()
+                    }
+                ),
+            }
             runtime.remove(&id).await.unwrap();
             assert_eq!(runtime.stats(&id).await.unwrap(), None, "removed");
         })

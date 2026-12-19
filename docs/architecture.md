@@ -324,7 +324,9 @@ bollard 0.21.1 in the podman-gated test. Where podman's compat stats differ from
   **HTTP 200** with the body `{"cause":"container is stopped","message":"container is
   stopped","response":500}`. bollard's `ContainerStatsResponse` has only optional fields and
   decodes it as a reading with every field missing, without an error (confirmed in the
-  podman-gated test). A missing container is a 404. A paused one answers with a full reading.
+  podman-gated test). Podman **6.2.1** answers **HTTP 409** with the same body (`"response":409`)
+  instead, checked 2026-12-19; hoster reads both as "not running". A missing container is a 404.
+  A paused one answers with a full reading.
 - **Storage root.** Compat `/info` `DockerRootDir` (bollard `SystemInfo::docker_root_dir`) is
   podman's storage `graphRoot` (`~/.local/share/containers/storage` rootless), the same path as
   libpod `/info` `store.graphRoot`. Named volumes live under it by default
