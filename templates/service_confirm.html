@@ -1,0 +1,20 @@
+<div class="confirm-box{% if self.danger() %} confirm-danger{% endif %}">
+  {%- for line in lines %}
+  <p>{{ line }}</p>
+  {%- endfor %}
+  {%- if !dependents.is_empty() %}
+  <ul class="redeploy" aria-label="Stopped along with {{ service }}">
+    {%- for dependent in dependents %}
+    <li>{{ dependent }}</li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- if let Some(note) = terminals %}
+  <p class="plan-hint plan-terminals" role="note">{{ note }}</p>
+  {%- endif %}
+  <form class="inline-form service-action" method="post" action="{{ url }}"{% if htmx %} hx-post="{{ url }}" hx-target="#{{ self.result_id() }}" hx-disable="find button" hx-config="timeout:0"{% endif %}>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="confirm" value="{{ service }}">
+    <button type="submit" class="{% if self.danger() %}danger{% else %}primary{% endif %}">{{ self.icon() }}{{ self.label() }}</button>
+  </form>
+</div>

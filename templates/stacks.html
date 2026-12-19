@@ -22,7 +22,7 @@
   <article class="card stack-card">
     <header class="stack-card-head">
       <h2><a href="{{ card.url }}">{{ card.name }}</a></h2>
-      {{ card.condition.pill() }}
+      <span class="stack-pills">{% for pill in card.standing.pills() %}{{ pill }}{% endfor %}</span>
     </header>
     {%- if let Some(flag) = card.flag %}
     <p class="stack-card-flag">{{ crate::web::Tone::Fail.pill(flag) }}</p>

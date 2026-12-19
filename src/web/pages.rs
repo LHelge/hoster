@@ -260,6 +260,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Shell {
 pub enum FlashKind {
     Info,
     Success,
+    /// It was done, but not all is well: a started service whose check did not pass.
+    Warning,
     Error,
 }
 
@@ -268,6 +270,7 @@ impl fmt::Display for FlashKind {
         f.write_str(match self {
             FlashKind::Info => "info",
             FlashKind::Success => "success",
+            FlashKind::Warning => "warning",
             FlashKind::Error => "error",
         })
     }

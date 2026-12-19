@@ -25,6 +25,11 @@
 //!   POST like any other, origin check included, but its CSRF token may come as the multipart
 //!   body's first field, `csrf`, instead of the header, so the form works without JavaScript.
 //!   The guard leaves that check to the handler, which makes it before it reads the file.
+//! - Stop, Start and Restart of a service (`/stacks/{stack}/services/{service}/stop`, `start`,
+//!   `restart`, ADR-0077) are POSTs like any other, origin check included, whose CSRF token may
+//!   come as the urlencoded form's `csrf` field instead of the header, so they work without
+//!   JavaScript. The guard leaves that check to the handler too, which makes it before anything
+//!   else.
 //!
 //! Sessions live 12 h at most and end earlier after `web.session_idle_timeout` without a
 //! request. The sidebar host card's poll ([`HostCard::PATH`], ADR-0066 §9) needs a live session
@@ -205,6 +210,10 @@ enum Access {
     /// A file upload into a container: like [`Access::Admin`], except that the handler checks
     /// the CSRF token, which may come in the multipart body instead of the header.
     Upload,
+    /// Stop, Start or Restart of a service (ADR-0077): like [`Access::Upload`], the handler
+    /// checks the CSRF token, which may come as the form's `csrf` field instead of the header,
+    /// so the forms work without JavaScript.
+    Control,
 }
 
 impl Access {
@@ -212,7 +221,26 @@ impl Access {
     fn needs_session(self) -> bool {
         matches!(
             self,
-            Access::Admin | Access::Poll | Access::Download | Access::Upload
+            Access::Admin | Access::Poll | Access::Download | Access::Upload | Access::Control
+        )
+    }
+
+    /// Whether the handler checks the CSRF token, which may come in the body, rather than the
+    /// guard checking the header.
+    fn token_in_body(self) -> bool {
+        matches!(self, Access::Upload | Access::Control)
+    }
+
+    /// Whether `path` is `/stacks/{stack}/services/{service}/{stop,start,restart}`.
+    fn service_control(path: &str) -> bool {
+        let Some(rest) = path.strip_prefix("/stacks/") else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        matches!(
+            parts.as_slice(),
+            [stack, "services", service, "stop" | "start" | "restart"]
+                if !stack.is_empty() && !service.is_empty()
         )
     }
 
@@ -248,6 +276,8 @@ impl From<&str> for Access {
             Access::Download
         } else if Access::service_files(path, "upload") {
             Access::Upload
+        } else if Access::service_control(path) {
+            Access::Control
         } else {
             Access::Admin
         }
@@ -452,7 +482,7 @@ impl Auth {
             }
         };
         if changes_state
-            && access != Access::Upload
+            && !access.token_in_body()
             && let Some(session) = &session
             && !request
                 .headers()

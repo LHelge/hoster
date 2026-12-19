@@ -1081,6 +1081,33 @@ place. All three are CSRF-checked actions of the admin UI (no CLI, API or webhoo
 stack as "N stopped". It is a neutral state: not a problem, not counted among the dashboard's
 problems, and never hiding a real problem of another service of the stack. Each action sends `UiEvent` nudges so open pages update.
 
+**In the admin UI** (`src/web/stacks/controls.rs`, the services card of the stack overview):
+
+- Each service row has its buttons by state: Restart and Stop while it runs, Start while it is
+  stopped, none before it was deployed. Start is disabled, with the refusal's words beside it
+  (`db is stopped; start it first`), while a dependency is stopped
+  (`Orchestrator::stopped_dependencies`); all are disabled, with a note in the card's head,
+  while a deployment of the stack is active or queued. The refusals of §5.6 stay the rule: the
+  buttons only show them early.
+- `POST /stacks/{stack}/services/{service}/{stop|start|restart}`. Stop and Restart answer the
+  first post with a confirmation (Stop names the dependents it takes along,
+  `Orchestrator::stop_dependents`, and the routes that answer 503; both name the terminals
+  they end, §14), whose form posts again with `confirm`; Start needs none. With htmx the answer
+  is the outcome for `#service-result` and the services card out of band (`hx-swap-oob`), so
+  the row shows its new state at once; the request has no timeout (`hx-config="timeout:0"`),
+  since a Start or Restart waits for its probe. Without JavaScript the confirmation is a page
+  of its own, the done action redirects (303) to `/stacks/{stack}#services`, and a refusal is
+  a page. A check that did not pass after Start or Restart is a warning flash; nothing is
+  rolled back.
+- Like the file upload (§14), these forms carry their CSRF token as the `csrf` field, so they
+  work without JavaScript: the guard (`Access::Control`) still makes the origin check and
+  leaves the token to the handler, which compares it before anything else and refuses with
+  the guard's 403 otherwise.
+- The stopped state shows wherever a service does: the row ("stopped by @login · when"), the
+  stack header, the stack cards and the dashboard as a neutral "N stopped" pill beside the
+  stack's condition, which the other services decide (a stack whose services are all stopped
+  is "stopped"). The stacks list's "stopped" filter lists every stack with a stopped service.
+
 ## 6. Routing
 
 ### 6.1 RouteTable structure
@@ -1362,7 +1389,7 @@ certs/<host>/meta.json     # not_after, issued_at, CA directory, ARI cert id
 | Boundary | Control |
 |---|---|
 | Internet → hoster | Only :80 (challenge + redirect) and :443 (TLS-terminated, routed) are exposed. |
-| Admin → hoster | The web UI sits on a reserved admin host. Requests need a session from GitHub OAuth, and only the account whose handle matches `HOSTER_ADMIN_GITHUB` is accepted (ADR-0031). Axum listens on a 0600 Unix socket, so containers can't reach it. State-changing requests are POSTs with CSRF protection. A strict CSP is possible because all assets are embedded (ADR-0021). Every response of the admin app carries `Strict-Transport-Security: max-age=31536000` for the admin host alone, so a browser that has been there once never makes the plain-HTTP request `:80` would redirect. |
+| Admin → hoster | The web UI sits on a reserved admin host. Requests need a session from GitHub OAuth, and only the account whose handle matches `HOSTER_ADMIN_GITHUB` is accepted (ADR-0031). Axum listens on a 0600 Unix socket, so containers can't reach it. State-changing requests are POSTs with CSRF protection. Two kinds of form may carry the token as a `csrf` field instead of the `X-CSRF-Token` header, so they work without JavaScript: the service actions Stop, Start and Restart (§5.6) and the file upload (§14). The guard still makes its origin check on them (a foreign `Origin`, a `Sec-Fetch-Site` other than `same-origin`, or neither header is a 403), and the handler compares the token before it acts. A strict CSP is possible because all assets are embedded (ADR-0021). Every response of the admin app carries `Strict-Transport-Security: max-age=31536000` for the admin host alone, so a browser that has been there once never makes the plain-HTTP request `:80` would redirect. |
 | Internet → apps | Only through declared routes. Container ports are bound to loopback only (§1.5). |
 | CI → hoster | A GitHub Actions OIDC ID token in `Authorization: Bearer`. hoster checks the RS256 signature against GitHub's JWKS, the issuer, the audience (the admin host by default), the expiry, and that the `jti` hasn't been used before. The claims must satisfy the stack's `[deploy]` rule (`repository_id` required, optional refs/environment/workflow). Each digest must belong to its service's configured repo. No shared secret exists (ADR-0042, ADR-0047). A job follows its deployment with `GET /hooks/deploy/{stack}/deployments/{id}`: the same token checks except the `jti`, which a read neither checks nor uses up, the same `[deploy]` rule, and only deployments the token's own workflow run started (`repository` and `run_id` of the provenance); every other id is one `404` (ADR-0070). |
 | Admin → containers | A terminal (ADR-0076, §14) runs an exec in a running, hoster-managed container only, never on the host and never `Privileged`, as the container's user or the one the operator names, and only where the image has `sh`. It opens through a CSRF-checked POST that returns a single-use, 30 s ticket bound to the login session, and the WebSocket handshake needs that ticket, the same live session and an `Origin` equal to the admin origin. The login is re-checked every 60 s. Nothing typed or shown is recorded anywhere. File transfer reaches the same containers through podman's archive API; a download is a GET that needs a same-origin `Sec-Fetch-Site` when the browser sends one, and an upload's form carries its CSRF token as its first field, checked before the file is read. The terminal page alone allows `style-src 'unsafe-inline'`; scripts stay `'self'` there too. |

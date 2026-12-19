@@ -4,10 +4,10 @@
 //! One row per service of the active revision: its name with the name of the container that
 //! runs it, the image reference with the short digest under it (in full as the tooltip) and a
 //! "CI-built" tag, a state pill (healthy, running, unhealthy, crash looping, deploying, stopped,
-//! waiting) with the health detail as its tooltip, the reconciler's restarts (ADR-0028), the
-//! loopback port of a routed service (ADR-0026; `internal` for one that is not routed), its
-//! generation, how long its container has been up (from `State.StartedAt`, which
-//! only inspect reports) and a link to its log. Under the name come the services it names in
+//! not running, not deployed, waiting) with the health detail as its tooltip, the
+//! reconciler's restarts (ADR-0028), the loopback port of a routed service (ADR-0026;
+//! `internal` for one that is not routed), its generation, how long its container has been up
+//! (from `State.StartedAt`, which only inspect reports) and a link to its log. Under the name come the services it names in
 //! `depends_on` and its resource limits and runtime options (ADR-0059: `memory 512MiB · pids
 //! 512 · cpus 1.5`, `shm_size 256MiB · tmpfs /tmp 64MiB · init`), and under the pill the health
 //! check in effect (ADR-0056): the declared `exec`, `http` or `tcp` probe with its command,
@@ -27,6 +27,17 @@
 //! Each container's row has its CPU and memory from the resource sampler (`usage.rs`, ADR-0066);
 //! a service without a container shows `—` there.
 //!
+//! A service the operator stopped (ADR-0077 §1, §6) shows "stopped" with who stopped it and
+//! when, and its kept, exited container: no health, no "waiting for", no usage, no terminal. It
+//! reads stopped even while a deployment runs, since the deployment keeps it stopped (§3).
+//!
+//! The actions cell offers Stop and Restart for a deployed service that is not stopped, and
+//! Start for a stopped one ([`Controls`]); a never-deployed service gets none. Start is shown
+//! disabled while a dependency of the service is stopped, with the reason under the state ("db
+//! is stopped; start it first", §2), and all three are disabled while a deployment of the stack
+//! is active or queued (§5), which the card says. Each is a form that works without
+//! JavaScript; the handlers are in `controls.rs`.
+//!
 //! Every other container of the stack follows its service as a muted row: the old generation
 //! draining during a deploy, or the new one starting. A container whose service the active
 //! revision no longer has is listed after the services. The containers are read from the
@@ -36,14 +47,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::SystemTime;
 
-use super::super::ShortDigest;
-use super::super::list::{ServiceChip, StackCard};
+use super::super::list::{Ago, ServiceChip, StackCard};
+use super::super::{ShortDigest, When};
 use super::usage::{StackUsage, UsageCells, UsageLimits};
 use crate::health::{CheckSpec, HealthStatus};
-use crate::orchestrator::{ServiceState, ServiceStatus, StackStatus};
+use crate::orchestrator::{Operator, ServiceState, ServiceStatus, StackStatus};
 use crate::runtime::{ContainerId, ContainerInfo, PublishedPort, label};
 use crate::stack::{Limits, Service, Stack};
 use crate::stats::ContainerUsage;
+use crate::web::containers::Containers;
 use crate::web::terminals::Terminals;
 use crate::web::ui::Uptime;
 use crate::web::ui::{Pill, Tone};
@@ -81,6 +93,20 @@ impl From<Vec<ContainerInfo>> for StackContainers {
     }
 }
 
+impl StackContainers {
+    /// The managed containers of `stack`, or why they cannot be listed (logged).
+    pub async fn list(containers: &Containers, stack: &str) -> Result<Self, String> {
+        containers
+            .of_stack(stack)
+            .await
+            .map(Self::from)
+            .map_err(|err| {
+                tracing::error!(stack = %stack, error = %err, "listing the stack's containers failed");
+                err.to_string()
+            })
+    }
+}
+
 impl Placed {
     /// Its CPU and memory cells, from `usage`.
     fn cells(&self, usage: &StackUsage<'_>) -> UsageCells {
@@ -89,9 +115,11 @@ impl Placed {
 }
 
 impl StackContainers {
-    /// The container that runs `service`: the one of the generation it runs.
+    /// The container of the generation `service` runs, or is stopped at (kept, exited).
     fn current(&self, service: &ServiceStatus) -> Option<&Placed> {
-        let ServiceState::Running { generation, .. } = service.state else {
+        let (ServiceState::Running { generation, .. } | ServiceState::Stopped { generation, .. }) =
+            service.state
+        else {
             return None;
         };
         self.of(&service.name)
@@ -118,7 +146,10 @@ impl StackContainers {
             let status_of = status.services.iter().find(|s| s.name == service);
             let current = status_of.and_then(|s| self.current(s));
             let running = match status_of.map(|s| &s.state) {
-                Some(ServiceState::Running { generation, .. }) => Some(*generation),
+                Some(
+                    ServiceState::Running { generation, .. }
+                    | ServiceState::Stopped { generation, .. },
+                ) => Some(*generation),
                 _ => None,
             };
             live.extend(self.of(service).map(|c| LogCandidate {
@@ -162,6 +193,57 @@ pub struct ServiceTable {
     pub containers: usize,
     /// Why the containers could not be listed.
     pub error: Option<String>,
+    /// Why Stop, Start and Restart are disabled: a deployment of the stack is active or
+    /// queued (ADR-0077 §5).
+    pub busy: Option<String>,
+}
+
+/// The services card as its own template, so an action on a service can send it again in
+/// place of the one on the page (`hx-swap-oob`).
+#[derive(Debug, askama::Template)]
+#[template(path = "stack_services.html")]
+pub struct ServicesCard {
+    pub table: ServiceTable,
+    /// Whether a service uses a third-party image, for the card's note on pinned tags.
+    third_party: bool,
+    /// The session's CSRF token, for the action forms to work without JavaScript.
+    csrf: String,
+    now: SystemTime,
+    /// Sent to replace the card on the page out of band.
+    oob: bool,
+}
+
+impl ServicesCard {
+    /// The card of `status`'s `table`, its forms carrying `csrf`, as of `now`.
+    pub fn new(status: &StackStatus, table: ServiceTable, csrf: &str, now: SystemTime) -> Self {
+        Self {
+            table,
+            third_party: status.services.iter().any(|s| !s.ci_built),
+            csrf: csrf.to_owned(),
+            now,
+            oob: false,
+        }
+    }
+
+    /// The card to replace the one on the page, out of band.
+    pub fn out_of_band(mut self) -> Self {
+        self.oob = true;
+        self
+    }
+
+    /// The region an action's confirmation and result go to, beside the card.
+    pub fn result_id(&self) -> &'static str {
+        Controls::RESULT
+    }
+
+    fn now(&self) -> SystemTime {
+        self.now
+    }
+
+    /// The id of the note saying why the actions wait, which their disabled buttons point to.
+    fn busy_id(&self) -> Option<String> {
+        self.table.busy.as_ref().map(|_| "services-busy".to_owned())
+    }
 }
 
 impl ServiceTable {
@@ -218,7 +300,101 @@ impl ServiceTable {
             orphans,
             containers: containers.0.len(),
             error,
+            busy: Controls::busy(status),
         }
+    }
+
+    /// The table with `blocked`, the stopped dependencies that hold each stopped service's
+    /// Start back (by service; one without an entry may start).
+    pub fn blocked(mut self, blocked: &BTreeMap<String, Vec<String>>) -> Self {
+        for row in &mut self.rows {
+            if let (Controls::Stopped { blocked: held }, Some(by)) =
+                (&mut row.controls, blocked.get(&row.name))
+            {
+                held.clone_from(by);
+            }
+        }
+        self
+    }
+}
+
+/// What a service's row offers of Stop, Start and Restart (ADR-0077).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Controls {
+    /// Never deployed: there is nothing to stop or start.
+    None,
+    /// Deployed and not stopped: Stop and Restart.
+    Running,
+    /// Stopped: Start, held back while `blocked`, its stopped dependencies, is not empty.
+    Stopped { blocked: Vec<String> },
+}
+
+impl Controls {
+    /// The id of the region confirmations and results go to.
+    pub const RESULT: &str = "service-result";
+
+    fn of(service: &ServiceStatus) -> Self {
+        match service.state {
+            ServiceState::Running { .. } => Self::Running,
+            ServiceState::Stopped { .. } => Self::Stopped {
+                blocked: Vec::new(),
+            },
+            ServiceState::AwaitingFirstDigest | ServiceState::NotDeployed => Self::None,
+        }
+    }
+
+    /// Why the actions wait: the stack's deployment running or queued, if one is.
+    fn busy(status: &StackStatus) -> Option<String> {
+        let what = match (status.active, status.queued) {
+            (Some((id, _)), Some(queued)) => {
+                format!("deployment #{id} and the queued #{queued} have")
+            }
+            (Some((id, _)), None) | (None, Some(id)) => format!("deployment #{id} has"),
+            (None, None) => return None,
+        };
+        Some(format!(
+            "Stop, start and restart wait until {what} finished."
+        ))
+    }
+
+    /// Why Start is held back, in the words of its refusal: `db is stopped; start it first`.
+    pub fn held_back(&self, service: &str) -> Option<String> {
+        match self {
+            Self::Stopped { blocked } if !blocked.is_empty() => Some(
+                crate::orchestrator::OrchestratorError::DependencyStopped {
+                    service: service.to_owned(),
+                    stopped: blocked.clone(),
+                }
+                .to_string(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Who stopped a service and when, for its row (ADR-0077 §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedView {
+    /// `stopped by @octocat`, or `stopped` without a login.
+    pub by: String,
+    /// `5 min ago`, and the time itself for the tooltip.
+    pub ago: String,
+    pub at: String,
+}
+
+impl StoppedView {
+    fn of(service: &ServiceStatus, now: SystemTime) -> Option<Self> {
+        let ServiceState::Stopped { since, by, .. } = &service.state else {
+            return None;
+        };
+        Some(Self {
+            by: match by {
+                Some(by) => format!("stopped by {}", Operator::from(by.as_str())),
+                None => "stopped".to_owned(),
+            },
+            ago: Ago::since(*since, now).to_string(),
+            at: When(*since).to_string(),
+        })
     }
 }
 
@@ -305,6 +481,12 @@ pub struct ServiceRow {
     pub usage: Option<UsageCells>,
     /// The service's containers of other generations.
     pub others: Vec<ContainerRow>,
+    /// Who stopped it and when, while it is stopped (ADR-0077).
+    pub stopped: Option<StoppedView>,
+    /// Stop, Start and Restart.
+    pub controls: Controls,
+    /// Where its actions post: `/stacks/{stack}/services/{service}`, then the action.
+    pub actions: String,
 }
 
 impl ServiceRow {
@@ -319,8 +501,12 @@ impl ServiceRow {
         now: SystemTime,
     ) -> Self {
         let current = containers.current(service);
+        let stopped = StoppedView::of(service, now);
         let (generation, digest) = match &service.state {
-            ServiceState::Running { generation, digest } => (Some(*generation), Some(digest)),
+            ServiceState::Running { generation, digest }
+            | ServiceState::Stopped {
+                generation, digest, ..
+            } => (Some(*generation), Some(digest)),
             _ => (None, None),
         };
         let (state, detail) = Self::state(service, deploying, current.map(|c| &c.info), listed);
@@ -358,7 +544,11 @@ impl ServiceRow {
                 .map(ToString::to_string)
                 .collect(),
             files: declared.active.map_or(0, |s| s.files.len()),
-            check: declared.in_effect.map(CheckView::from),
+            // A stopped service is not probed; what Start will check is beside the point.
+            check: declared
+                .in_effect
+                .filter(|_| stopped.is_none())
+                .map(CheckView::from),
             limits: declared
                 .in_effect
                 .filter(|s| !s.limits.is_empty())
@@ -379,13 +569,20 @@ impl ServiceRow {
             transfer: current
                 .filter(|c| c.info.state.is_running())
                 .map(|_| Terminals::files_url(stack, &service.name)),
-            usage: current.map(|c| c.cells(usage)),
+            // A stopped container has no usage sample (ADR-0066 samples running ones).
+            usage: current
+                .filter(|_| stopped.is_none())
+                .map(|c| c.cells(usage)),
             others,
+            controls: Controls::of(service),
+            actions: format!("/stacks/{stack}/services/{}", service.name),
+            stopped,
         }
     }
 
-    /// The pill, with what is behind it as its tooltip, and that detail. Crash looping comes
-    /// first, then a stopped container the reconciler holds back for its dependencies (unless a
+    /// The pill, with what is behind it as its tooltip, and that detail. A service the operator
+    /// stopped is stopped, whatever else holds (a deployment keeps it so, ADR-0077 §3). Then
+    /// crash looping, then a stopped container the reconciler holds back for its dependencies (unless a
     /// deploy moves the service: the reconciler leaves a busy stack alone, so what it waits
     /// for is stale), then failing probes, then a deploy that moves the service, then whether
     /// its container runs. `listed` says whether the containers could be listed, so whether a
@@ -408,6 +605,13 @@ impl ServiceRow {
     ) -> (Pill, String) {
         let health = service.health.detail();
         match &service.state {
+            ServiceState::Stopped { by, .. } => (
+                Tone::Neutral.pill("stopped"),
+                match by {
+                    Some(by) => format!("stopped by {} until Start", Operator::from(by.as_str())),
+                    None => "stopped until Start".to_owned(),
+                },
+            ),
             _ if service.is_crash_looping() => {
                 let mut detail = format!("restarted {} times", service.restarts.restarts);
                 if let Some(last) = &service.restarts.last_exit {
@@ -453,13 +657,15 @@ impl ServiceRow {
                 Tone::Progress.pill("deploying"),
                 "a deployment is moving it to a new generation".to_owned(),
             ),
+            // "stopped" is the operator's Stop alone (ADR-0077): a container that is not
+            // running without one is "not running", whatever its state.
             ServiceState::Running { generation, .. } => match current {
                 Some(info) if !info.state.is_running() => (
-                    Tone::Neutral.pill("stopped"),
+                    Tone::Neutral.pill("not running"),
                     format!("container {}", info.state),
                 ),
                 None if listed => (
-                    Tone::Neutral.pill("stopped"),
+                    Tone::Neutral.pill("not running"),
                     format!("no container of generation {generation}"),
                 ),
                 _ => match service.health.status {
@@ -477,11 +683,10 @@ impl ServiceRow {
                 Tone::Neutral.pill("waiting"),
                 "awaiting its first digest".to_owned(),
             ),
-            ServiceState::Stopped { .. } => (
-                Tone::Neutral.pill("stopped"),
-                "stopped by the operator until Start".to_owned(),
+            ServiceState::NotDeployed => (
+                Tone::Neutral.pill("not deployed"),
+                "not deployed".to_owned(),
             ),
-            ServiceState::NotDeployed => (Tone::Neutral.pill("stopped"), "not deployed".to_owned()),
         }
     }
 }
@@ -961,7 +1166,7 @@ mod tests {
 
         // With one, a service that has no container of its generation is not running.
         let (html, detail) = ServiceRow::state(api, false, None, true);
-        assert!(html.to_string().contains(">stopped</span>"), "{html}");
+        assert!(html.to_string().contains(">not running</span>"), "{html}");
         assert_eq!(detail, "no container of generation 2");
         let running = container("api", 2, ContainerState::Running);
         let (html, _) = ServiceRow::state(api, false, Some(&running), true);
@@ -969,7 +1174,7 @@ mod tests {
 
         let exited = container("api", 2, ContainerState::Exited(Some(1)));
         let (html, detail) = pill(api, false, Some(&exited));
-        assert!(html.contains(">stopped</span>"), "{html}");
+        assert!(html.contains(">not running</span>"), "{html}");
         assert_eq!(detail, "container exited (1)");
 
         let (html, _) = pill(api, true, None);

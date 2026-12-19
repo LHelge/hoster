@@ -1,9 +1,16 @@
 //! `GET /stacks`: every stack as a card, under a status filter (ADR-0054, epic 8bf).
 //!
-//! Each stack gets one [`Condition`] (deploying, failed, degraded, running, or not deployed yet),
-//! shown as its pill and counted in the filter above the cards. The filter is a row of links
-//! that set `?status=`; the page is rendered on the server for the chosen condition, so it needs
-//! no JavaScript. An unknown `status` shows every stack.
+//! Each stack gets one [`Condition`] (deploying, failed, degraded, running, stopped, or not
+//! deployed yet), shown as its pill and counted in the filter above the cards. The filter is a
+//! row of links that set `?status=`; the page is rendered on the server for the chosen
+//! condition, so it needs no JavaScript. An unknown `status` shows every stack.
+//!
+//! A service the operator stopped (ADR-0077 §6) is neutral: it is left out of the condition, so
+//! it never makes a stack degraded and never hides another service's problem, and the stack
+//! shows how many are stopped in a neutral "N stopped" pill beside its condition ([`Standing`]).
+//! A stack whose services are all stopped is in the condition "stopped". The "stopped" filter
+//! lists every stack with a stopped service, whatever its condition; the other filters each
+//! list one condition.
 //!
 //! A card shows the stack's revision and content hash, its running or latest deployment (with
 //! the commit and repository of a webhook deploy's OIDC provenance, ADR-0047), its services as
@@ -31,9 +38,9 @@ use serde::Deserialize;
 
 use super::{DeploymentView, Outcome, ShortDigest, StackView, Stacks, When};
 use crate::health::HealthStatus;
-use crate::orchestrator::{ServiceState, ServiceStatus, StackStatus};
+use crate::orchestrator::{Operator, ServiceState, ServiceStatus, StackStatus};
 use crate::runtime::{ContainerInfo, label};
-use crate::stack::Stack;
+use crate::stack::{Counted, Stack};
 use crate::stats::{Elapsed, Range, ScopeHistory, Stats, TrafficHistory, TrafficTotals};
 use crate::store::{Deployment, DeploymentSource, DeploymentState, Timestamp};
 use crate::web::charts::Sparkline;
@@ -132,7 +139,7 @@ impl StackList {
         filter: Option<Condition>,
         now: SystemTime,
     ) -> Self {
-        let conditions: Vec<Condition> = stacks.iter().map(Condition::from).collect();
+        let conditions: Vec<Standing> = stacks.iter().map(Standing::from).collect();
         let filters = if stacks.is_empty() {
             Vec::new()
         } else {
@@ -141,28 +148,30 @@ impl StackList {
                 .filter_map(|condition| {
                     let count = conditions
                         .iter()
-                        .filter(|c| condition.is_none_or(|wanted| **c == wanted))
+                        .filter(|c| condition.is_none_or(|wanted| c.is(wanted)))
                         .count();
-                    // "not deployed" is rare; its link only shows while a stack is in it, or
-                    // while it is the filter chosen, so the chosen filter is always marked.
-                    (condition != Some(Condition::NotDeployed) || count > 0 || condition == filter)
-                        .then(|| FilterLink {
-                            label: condition.map_or_else(|| "all".to_owned(), |c| c.to_string()),
-                            href: condition.map_or_else(
-                                || "/stacks".to_owned(),
-                                |c| format!("/stacks?status={}", c.slug()),
-                            ),
-                            count,
-                            current: condition == filter,
-                        })
+                    // "stopped" and "not deployed" are rare; their links only show while a
+                    // stack is in them, or while one is the filter chosen, so the chosen filter
+                    // is always marked.
+                    let rare =
+                        matches!(condition, Some(Condition::Stopped | Condition::NotDeployed));
+                    (!rare || count > 0 || condition == filter).then(|| FilterLink {
+                        label: condition.map_or_else(|| "all".to_owned(), |c| c.to_string()),
+                        href: condition.map_or_else(
+                            || "/stacks".to_owned(),
+                            |c| format!("/stacks?status={}", c.slug()),
+                        ),
+                        count,
+                        current: condition == filter,
+                    })
                 })
                 .collect()
         };
         let cards = stacks
             .iter()
             .zip(conditions)
-            .filter(|(_, condition)| filter.is_none_or(|wanted| *condition == wanted))
-            .map(|(status, condition)| StackCard::new(status, condition, history, now))
+            .filter(|(_, standing)| filter.is_none_or(|wanted| standing.is(wanted)))
+            .map(|(status, standing)| StackCard::new(status, standing, history, now))
             .collect();
         StackList {
             layout,
@@ -235,17 +244,20 @@ pub enum Condition {
     Deploying,
     /// The latest deployment failed or was rejected.
     Failed,
+    /// The operator stopped every service (ADR-0077 §6): neutral, not a problem.
+    Stopped,
     /// Nothing runs yet, and nothing failed: a stack waiting for its first digest.
     NotDeployed,
 }
 
 impl Condition {
     /// Every condition, in the filter's order.
-    pub const ALL: [Condition; 5] = [
+    pub const ALL: [Condition; 6] = [
         Condition::Running,
         Condition::Degraded,
         Condition::Deploying,
         Condition::Failed,
+        Condition::Stopped,
         Condition::NotDeployed,
     ];
 
@@ -256,6 +268,7 @@ impl Condition {
             Condition::Degraded => "degraded",
             Condition::Deploying => "deploying",
             Condition::Failed => "failed",
+            Condition::Stopped => "stopped",
             Condition::NotDeployed => "not-deployed",
         }
     }
@@ -293,13 +306,15 @@ impl From<Condition> for Tone {
             Condition::Degraded => Tone::Warn,
             Condition::Deploying => Tone::Progress,
             Condition::Failed => Tone::Fail,
-            Condition::NotDeployed => Tone::Neutral,
+            Condition::Stopped | Condition::NotDeployed => Tone::Neutral,
         }
     }
 }
 
 impl From<&StackStatus> for Condition {
-    /// A running deployment comes first, then a failed one, then the services.
+    /// A running deployment comes first, then a failed one, then the services the operator did
+    /// not stop (ADR-0077 §6): a stopped service is neither running nor missing, so it never
+    /// makes the stack degraded, and the others' problems show as they would without it.
     fn from(status: &StackStatus) -> Self {
         let last = status.last.as_ref().map(|last| last.state);
         if status.active.is_some() {
@@ -308,17 +323,21 @@ impl From<&StackStatus> for Condition {
         if status.flag.is_some() || last.is_some_and(|state| Tone::from(state) == Tone::Fail) {
             return Condition::Failed;
         }
-        let running = status
+        let live: Vec<&ServiceStatus> = status
             .services
+            .iter()
+            .filter(|s| !matches!(s.state, ServiceState::Stopped { .. }))
+            .collect();
+        let running = live
             .iter()
             .filter(|s| matches!(s.state, ServiceState::Running { .. }))
             .count();
-        let failing = status.services.iter().any(ServiceChip::failing);
-        if running == 0 && !failing {
+        let failing = live.iter().any(|s| ServiceChip::failing(s));
+        if live.is_empty() && !status.services.is_empty() {
+            Condition::Stopped
+        } else if running == 0 && !failing {
             Condition::NotDeployed
-        } else if failing
-            || running < status.services.len()
-            || last == Some(DeploymentState::LiveWithWarnings)
+        } else if failing || running < live.len() || last == Some(DeploymentState::LiveWithWarnings)
         {
             Condition::Degraded
         } else {
@@ -327,12 +346,67 @@ impl From<&StackStatus> for Condition {
     }
 }
 
+/// Where a stack stands: its [`Condition`], and how many of its services the operator stopped
+/// (ADR-0077 §6), which shows beside the condition as a neutral "N stopped" pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::web) struct Standing {
+    pub(in crate::web) condition: Condition,
+    pub(in crate::web) stopped: usize,
+}
+
+impl From<&StackStatus> for Standing {
+    fn from(status: &StackStatus) -> Self {
+        Self {
+            condition: Condition::from(status),
+            stopped: status.stopped,
+        }
+    }
+}
+
+/// A stack in `condition` with no service stopped.
+impl From<Condition> for Standing {
+    fn from(condition: Condition) -> Self {
+        Self {
+            condition,
+            stopped: 0,
+        }
+    }
+}
+
+impl Standing {
+    /// Whether the status filter `wanted` lists the stack: its condition, or "stopped" for
+    /// every stack with a stopped service.
+    pub(in crate::web) fn is(self, wanted: Condition) -> bool {
+        self.condition == wanted || (wanted == Condition::Stopped && self.stopped > 0)
+    }
+
+    /// The neutral "N stopped" pill, when the operator stopped any service.
+    pub(in crate::web) fn stopped_pill(self) -> Option<Pill> {
+        (self.stopped > 0).then(|| {
+            Tone::Neutral
+                .pill(format!("{} stopped", self.stopped))
+                .title(format!(
+                    "{} stopped by the operator until Start",
+                    Counted(self.stopped, "service")
+                ))
+        })
+    }
+
+    /// The pills: the condition's, then "N stopped". A stack whose services are all stopped
+    /// shows only the latter.
+    pub(in crate::web) fn pills(self) -> Vec<Pill> {
+        let condition = (self.condition != Condition::Stopped || self.stopped == 0)
+            .then(|| self.condition.pill());
+        condition.into_iter().chain(self.stopped_pill()).collect()
+    }
+}
+
 /// One stack's card.
 #[derive(Debug)]
 pub(super) struct StackCard {
     name: String,
     url: String,
-    condition: Condition,
+    standing: Standing,
     revision: u32,
     /// The active revision's content hash, shortened, and in full.
     hash: String,
@@ -357,7 +431,7 @@ impl StackCard {
     /// The card of `status`, with its traffic from `history` (`None` when it cannot be read).
     fn new(
         status: &StackStatus,
-        condition: Condition,
+        standing: Standing,
         history: Option<&TrafficHistory>,
         now: SystemTime,
     ) -> Self {
@@ -367,7 +441,7 @@ impl StackCard {
         StackCard {
             url: StackView::url(&status.name),
             name: status.name.clone(),
-            condition,
+            standing,
             revision: status.revision.revision,
             hash: hash.get(..12).unwrap_or(&hash).to_owned(),
             full_hash: hash.clone(),
@@ -399,9 +473,10 @@ impl StackCard {
             traffic: match history {
                 _ if routes.is_empty() => CardTraffic::NoRoutes,
                 None => CardTraffic::Unreadable,
-                Some(history) => {
-                    CardTraffic::Shown(RowTraffic::new(history.stack(&status.name), condition))
-                }
+                Some(history) => CardTraffic::Shown(RowTraffic::new(
+                    history.stack(&status.name),
+                    standing.condition,
+                )),
             },
             routes,
             updates: 0,
@@ -611,8 +686,12 @@ pub(super) struct ServiceChip {
 
 impl ServiceChip {
     fn new(service: &ServiceStatus, deploying: bool) -> Self {
+        // A deployment keeps a stopped service stopped (ADR-0077 §3), so it reads stopped
+        // while one runs.
         let (tone, word) = if Self::failing(service) {
             (Tone::Fail, "failing")
+        } else if matches!(service.state, ServiceState::Stopped { .. }) {
+            (Tone::Neutral, "stopped")
         } else if deploying {
             (Tone::Progress, "deploying")
         } else if matches!(service.state, ServiceState::Running { .. }) {
@@ -620,7 +699,8 @@ impl ServiceChip {
         } else if service.state == ServiceState::AwaitingFirstDigest {
             (Tone::Neutral, "waiting")
         } else {
-            (Tone::Neutral, "stopped")
+            // "stopped" is the operator's Stop alone (ADR-0077).
+            (Tone::Neutral, "not deployed")
         };
         let detail = match &service.state {
             ServiceState::Running { generation, digest } => {
@@ -631,9 +711,13 @@ impl ServiceChip {
                 };
                 format!("generation {generation}, {}, {health}", ShortDigest(digest))
             }
-            ServiceState::Stopped { generation, .. } => {
-                format!("generation {generation}, stopped by the operator")
-            }
+            ServiceState::Stopped { generation, by, .. } => match by {
+                Some(by) => format!(
+                    "generation {generation}, stopped by {} until Start",
+                    Operator::from(by.as_str())
+                ),
+                None => format!("generation {generation}, stopped until Start"),
+            },
             ServiceState::AwaitingFirstDigest => "awaiting its first digest".to_owned(),
             ServiceState::NotDeployed => "not deployed".to_owned(),
         };

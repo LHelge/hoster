@@ -1,5 +1,6 @@
 //! The frame every stack page shares (ADR-0054, epic 8bf): the `~/stacks/<name>[/tab]`
-//! breadcrumb, the stack's name with its [`Condition`] pill, a mono line with the active revision
+//! breadcrumb, the stack's name with its [`Condition`] pill (and "N stopped" beside it when the
+//! operator stopped services, ADR-0077 §6), a mono line with the active revision
 //! and the running, last and queued deployments, the header actions, and the tab bar.
 //!
 //! The actions are **Redeploy**, which redeploys the stack's latest deployment that went live
@@ -15,7 +16,7 @@
 use std::fmt;
 use std::time::SystemTime;
 
-use super::list::{Ago, Condition, LastDeploy, ServiceChip};
+use super::list::{Ago, Condition, LastDeploy, ServiceChip, Standing};
 use super::overview::StackView;
 use super::{DeploymentView, Stacks, When};
 use crate::orchestrator::{ServiceState, ServiceStatus, StackStatus};
@@ -99,7 +100,8 @@ pub struct StackHeader {
     pub(super) name: String,
     pub(super) url: String,
     pub(super) tab: Tab,
-    pub(super) pill: Pill,
+    /// The condition with how many services are up, then "N stopped" when any is.
+    pub(super) pills: Vec<Pill>,
     pub(super) revision: u32,
     /// The active revision's content hash, shortened, and in full.
     pub(super) hash: String,
@@ -126,14 +128,13 @@ impl StackHeader {
     /// The header of `status`'s `tab`. `live` is the stack's latest deployment that went live,
     /// the one "Redeploy" redeploys; without one there is no Redeploy button.
     pub fn new(status: &StackStatus, tab: Tab, live: Option<&Deployment>, now: SystemTime) -> Self {
-        let condition = Condition::from(status);
         let hash = status.revision.hash.to_string();
         let active_id = status.active.map(|(id, _)| id);
         StackHeader {
             url: StackView::url(&status.name),
             name: status.name.clone(),
             tab,
-            pill: Tone::from(condition).pill(format!("{condition} · {}", Up::of(&status.services))),
+            pills: Self::pills(status),
             revision: status.revision.revision,
             hash: hash.get(..12).unwrap_or(&hash).to_owned(),
             full_hash: hash.clone(),
@@ -158,6 +159,17 @@ impl StackHeader {
             third_party: status.services.iter().any(|s| !s.ci_built),
             deployment: None,
         }
+    }
+
+    /// The condition's pill with how many of the services the operator did not stop are up,
+    /// then the neutral "N stopped" (alone when every service is stopped).
+    fn pills(status: &StackStatus) -> Vec<Pill> {
+        let standing = Standing::from(status);
+        let condition = standing.condition;
+        let up = (condition != Condition::Stopped || standing.stopped == 0).then(|| {
+            Tone::from(condition).pill(format!("{condition} · {}", Up::of(&status.services)))
+        });
+        up.into_iter().chain(standing.stopped_pill()).collect()
     }
 
     /// The header with `terminals`, what the Redeploy button may do to open terminals, added
@@ -296,15 +308,21 @@ struct Up {
 }
 
 impl Up {
+    /// Of `services`, those the operator did not stop (ADR-0077 §6), and how many of them run
+    /// and pass.
     fn of(services: &[ServiceStatus]) -> Self {
-        Up {
-            up: services
+        let live = || {
+            services
                 .iter()
+                .filter(|s| !matches!(s.state, ServiceState::Stopped { .. }))
+        };
+        Up {
+            up: live()
                 .filter(|s| {
                     matches!(s.state, ServiceState::Running { .. }) && !ServiceChip::failing(s)
                 })
                 .count(),
-            total: services.len(),
+            total: live().count(),
         }
     }
 }

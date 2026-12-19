@@ -1508,3 +1508,37 @@ async fn a_terminal_over_a_real_websocket() {
     );
     server.abort();
 }
+
+/// Stop and Restart end the terminals open in what they stop (ADR-0077 §1, §4): their
+/// confirmations say so, and say nothing while none is open.
+#[tokio::test]
+async fn stopping_or_restarting_a_service_warns_of_the_terminals_it_ends() {
+    let h = Harness::new().await;
+    let confirm = async |action: &str| {
+        let response = h
+            .app
+            .send(post(
+                &format!("/stacks/notes/services/api/{action}"),
+                &h.browser,
+                FORM,
+                encoded(&[]),
+            ))
+            .await;
+        crate::web::stacks::tests::body(response).await
+    };
+    for action in ["stop", "restart"] {
+        let html = confirm(action).await;
+        assert!(html.contains(r#"class="confirm-box"#), "{action}: {html}");
+        assert!(!html.contains("plan-terminals"), "{action}: {html}");
+    }
+
+    let (_one, _) = h.running().await;
+    let note =
+        r#"<p class="plan-hint plan-terminals" role="note">1 terminal open in api will end.</p>"#;
+    for action in ["stop", "restart"] {
+        let html = confirm(action).await;
+        assert!(html.contains(note), "{action}: {html}");
+    }
+    // Neither confirmation stopped or restarted anything.
+    assert!(h.app.stacks.calls().is_empty());
+}

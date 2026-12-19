@@ -23,7 +23,8 @@
 //! is in `overview.rs`, under the header and tab bar every stack page shares (`frame.rs`), and
 //! its logs tab in `logs.rs`. The deployment history, live progress and "redeploy this one" are
 //! in `deployments.rs`. Deleting one kept volume from the danger zone (ADR-0077 §7) is in
-//! `volumes.rs`.
+//! `volumes.rs`; stopping, starting and restarting one service from the services card
+//! (ADR-0077 §1–§5) in `controls.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -43,10 +44,10 @@ use super::auth::Session;
 use super::pages::{FlashKind, Layout, Page, Section, Shell};
 use super::terminals::Terminals;
 use crate::orchestrator::{
-    ApplyOutcome, ApplyPreview, CheckReport, DeployOutcome, Operator, Orchestrator,
+    ApplyOutcome, ApplyPreview, CheckOutcome, CheckReport, DeployOutcome, Operator, Orchestrator,
     OrchestratorError, RemoveOutcome, RemoveStack, SecretChange, StackSecret, StackStatus,
-    StackUpdates, StackVolume, UiEvent, UpdateChoice, UpdatePreview, VolumeDeletion, WebhookDeploy,
-    WebhookRead,
+    StackUpdates, StackVolume, StartOutcome, StopOutcome, UiEvent, UpdateChoice, UpdatePreview,
+    VolumeDeletion, WebhookDeploy, WebhookRead,
 };
 use crate::runtime::ContainerRuntime;
 use crate::secrets::{Redactor, SecretError, SecretValue};
@@ -171,6 +172,44 @@ pub trait StackControl: Send + Sync + 'static {
         stack: &str,
         id: DeploymentId,
     ) -> Result<DeployOutcome, OrchestratorError>;
+
+    /// See [`Orchestrator::stop_dependents`].
+    async fn stop_dependents(
+        &self,
+        stack: &str,
+        service: &str,
+    ) -> Result<Vec<String>, OrchestratorError>;
+
+    /// See [`Orchestrator::stopped_dependencies`].
+    async fn stopped_dependencies(
+        &self,
+        stack: &str,
+        service: &str,
+    ) -> Result<Vec<String>, OrchestratorError>;
+
+    /// See [`Orchestrator::stop_service`]; done `by` the signed-in operator.
+    async fn stop_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<StopOutcome, OrchestratorError>;
+
+    /// See [`Orchestrator::start_service`]; done `by` the signed-in operator.
+    async fn start_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<StartOutcome, OrchestratorError>;
+
+    /// See [`Orchestrator::restart_service`]; done `by` the signed-in operator.
+    async fn restart_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<CheckOutcome, OrchestratorError>;
 
     /// See [`Orchestrator::subscribe`].
     fn subscribe(&self) -> broadcast::Receiver<UiEvent>;
@@ -348,6 +387,49 @@ impl<R: ContainerRuntime> StackControl for Arc<Orchestrator<R>> {
         id: DeploymentId,
     ) -> Result<DeployOutcome, OrchestratorError> {
         Orchestrator::rollback(self, stack, id).await
+    }
+
+    async fn stop_dependents(
+        &self,
+        stack: &str,
+        service: &str,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        Orchestrator::stop_dependents(self, stack, service).await
+    }
+
+    async fn stopped_dependencies(
+        &self,
+        stack: &str,
+        service: &str,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        Orchestrator::stopped_dependencies(self, stack, service).await
+    }
+
+    async fn stop_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<StopOutcome, OrchestratorError> {
+        self.by(by).stop_service(stack, service).await
+    }
+
+    async fn start_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<StartOutcome, OrchestratorError> {
+        self.by(by).start_service(stack, service).await
+    }
+
+    async fn restart_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<CheckOutcome, OrchestratorError> {
+        self.by(by).restart_service(stack, service).await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<UiEvent> {
@@ -1090,6 +1172,7 @@ pub struct ErrorPage {
 }
 
 mod apply;
+mod controls;
 mod deployments;
 mod editor_help;
 mod environment;
@@ -1102,7 +1185,7 @@ mod volumes;
 
 use apply::{ApplyFailed, ApplyPage, Attempt, BaseRevision, LiveCheck, PreviewView, ReresolveView};
 pub use deployments::DeploymentView;
-pub(super) use list::{Ago, Condition, LastDeploy, RowTraffic, TrafficLine};
+pub(super) use list::{Ago, Condition, LastDeploy, RowTraffic, Standing, TrafficLine};
 pub(super) use overview::{StackView, UsageFeed};
 use updates::UpdatesCard;
 
