@@ -16,7 +16,9 @@
 //! - **Warnings**, v1's only alerting surface, as an alert list shown only while there are any.
 //! - **Charts**: responses by status as stacked bars and the p50/p95 response time as lines,
 //!   one bar or point per bucket of the range's bar plan ([`crate::web::charts`]).
-//! - **Stacks**: one row per stack with its [`Condition`] pill, healthy services out of all, its
+//! - **Stacks**: one row per stack with its [`Condition`] pill and, beside it, how many of its
+//!   services the operator stopped ("N stopped", ADR-0077 §6: neutral, never a warning, and left
+//!   out of the healthy count and the tiles), healthy services out of all the others, its
 //!   requests per minute over the last [`ScopeHistory::RATE_WINDOW`], p50, p95 and its 4xx and
 //!   5xx shares over the range, a sparkline of its requests over the range in the tone of its
 //!   condition, the restarts of its running services (ADR-0028), its deployments of the last
@@ -69,11 +71,11 @@ use super::events::RecentEvents;
 use super::icons::Icon;
 use super::pages::{Layout, Page, Section, Shell};
 use super::stacks::{
-    Condition, DeploymentView, LastDeploy, RowTraffic, StackView, Stacks, TrafficLine,
+    Condition, DeploymentView, LastDeploy, RowTraffic, StackView, Stacks, Standing, TrafficLine,
 };
 use super::ui::{CertState, Count, Kpi, Pill, Tone};
 use crate::health::HealthStatus;
-use crate::orchestrator::{ServiceState, ServiceStatus, StackStatus, UiEvent};
+use crate::orchestrator::{Operator, ServiceState, ServiceStatus, StackStatus, UiEvent};
 use crate::stack::Stack;
 use crate::stats::{
     CertExpiry, DeployStats, Elapsed, Range, ScopeHistory, Stats, StatusClass, TrafficHistory,
@@ -496,7 +498,10 @@ impl Overview {
         let summary = Condition::ALL
             .into_iter()
             .filter_map(|condition| {
-                let count = rows.iter().filter(|r| r.condition == condition).count();
+                let count = rows
+                    .iter()
+                    .filter(|r| r.standing.condition == condition)
+                    .count();
                 (count > 0).then(|| format!("{count} {condition}"))
             })
             .collect::<Vec<_>>()
@@ -853,10 +858,12 @@ struct StackRow {
     name: String,
     url: String,
     history_url: String,
-    condition: Condition,
+    /// Its condition, and how many services the operator stopped.
+    standing: Standing,
     /// "revision N: deploy failed: …" (ADR-0049).
     flag: Option<String>,
-    /// Running services that pass their health check (or have none yet), out of all.
+    /// Running services that pass their health check (or have none yet), out of all those the
+    /// operator did not stop.
     healthy: usize,
     services: usize,
     /// Each service in words, for the tooltip of the healthy count.
@@ -894,7 +901,8 @@ impl StackRow {
             .flat_map(BTreeMap::values)
             .any(|hosts| !hosts.is_empty());
         let seen = history.stacks().any(|(name, _)| name == status.name);
-        let condition = Condition::from(status);
+        let standing = Standing::from(status);
+        let condition = standing.condition;
         let running: Vec<&ServiceStatus> = status
             .services
             .iter()
@@ -904,10 +912,14 @@ impl StackRow {
             history_url: format!("{url}/deployments"),
             url,
             name: status.name.clone(),
-            condition,
+            standing,
             flag: status.flag.clone(),
             healthy: running.iter().filter(|s| !Self::failing(s)).count(),
-            services: status.services.len(),
+            services: status
+                .services
+                .iter()
+                .filter(|s| !matches!(s.state, ServiceState::Stopped { .. }))
+                .count(),
             health_detail: status
                 .services
                 .iter()
@@ -963,12 +975,14 @@ impl StackRow {
 
     /// A running service whose probe fails, or that keeps crashing (ADR-0028, ADR-0038).
     fn failing(service: &ServiceStatus) -> bool {
-        service.is_crash_looping() || service.health.status == HealthStatus::Unhealthy
+        service.is_crash_looping()
+            || (matches!(service.state, ServiceState::Running { .. })
+                && service.health.status == HealthStatus::Unhealthy)
     }
 
     /// A service's state in a word or two, for the healthy count's tooltip.
     fn health_word(service: &ServiceStatus) -> String {
-        match service.state {
+        match &service.state {
             ServiceState::Running { .. } if service.is_crash_looping() => {
                 "crash looping".to_owned()
             }
@@ -976,7 +990,10 @@ impl StackRow {
                 HealthStatus::Unknown => "running, not probed yet".to_owned(),
                 status => status.to_string(),
             },
-            ServiceState::Stopped { .. } => "stopped".to_owned(),
+            ServiceState::Stopped { by: Some(by), .. } => {
+                format!("stopped by {}", Operator::from(by.as_str()))
+            }
+            ServiceState::Stopped { by: None, .. } => "stopped".to_owned(),
             ServiceState::AwaitingFirstDigest => "awaiting its first digest".to_owned(),
             ServiceState::NotDeployed => "not deployed".to_owned(),
         }
@@ -1008,17 +1025,25 @@ impl StackRow {
                 .tone(Tone::Fail)
                 .title(title);
         };
-        let count = |condition| rows.iter().filter(|r| r.condition == condition).count();
-        let (running, degraded, deploying, failed, waiting) = (
+        let count = |condition| {
+            rows.iter()
+                .filter(|r| r.standing.condition == condition)
+                .count()
+        };
+        let (running, degraded, deploying, failed, stopped, waiting) = (
             count(Condition::Running),
             count(Condition::Degraded),
             count(Condition::Deploying),
             count(Condition::Failed),
+            count(Condition::Stopped),
             count(Condition::NotDeployed),
         );
         let mut sub = format!("{degraded} degraded · {deploying} deploying");
         if failed > 0 {
             sub.push_str(&format!(" · {failed} failed"));
+        }
+        if stopped > 0 {
+            sub.push_str(&format!(" · {stopped} stopped"));
         }
         if waiting > 0 {
             sub.push_str(&format!(" · {waiting} not deployed"));

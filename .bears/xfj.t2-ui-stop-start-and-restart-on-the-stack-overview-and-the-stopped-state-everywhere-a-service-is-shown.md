@@ -1,16 +1,17 @@
 ---
 id: xfj.t2
 title: "UI: Stop, Start and Restart on the stack overview, and the stopped state everywhere a service is shown"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:08:05.169378894Z"
-updated: "2026-12-18T23:08:05.169378894Z"
+updated: "2026-12-19T03:04:13.771693357Z"
 tags:
   - web
   - ui
 depends_on:
   - xfj.9v
   - xfj.yr
+attempts: 1
 ---
 
 ## Summary
@@ -26,9 +27,9 @@ The operator's side of the three service actions: buttons on each service row of
 - The event rows for the new kinds, the reminder's `service_still_stopped` included, read well on the Events page and the stack's feed (`templates/event_row.html`, `src/web/events.rs`).
 
 ## Acceptance
-- [ ] Web tests (`src/web/stacks/tests.rs`, `src/web/dashboard/tests.rs`): each POST refuses a missing CSRF token and an unknown service; the confirmation names the dependents and the open terminals; the buttons shown match the state (running, stopped, stopped with a stopped dependency, never deployed, stack busy); a stack with a stopped service and a crash-looping one shows both; stopped rows and the stack-level state render on the overview, the stacks list and the dashboard; the restart outcome and each refusal render; no inline script or style is added (CSP unchanged, ADR-0054)
-- [ ] The pages work with JavaScript off (forms post and redirect)
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass; `node --test` unaffected unless a script changed
+- [x] Web tests (`src/web/stacks/tests.rs`, `src/web/dashboard/tests.rs`): each POST refuses a missing CSRF token and an unknown service; the confirmation names the dependents and the open terminals; the buttons shown match the state (running, stopped, stopped with a stopped dependency, never deployed, stack busy); a stack with a stopped service and a crash-looping one shows both; stopped rows and the stack-level state render on the overview, the stacks list and the dashboard; the restart outcome and each refusal render; no inline script or style is added (CSP unchanged, ADR-0054)
+- [x] The pages work with JavaScript off (forms post and redirect)
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass; `node --test` unaffected unless a script changed
 
 ## References
 - ADR-0077 §1, §2, §4, §5, §6; ADR-0021; ADR-0031 (CSRF); ADR-0053; ADR-0054; ADR-0076 §5

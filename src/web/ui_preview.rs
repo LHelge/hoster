@@ -44,7 +44,8 @@ use crate::config::ConfigSource;
 use crate::health::{HealthStats, HealthStatus};
 use crate::notify::{Letterhead, Mail, Notice};
 use crate::orchestrator::{
-    CertStatus, ExitReason, MemoryLimit, RestartStats, ServiceState, ServiceStatus, StackStatus,
+    CertStatus, CheckOutcome, ExitReason, MemoryLimit, RestartStats, ServiceState, ServiceStatus,
+    StackStatus,
 };
 use crate::registry::{RegistryCheck, RegistryCredential};
 use crate::routing::{Owner, RouteEntry, RouteOwner, Target};
@@ -84,8 +85,33 @@ port = 8080
 
 [services.worker]
 image = "ghcr.io/acme/blog-worker"
+depends_on = ["web"]
 init = true
 limits = { memory = "256MiB", pids = 256, cpus = 0.5 }
+
+[services.cache]
+image = "docker.io/library/redis:7"
+"#;
+
+/// A stack the operator stopped whole (ADR-0077): its database, and with it the two services
+/// that depend on it.
+const CRM: &str = r#"version = 1
+name = "crm"
+
+[services.db]
+image = "docker.io/library/postgres:17"
+
+[services.app]
+image = "ghcr.io/acme/crm"
+depends_on = ["db"]
+
+[[services.app.routes]]
+host = "crm.example.com"
+port = 8080
+
+[services.worker]
+image = "ghcr.io/acme/crm-worker"
+depends_on = ["db"]
 "#;
 
 const SHOP: &str = r#"version = 1
@@ -262,6 +288,16 @@ impl Fixtures {
         }
     }
 
+    /// Stopped by `by` `age` ago (ADR-0077).
+    fn stopped(generation: u32, n: u8, by: &str, age: Duration) -> ServiceState {
+        ServiceState::Stopped {
+            generation,
+            digest: digest(n),
+            since: ago(age),
+            by: Some(by.into()),
+        }
+    }
+
     /// The OIDC claims of a webhook deploy of `notes` (ADR-0047).
     fn provenance() -> Provenance {
         Provenance {
@@ -318,6 +354,29 @@ impl Fixtures {
             40 * 60 * Duration::from_secs(1),
         );
         wiki_last.error = Some("health check of <app> timed out after 60 s".into());
+        let mut cache = Self::service(
+            "cache",
+            Self::stopped(4, 0xcc, "octocat", 3 * HOUR),
+            HealthStatus::Unknown,
+            0,
+            false,
+        );
+        cache.image = "docker.io/library/redis:7".into();
+        cache.ci_built = false;
+        let crm = |name: &str, n| {
+            let mut service = Self::service(
+                name,
+                Self::stopped(3, n, "lhelge", 26 * HOUR),
+                HealthStatus::Unknown,
+                0,
+                false,
+            );
+            if name == "db" {
+                service.image = "docker.io/library/postgres:17".into();
+                service.ci_built = false;
+            }
+            service
+        };
         let mut notes_last = Self::deployment("notes", 3, DeploymentState::Live, 2 * DAY);
         notes_last.source = DeploymentSource::Webhook;
         notes_last.provenance = Some(Self::provenance());
@@ -347,6 +406,7 @@ impl Fixtures {
                         6,
                         true,
                     ),
+                    cache,
                 ],
                 active: None,
                 queued: None,
@@ -357,7 +417,7 @@ impl Fixtures {
                     5 * HOUR,
                 )),
                 flag: None,
-                stopped: 0,
+                stopped: 1,
                 rejections: Vec::new(),
             },
             StackStatus {
@@ -410,6 +470,18 @@ impl Fixtures {
                     "revision 1: deploy failed: health check of <app> timed out after 60 s".into(),
                 ),
                 stopped: 0,
+                rejections: Vec::new(),
+            },
+            StackStatus {
+                name: "crm".into(),
+                committed: None,
+                revision: Self::revision("crm", 2, CRM),
+                services: vec![crm("app", 0x31), crm("db", 0x32), crm("worker", 0x33)],
+                active: None,
+                queued: None,
+                last: Some(Self::deployment("crm", 5, DeploymentState::Live, 3 * DAY)),
+                flag: None,
+                stopped: 3,
                 rejections: Vec::new(),
             },
             StackStatus {
@@ -674,6 +746,68 @@ impl Fixtures {
             meta: None,
         };
         vec![
+            // The service actions (ADR-0077), in the words of `StackEvents` and
+            // `StoppedEvents`.
+            Event {
+                stack: Some("blog".into()),
+                subject: Some("/stacks/blog".into()),
+                meta: Some("check failed · by @octocat".into()),
+                ..event(
+                    11,
+                    Duration::from_secs(20),
+                    EventKind::ServiceRestarted,
+                    Severity::Warning,
+                    "Restarted worker of blog, but its check did not pass: GET /healthz on container port 8080 answered 503 Service Unavailable",
+                )
+            },
+            Event {
+                stack: Some("crm".into()),
+                subject: Some("/stacks/crm".into()),
+                meta: Some("check passed · by @lhelge".into()),
+                ..event(
+                    10,
+                    Duration::from_secs(30),
+                    EventKind::ServiceStarted,
+                    Severity::Info,
+                    "Started db of crm; its check passed",
+                )
+            },
+            Event {
+                stack: Some("crm".into()),
+                subject: Some("/stacks/crm".into()),
+                meta: Some("by @lhelge".into()),
+                ..event(
+                    9,
+                    2 * HOUR,
+                    EventKind::ServiceStillStopped,
+                    Severity::Warning,
+                    "crm: db has been stopped for 24 hours (stopped by @lhelge)",
+                )
+            },
+            Event {
+                stack: Some("blog".into()),
+                subject: Some("/stacks/blog".into()),
+                meta: Some("stopped cache · by @octocat".into()),
+                ..event(
+                    8,
+                    3 * HOUR,
+                    EventKind::ServiceStopped,
+                    Severity::Info,
+                    "Stopped cache of blog",
+                )
+            },
+            Event {
+                stack: Some("crm".into()),
+                subject: Some("/stacks/crm".into()),
+                meta: Some("stopped db, app, worker · by @lhelge".into()),
+                ..event(
+                    7,
+                    26 * HOUR,
+                    EventKind::ServiceStopped,
+                    Severity::Info,
+                    "Stopped db of crm and its dependents app, worker",
+                )
+            },
             Event {
                 stack: Some("notes".into()),
                 subject: Some("/stacks/notes/deployments/41".into()),
@@ -1584,6 +1718,43 @@ impl Fixtures {
                 None,
                 40 * DAY,
             ),
+            // Stopped by the operator: kept, exited (ADR-0077).
+            (
+                "blog",
+                "cache",
+                4,
+                0xcc,
+                ContainerState::Exited(Some(0)),
+                None,
+                DAY,
+            ),
+            (
+                "crm",
+                "db",
+                3,
+                0x32,
+                ContainerState::Exited(Some(0)),
+                None,
+                5 * DAY,
+            ),
+            (
+                "crm",
+                "app",
+                3,
+                0x31,
+                ContainerState::Exited(Some(0)),
+                Some(20_021),
+                5 * DAY,
+            ),
+            (
+                "crm",
+                "worker",
+                3,
+                0x33,
+                ContainerState::Exited(Some(0)),
+                None,
+                5 * DAY,
+            ),
         ] {
             let generation = ServiceGeneration {
                 stack: stack.parse().unwrap(),
@@ -2333,6 +2504,21 @@ impl Session<'_> {
         format!("{}{escaped}{}", &page[..start], &page[end..])
     }
 
+    /// `page` after a service action's answer (ADR-0077): its message in the region beside
+    /// the services card, and the card it carries out of band in place of the page's.
+    fn swap_card(page: &str, response: &str) -> String {
+        const CARD: &str = "<section class=\"card\" id=\"services\"";
+        let Some(at) = response.find(CARD) else {
+            return Self::inject(page, "service-result", response);
+        };
+        let (message, card) = response.split_at(at);
+        let card = card.replace(" hx-swap-oob=\"outerHTML\"", "");
+        let start = page.find(CARD).expect("the services card");
+        let end = start + page[start..].find("</section>").unwrap() + "</section>".len();
+        let page = format!("{}{}{}", &page[..start], card.trim_end(), &page[end..]);
+        Self::inject(&page, "service-result", message)
+    }
+
     /// `page` with `fragment` as the content of the element whose id is `id`.
     fn inject(page: &str, id: &str, fragment: &str) -> String {
         let at = page
@@ -2428,7 +2614,14 @@ async fn ui_preview() {
         ("/", "Dashboard"),
         ("/stacks", "Stacks"),
         ("/stacks/notes", "Stack: notes (healthy, refused webhook)"),
-        ("/stacks/blog", "Stack: blog (crash looping)"),
+        (
+            "/stacks/blog",
+            "Stack: blog (crash looping, one service stopped)",
+        ),
+        (
+            "/stacks/crm",
+            "Stack: crm (every service stopped, Start held back by db)",
+        ),
         ("/stacks/shop", "Stack: shop (deploying, queued)"),
         ("/stacks/wiki", "Stack: wiki (deploy failed)"),
         (
@@ -2737,6 +2930,82 @@ async fn ui_preview() {
         "states/stack-volume-deleted.html",
         "Stack: kept volume deleted",
         &Session::inject(&shop, "volume-result", &deleted),
+    );
+    // The service actions (ADR-0077): the confirmations, a check that did not pass, the
+    // refusals, and a busy stack.
+    let blog = session.get("/stacks/blog", StatusCode::OK).await;
+    let confirm = session.post("/stacks/blog/services/web/stop", &[]).await;
+    preview.write(
+        "states/stack-stop-confirm.html",
+        "Stack: confirming a Stop that takes a dependent along",
+        &Session::inject(&blog, "service-result", &confirm),
+    );
+    let confirm = session
+        .post("/stacks/notes/services/api/restart", &[])
+        .await;
+    preview.write(
+        "states/stack-restart-confirm.html",
+        "Stack: confirming a Restart",
+        &Session::inject(&stack, "service-result", &confirm),
+    );
+    *app.stacks.service_check.lock().unwrap() = CheckOutcome::Failed(
+        "GET /healthz on container port 8080 answered 503 Service Unavailable".into(),
+    );
+    let restarted = session
+        .post("/stacks/notes/services/api/restart", &[("confirm", "api")])
+        .await;
+    preview.write(
+        "states/stack-restart-failed-check.html",
+        "Stack: a Restart whose check did not pass",
+        &Session::swap_card(&stack, &restarted),
+    );
+    let crm = session.get("/stacks/crm", StatusCode::OK).await;
+    let refused = session.post("/stacks/crm/services/app/start", &[]).await;
+    preview.write(
+        "states/stack-start-refused.html",
+        "Stack: Start refused while a dependency is stopped",
+        &Session::swap_card(&crm, &refused),
+    );
+    *app.stacks.service_check.lock().unwrap() = CheckOutcome::Passed;
+    let started = session.post("/stacks/crm/services/db/start", &[]).await;
+    preview.write(
+        "states/stack-started.html",
+        "Stack: db started; its dependents stay stopped",
+        &Session::swap_card(&crm, &started),
+    );
+    let stopped = session
+        .post("/stacks/blog/services/web/stop", &[("confirm", "web")])
+        .await;
+    preview.write(
+        "states/stack-stopped.html",
+        "Stack: web stopped, and with it worker",
+        &Session::swap_card(&blog, &stopped),
+    );
+    let shop = session.get("/stacks/shop", StatusCode::OK).await;
+    let busy = session
+        .post("/stacks/shop/services/storefront/restart", &[])
+        .await;
+    preview.write(
+        "states/stack-action-busy.html",
+        "Stack: an action refused while a deployment runs",
+        &Session::swap_card(&shop, &busy),
+    );
+    let response = session
+        .app
+        .send(
+            Request::post("/stacks/notes/services/api/stop")
+                .header("cookie", &session.browser.cookie)
+                .header("origin", crate::web::auth::tests::ORIGIN)
+                .header("content-type", FORM)
+                .body(Body::from(encoded(&[("csrf", &session.browser.csrf)])))
+                .unwrap(),
+        )
+        .await;
+    let html = Session::text(response).await;
+    preview.write(
+        "states/stack-stop-confirm-page.html",
+        "Stack: the Stop confirmation without JavaScript",
+        &html,
     );
     app.runtime.fail_always(
         Operation::ListManaged,

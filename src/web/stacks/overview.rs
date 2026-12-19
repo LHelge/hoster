@@ -38,13 +38,15 @@ use axum::response::{IntoResponse, Response};
 use self::figures::{Figures, Readings, RouteRow, StatusChart};
 #[cfg(test)]
 pub(super) use self::services::Role;
-pub(super) use self::services::{LogCandidate, StackContainers};
+pub(super) use self::services::{Controls, LogCandidate, ServicesCard, StackContainers};
 use self::services::{ServiceRow, ServiceTable};
 pub(in crate::web) use self::usage::UsageFeed;
 use super::frame::{StackHeader, Tab};
 use super::list::{StackCard, TrafficWindow};
 use super::{Outcome, Stacks, UpdatesCard, When};
-use crate::orchestrator::{InForce, StackSecret, StackStatus, StackVolume, VolumeStanding};
+use crate::orchestrator::{
+    InForce, ServiceState, StackSecret, StackStatus, StackVolume, VolumeStanding,
+};
 use crate::runtime::VolumeMount;
 use crate::stack::{ConfigFile, ContainerPath, FileSource, Ownership, Stack};
 use crate::stats::{Range, Stats};
@@ -62,6 +64,7 @@ impl Stacks {
         Extension(stats): Extension<Stats>,
         Extension(containers): Extension<Containers>,
         Extension(terminals): Extension<Terminals>,
+        Extension(session): Extension<Session>,
         shell: Shell,
         Path(name): Path<String>,
     ) -> Response {
@@ -71,11 +74,12 @@ impl Stacks {
             Err(outcome) => return outcome.page(layout),
         };
         let feed = StackFeed::new(stacks.clone(), &name);
-        let (volumes, secrets, events, updates) = tokio::join!(
+        let (volumes, secrets, events, updates, actions) = tokio::join!(
             stacks.0.stack_volumes(&name),
             stacks.0.secrets(&name),
             feed.read(),
-            stacks.0.stack_updates(&name)
+            stacks.0.stack_updates(&name),
+            stacks.actions(&status, &session)
         );
         // The card is left out when the updates cannot be read; the page still serves.
         let updates = updates
@@ -91,14 +95,7 @@ impl Stacks {
         // Only the "not set" mark of a file's secret needs them; the environment tab reports
         // a store that cannot be read.
         let secrets = secrets.ok();
-        let containers = containers
-            .of_stack(&name)
-            .await
-            .map(StackContainers::from)
-            .map_err(|err| {
-                tracing::error!(stack = %name, error = %err, "listing the stack's containers failed");
-                err.to_string()
-            });
+        let containers = StackContainers::list(&containers, &name).await;
         let ci_built: Vec<String> = status
             .services
             .iter()
@@ -117,9 +114,68 @@ impl Stacks {
                 containers,
                 events,
                 &Readings::of(&stats).await,
+                actions,
             ),
         })
         .into_response()
+    }
+
+    /// What the services card's action forms need for `status`: the session's CSRF token, and
+    /// for each stopped service the stopped dependencies that hold its Start back, as the
+    /// orchestrator answers (ADR-0077 §2). A service it cannot answer for is left out; its
+    /// Start says why when pressed.
+    pub(super) async fn actions(&self, status: &StackStatus, session: &Session) -> Actions {
+        let mut blocked = BTreeMap::new();
+        for service in &status.services {
+            if !matches!(service.state, ServiceState::Stopped { .. }) {
+                continue;
+            }
+            match self
+                .0
+                .stopped_dependencies(&status.name, &service.name)
+                .await
+            {
+                Ok(held) if held.is_empty() => {}
+                Ok(held) => {
+                    blocked.insert(service.name.clone(), held);
+                }
+                Err(err) => tracing::warn!(
+                    stack = %status.name,
+                    service = %service.name,
+                    error = %err,
+                    "cannot read what holds a stopped service back"
+                ),
+            }
+        }
+        Actions {
+            csrf: session.csrf_token().to_owned(),
+            blocked,
+        }
+    }
+
+    /// The services card of stack `name` as it is now, to send again after an action on one of
+    /// its services.
+    pub(super) async fn services_card(
+        &self,
+        name: &str,
+        containers: &Containers,
+        stats: &Stats,
+        session: &Session,
+    ) -> Result<ServicesCard, Outcome> {
+        let status = self.find(name).await?;
+        let actions = self.actions(&status, session).await;
+        let containers = StackContainers::list(containers, name).await;
+        let stack = status.revision.toml.parse::<Stack>().ok();
+        let now = std::time::SystemTime::now();
+        let table = ServiceTable::new(
+            &status,
+            stack.as_ref(),
+            containers,
+            stats.resources().stack(name),
+            now,
+        )
+        .blocked(&actions.blocked);
+        Ok(ServicesCard::new(&status, table, &actions.csrf, now))
     }
 
     /// `GET /stacks/{name}/events`: the overview's Recent events card as `text/event-stream`,
@@ -158,13 +214,22 @@ pub struct StackPage {
     deploy_terminals: Option<String>,
 }
 
+/// What the services card's action forms need (ADR-0077): the session's CSRF token, so they
+/// work without JavaScript, and the stopped dependencies holding each stopped service's Start
+/// back, by service.
+#[derive(Debug, Default)]
+pub(super) struct Actions {
+    csrf: String,
+    blocked: BTreeMap<String, Vec<String>>,
+}
+
 /// A stack's overview.
 #[derive(Debug)]
 pub struct StackView {
     name: String,
     url: String,
     /// The services, with the stack's containers.
-    services: ServiceTable,
+    services: ServicesCard,
     /// Whether any service takes its digest from deploys, so the deploy form has fields.
     deployable: bool,
     /// Refused webhook attempts, newest first (ADR-0047).
@@ -184,7 +249,6 @@ pub struct StackView {
     route_rows: Vec<RouteRow>,
     /// The stack's newest events.
     events: RecentEvents,
-    now: std::time::SystemTime,
 }
 
 impl StackView {
@@ -212,12 +276,7 @@ impl StackView {
 
     /// The services that take their digest from deploys.
     fn ci_built(&self) -> impl Iterator<Item = &ServiceRow> {
-        self.services.rows.iter().filter(|s| s.ci_built)
-    }
-
-    /// When the page was rendered, for the uptimes' tooltips.
-    fn now(&self) -> std::time::SystemTime {
-        self.now
+        self.services.table.rows.iter().filter(|s| s.ci_built)
     }
 
     /// The range of traffic history the overview shows, for the chart's heading (`1h`).
@@ -254,6 +313,7 @@ impl StackView {
     /// The services' names, for the danger zone's "one container per service".
     fn service_names(&self) -> String {
         self.services
+            .table
             .rows
             .iter()
             .map(|s| s.name.as_str())
@@ -274,20 +334,22 @@ impl StackView {
         containers: Result<StackContainers, String>,
         events: RecentEvents,
         readings: &Readings,
+        actions: Actions,
     ) -> Self {
         let stack = status.revision.toml.parse::<Stack>().ok();
         let usage = readings.resources.stack(&status.name);
-        let services = ServiceTable::new(status, stack.as_ref(), containers, usage, readings.now);
+        let table = ServiceTable::new(status, stack.as_ref(), containers, usage, readings.now)
+            .blocked(&actions.blocked);
+        let services = ServicesCard::new(status, table, &actions.csrf, readings.now);
         let figures = Figures::new(status, stack.as_ref(), readings);
         Self {
-            now: readings.now,
             kpis: figures.kpis,
             statuses: figures.statuses,
             route_rows: figures.routes,
             events,
             url: Self::url(&status.name),
             name: status.name.clone(),
-            deployable: services.rows.iter().any(|s| s.ci_built),
+            deployable: services.table.rows.iter().any(|s| s.ci_built),
             services,
             rejections: status.rejections.iter().map(RejectionView::from).collect(),
             routes: StackCard::routes(status),
@@ -596,6 +658,7 @@ mod tests {
             Ok(StackContainers::default()),
             RecentEvents::of_stack("notes", Some(Vec::new()), std::time::SystemTime::now()),
             &Readings::default(),
+            Actions::default(),
         );
         assert_eq!(view.service_names(), "api, storage");
         assert_eq!(view.ci_built().count(), 1);

@@ -355,6 +355,20 @@ impl WebApp {
             .route("/stacks", get(Stacks::list))
             .route("/stacks/{name}", get(Stacks::show))
             .route("/stacks/{name}/events", get(Stacks::events))
+            // The service actions answer with the services card, which needs the statistics
+            // and the containers (ADR-0077).
+            .route(
+                "/stacks/{name}/services/{service}/stop",
+                post(Stacks::stop_service),
+            )
+            .route(
+                "/stacks/{name}/services/{service}/start",
+                post(Stacks::start_service),
+            )
+            .route(
+                "/stacks/{name}/services/{service}/restart",
+                post(Stacks::restart_service),
+            )
             .layer(Extension(self.stats.clone()))
             .route("/stacks/{name}/logs", get(Stacks::logs))
             .route("/stacks/{name}/logs/stream", get(Stacks::logs_stream))

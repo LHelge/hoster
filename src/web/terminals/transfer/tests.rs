@@ -614,6 +614,30 @@ async fn an_upload_needs_the_csrf_token_and_the_admin_origin() {
         )
         .await;
     assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    // A valid token in the body never stands in for the origin check: a sibling subdomain
+    // (`same-site`, whose request carries the `SameSite=Lax` cookie, ADR-0076 §3), and a
+    // request that says where it comes from neither way, are refused as well.
+    for fetch_site in [Some("same-site"), None] {
+        let mut request = Request::post(UPLOAD).header(header::COOKIE, &h.browser.cookie);
+        if let Some(site) = fetch_site {
+            request = request.header("sec-fetch-site", site);
+        }
+        let request = request
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::from(multipart(
+                &[("csrf", &h.browser.csrf), ("dir", "/tmp")],
+                file,
+            )))
+            .unwrap();
+        assert_eq!(
+            h.app.send(request).await.status(),
+            StatusCode::FORBIDDEN,
+            "{fetch_site:?}"
+        );
+    }
     assert!(h.app.runtime.uploads().is_empty());
     assert!(h.spooled().is_empty());
 

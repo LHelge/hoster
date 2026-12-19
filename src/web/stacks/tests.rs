@@ -127,6 +127,10 @@ pub enum Call {
     Rollback(String, DeploymentId),
     /// A kept volume deleted: the stack and the volume's podman name.
     DeleteVolume(String, String),
+    /// A service stopped, started or restarted: the stack and the service.
+    StopService(String, String),
+    StartService(String, String),
+    RestartService(String, String),
 }
 
 /// The value the secret fakes hold; it must never appear in a page.
@@ -195,6 +199,8 @@ pub struct FakeStacks {
     pub check: Mutex<CheckReport>,
     /// The updates on offer, by stack.
     pub updates: Mutex<BTreeMap<String, StackUpdates>>,
+    /// What the check after a Start or Restart answers.
+    pub service_check: Mutex<CheckOutcome>,
 }
 
 impl Default for FakeStacks {
@@ -220,6 +226,7 @@ impl Default for FakeStacks {
             log: Mutex::new(Vec::new()),
             check: Mutex::new(CheckReport::default()),
             updates: Mutex::new(BTreeMap::new()),
+            service_check: Mutex::new(CheckOutcome::Passed),
         }
     }
 }
@@ -278,6 +285,111 @@ impl FakeStacks {
             .iter()
             .find(|s| s.name == stack)
             .cloned()
+    }
+
+    /// `stack`, refusing as the orchestrator does when its `service` cannot be acted on: an
+    /// unknown stack or service, one never deployed, or a deployment active or queued.
+    fn acting_on(&self, stack: &str, service: &str) -> Result<StackStatus, OrchestratorError> {
+        let status = self
+            .current(stack)
+            .ok_or_else(|| OrchestratorError::UnknownStack(stack.into()))?;
+        let found = status
+            .services
+            .iter()
+            .find(|s| s.name == service)
+            .ok_or_else(|| OrchestratorError::UnknownService(service.into()))?;
+        if !matches!(
+            found.state,
+            ServiceState::Running { .. } | ServiceState::Stopped { .. }
+        ) {
+            return Err(OrchestratorError::NotDeployed {
+                stack: stack.into(),
+                service: service.into(),
+            });
+        }
+        Ok(status)
+    }
+
+    /// The services `service` of `status` depends on (`up`) or that depend on it, transitively,
+    /// from the active revision's `depends_on`, in name order.
+    fn related(status: &StackStatus, service: &str, up: bool) -> Vec<String> {
+        let Ok(stack) = status.revision.toml.parse::<Stack>() else {
+            return Vec::new();
+        };
+        let edges: Vec<(String, String)> = stack
+            .services
+            .iter()
+            .flat_map(|(name, s)| {
+                s.depends_on
+                    .iter()
+                    .map(move |dep| (name.to_string(), dep.to_string()))
+            })
+            .collect();
+        let mut found = std::collections::BTreeSet::new();
+        let mut todo = vec![service.to_owned()];
+        while let Some(next) = todo.pop() {
+            for (dependent, dependency) in &edges {
+                let (from, to) = if up {
+                    (dependent, dependency)
+                } else {
+                    (dependency, dependent)
+                };
+                if *from == next && found.insert(to.clone()) {
+                    todo.push(to.clone());
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    fn is_stopped(status: &StackStatus, service: &str) -> bool {
+        status
+            .services
+            .iter()
+            .any(|s| s.name == service && matches!(s.state, ServiceState::Stopped { .. }))
+    }
+
+    fn busy(status: &StackStatus) -> Result<(), OrchestratorError> {
+        if status.active.is_some() || status.queued.is_some() {
+            return Err(OrchestratorError::StackBusy(status.name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Sets each of `services` of `stack` to `state`, keeping the generation and digest, and
+    /// counts the stopped ones again.
+    fn set_state(&self, stack: &str, services: &[String], stopped: bool, by: &Operator) {
+        let mut stacks = self.stacks.lock().unwrap();
+        let Some(status) = stacks.iter_mut().find(|s| s.name == stack) else {
+            return;
+        };
+        for service in &mut status.services {
+            if !services.contains(&service.name) {
+                continue;
+            }
+            let (generation, digest) = match &service.state {
+                ServiceState::Running { generation, digest }
+                | ServiceState::Stopped {
+                    generation, digest, ..
+                } => (*generation, digest.clone()),
+                _ => continue,
+            };
+            service.state = if stopped {
+                ServiceState::Stopped {
+                    generation,
+                    digest,
+                    since: Timestamp::now(),
+                    by: Some(by.to_string().trim_start_matches('@').to_owned()),
+                }
+            } else {
+                ServiceState::Running { generation, digest }
+            };
+        }
+        status.stopped = status
+            .services
+            .iter()
+            .filter(|s| matches!(s.state, ServiceState::Stopped { .. }))
+            .count();
     }
 }
 
@@ -692,6 +804,92 @@ impl StackControl for FakeStacks {
         })
     }
 
+    async fn stop_dependents(
+        &self,
+        stack: &str,
+        service: &str,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        let status = self.acting_on(stack, service)?;
+        Ok(Self::related(&status, service, false)
+            .into_iter()
+            .filter(|s| !Self::is_stopped(&status, s))
+            .collect())
+    }
+
+    async fn stopped_dependencies(
+        &self,
+        stack: &str,
+        service: &str,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        let status = self.acting_on(stack, service)?;
+        Ok(Self::related(&status, service, true)
+            .into_iter()
+            .filter(|s| Self::is_stopped(&status, s))
+            .collect())
+    }
+
+    async fn stop_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<StopOutcome, OrchestratorError> {
+        let status = self.acting_on(stack, service)?;
+        Self::busy(&status)?;
+        self.record(Call::StopService(stack.into(), service.into()));
+        self.acted(by);
+        let stopped: Vec<String> = std::iter::once(service.to_owned())
+            .chain(Self::related(&status, service, false))
+            .filter(|s| !Self::is_stopped(&status, s))
+            .collect();
+        self.set_state(stack, &stopped, true, by);
+        Ok(StopOutcome { stopped })
+    }
+
+    async fn start_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<StartOutcome, OrchestratorError> {
+        let status = self.acting_on(stack, service)?;
+        Self::busy(&status)?;
+        if !Self::is_stopped(&status, service) {
+            return Ok(StartOutcome::NotStopped);
+        }
+        let stopped = self.stopped_dependencies(stack, service).await?;
+        if !stopped.is_empty() {
+            return Err(OrchestratorError::DependencyStopped {
+                service: service.into(),
+                stopped,
+            });
+        }
+        self.record(Call::StartService(stack.into(), service.into()));
+        self.acted(by);
+        self.set_state(stack, &[service.to_owned()], false, by);
+        Ok(StartOutcome::Started(
+            self.service_check.lock().unwrap().clone(),
+        ))
+    }
+
+    async fn restart_service(
+        &self,
+        stack: &str,
+        service: &str,
+        by: &Operator,
+    ) -> Result<CheckOutcome, OrchestratorError> {
+        let status = self.acting_on(stack, service)?;
+        Self::busy(&status)?;
+        if Self::is_stopped(&status, service) {
+            return Err(OrchestratorError::ServiceStopped {
+                service: service.into(),
+            });
+        }
+        self.record(Call::RestartService(stack.into(), service.into()));
+        self.acted(by);
+        Ok(self.service_check.lock().unwrap().clone())
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<UiEvent> {
         self.events.subscribe()
     }
@@ -1029,7 +1227,7 @@ async fn stacks_list_shows_cards_with_services_revision_and_last_deploy() {
         "{html}"
     );
     assert!(
-        html.contains(r#"<li class="chip" title="not deployed"><span class="dot dot-neutral" aria-hidden="true"></span>storage <span class="chip-state chip-state-neutral">stopped</span><span class="visually-hidden">: not deployed</span></li>"#),
+        html.contains(r#"<li class="chip" title="not deployed"><span class="dot dot-neutral" aria-hidden="true"></span>storage <span class="chip-state chip-state-neutral">not deployed</span><span class="visually-hidden">: not deployed</span></li>"#),
         "{html}"
     );
     assert!(
@@ -1254,7 +1452,9 @@ async fn the_services_table_lists_the_containers_with_ports_and_uptime() {
         html.contains(r#"<td class="mono nowrap">internal</td>"#),
         "{html}"
     );
-    assert!(html.contains(">stopped</span>"), "{html}");
+    // "stopped" is the operator's Stop alone (ADR-0077).
+    assert!(html.contains(">not deployed</span>"), "{html}");
+    assert!(!html.contains(">stopped</span>"), "{html}");
     assert!(!html.contains("hoster-blog-web-g1"), "{html}");
     assert!(!html.contains("style="), "{html}");
 
@@ -5043,6 +5243,605 @@ mod stored_logs {
                 .get("/stacks/nope/logs/stream", Some(&browser.cookie))
                 .await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+}
+
+/// `notes` with a chain of dependencies for the service actions (ADR-0077): `db`, `api` on
+/// it (routed), `worker` on `api`, and `storage`, never deployed.
+const CHAIN: &str = r#"version = 1
+name = "notes"
+
+[services.db]
+image = "docker.io/library/postgres:17"
+
+[services.api]
+image = "ghcr.io/acme/notes-api"
+depends_on = ["db"]
+
+[[services.api.routes]]
+host = "notes.example.com"
+port = 8080
+
+[services.worker]
+image = "ghcr.io/acme/notes-worker"
+depends_on = ["api"]
+
+[services.storage]
+image = "docker.io/rustfs/rustfs:1.0.0"
+"#;
+
+/// A signed-in app whose `notes` runs [`CHAIN`]: db, api and worker running in generation 2.
+async fn chain_app() -> (TestApp, Browser) {
+    let app = TestApp::new().await;
+    {
+        let mut stacks = app.stacks.stacks.lock().unwrap();
+        let notes = &mut stacks[0];
+        notes.revision = revision("notes", 2, CHAIN);
+        notes.flag = None;
+        let running = |name: &str, n| ServiceStatus {
+            name: name.into(),
+            image: format!("ghcr.io/acme/notes-{name}"),
+            ci_built: true,
+            state: ServiceState::Running {
+                generation: 2,
+                digest: digest(n),
+            },
+            restarts: RestartStats::default(),
+            health: HealthStats::default(),
+            waiting_for: Vec::new(),
+        };
+        let storage = notes.services.pop().unwrap();
+        notes.services = vec![
+            running("db", 1),
+            running("api", 2),
+            running("worker", 3),
+            storage,
+        ];
+    }
+    let browser = app.sign_in().await;
+    (app, browser)
+}
+
+/// The services card's row of `service` in `html`.
+fn service_row<'a>(html: &'a str, service: &str) -> &'a str {
+    let start = html
+        .find(&format!(
+            r#"<span class="mono service-name">{service}</span>"#
+        ))
+        .unwrap_or_else(|| panic!("no row of {service}: {html}"));
+    let end = start + html[start..].find("</tbody>").unwrap();
+    &html[start..end]
+}
+
+/// The buttons of a row: (action, disabled by).
+fn controls_of(row: &str) -> Vec<(&str, Option<&str>)> {
+    row.match_indices(r#"<form class="inline-form row-form service-action""#)
+        .map(|(at, _)| {
+            let form = &row[at..at + row[at..].find("</form>").unwrap()];
+            let action = form
+                .split(r#"" hx-post=""#)
+                .next()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap();
+            let disabled = form
+                .split(r#" disabled aria-describedby=""#)
+                .nth(1)
+                .map(|rest| rest.split('"').next().unwrap());
+            (action, disabled)
+        })
+        .collect()
+}
+
+impl FakeStacks {
+    /// Marks `services` of `notes` stopped by @octocat, as a Stop would.
+    fn stop(&self, services: &[&str]) {
+        let services: Vec<String> = services.iter().map(|s| (*s).to_owned()).collect();
+        self.set_state("notes", &services, true, &Operator::from("octocat"));
+    }
+}
+
+#[tokio::test]
+async fn each_service_action_needs_the_csrf_token_and_a_known_service() {
+    let (app, browser) = chain_app().await;
+    for action in ["stop", "start", "restart"] {
+        let path = format!("/stacks/notes/services/api/{action}");
+        // Neither the header nor the form field.
+        let request = Request::post(&path)
+            .header(header::COOKIE, &browser.cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header("hx-request", "true")
+            .header(header::CONTENT_TYPE, FORM)
+            .body(Body::from(encoded(&[("confirm", "api")])))
+            .unwrap();
+        assert_eq!(
+            app.send(request).await.status(),
+            StatusCode::FORBIDDEN,
+            "{action}"
+        );
+        // A wrong token in the field.
+        let request = Request::post(&path)
+            .header(header::COOKIE, &browser.cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, FORM)
+            .body(Body::from(encoded(&[("csrf", "nope"), ("confirm", "api")])))
+            .unwrap();
+        assert_eq!(
+            app.send(request).await.status(),
+            StatusCode::FORBIDDEN,
+            "{action}"
+        );
+        // A valid token in the body never stands in for the origin check: a foreign origin,
+        // a sibling subdomain (`same-site`, whose request carries the `SameSite=Lax` cookie,
+        // ADR-0076 §3), and a request that says where it comes from neither way.
+        let body = encoded(&[("csrf", &browser.csrf), ("confirm", "api")]);
+        for (origin, fetch_site) in [
+            (Some("https://evil.example"), None),
+            (Some("https://evil.example"), Some("cross-site")),
+            (None, Some("same-site")),
+            (Some(ORIGIN), Some("same-site")),
+            (None, None),
+        ] {
+            let mut request = Request::post(&path).header(header::COOKIE, &browser.cookie);
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            if let Some(site) = fetch_site {
+                request = request.header("sec-fetch-site", site);
+            }
+            let request = request
+                .header(header::CONTENT_TYPE, FORM)
+                .body(Body::from(body.clone()))
+                .unwrap();
+            assert_eq!(
+                app.send(request).await.status(),
+                StatusCode::FORBIDDEN,
+                "{action} from {origin:?}, {fetch_site:?}"
+            );
+        }
+        // Without a session the guard sends the browser to log in.
+        let request = Request::post(&path)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, FORM)
+            .body(Body::from(encoded(&[("csrf", &browser.csrf)])))
+            .unwrap();
+        assert_ne!(app.send(request).await.status(), StatusCode::OK, "{action}");
+
+        for path in [
+            format!("/stacks/notes/services/ghost/{action}"),
+            format!("/stacks/ghost/services/api/{action}"),
+        ] {
+            let response = app
+                .send(post(
+                    &path,
+                    &browser,
+                    FORM,
+                    encoded(&[("confirm", "ghost")]),
+                ))
+                .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+    assert!(app.stacks.calls().is_empty(), "nothing was acted on");
+}
+
+#[tokio::test]
+async fn the_stop_confirmation_names_the_dependents_and_the_routes() {
+    let (app, browser) = chain_app().await;
+    let confirm = async |service: &str| {
+        let response = app
+            .send(post(
+                &format!("/stacks/notes/services/{service}/stop"),
+                &browser,
+                FORM,
+                encoded(&[]),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        body(response).await
+    };
+
+    let html = confirm("db").await;
+    assert!(
+        html.contains(r#"<div class="confirm-box confirm-danger">"#),
+        "{html}"
+    );
+    for line in [
+        "<p>Stopping db also stops api and worker. They stay stopped until you start each of them.</p>",
+        "<p>The routes of api answer 503 until each is started again.</p>",
+        "<p>The containers are kept, and a deploy meanwhile keeps them stopped.</p>",
+        r#"<ul class="redeploy" aria-label="Stopped along with db">"#,
+        "<li>api</li>",
+        "<li>worker</li>",
+        r#"<input type="hidden" name="confirm" value="db">"#,
+        r##"hx-post="/stacks/notes/services/db/stop" hx-target="#service-result""##,
+        "Stop db and 2 dependents</button>",
+    ] {
+        assert!(html.contains(line), "{line} in {html}");
+    }
+
+    let html = confirm("worker").await;
+    assert!(
+        html.contains(
+            "<p>worker stays stopped until you start it again; nothing else depends on it.</p>"
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("answer 503"), "worker has no route: {html}");
+    assert!(html.contains("Stop worker</button>"), "{html}");
+
+    // A dependent already stopped is not named again.
+    app.stacks.stop(&["worker"]);
+    let html = confirm("api").await;
+    assert!(
+        html.contains(
+            "<p>api stays stopped until you start it again; nothing else depends on it.</p>"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("<p>Its routes answer 503 until you start api again.</p>"),
+        "{html}"
+    );
+    assert!(
+        app.stacks.calls().is_empty(),
+        "a confirmation acts on nothing"
+    );
+
+    // Restart's confirmation says the service is down for a moment and the rest keep running.
+    let response = app
+        .send(post(
+            "/stacks/notes/services/api/restart",
+            &browser,
+            FORM,
+            encoded(&[]),
+        ))
+        .await;
+    let html = body(response).await;
+    assert!(html.contains(r#"<div class="confirm-box">"#), "{html}");
+    assert!(
+        html.contains("its routes answer 503 meanwhile.</p>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<p>The services that depend on it keep running.</p>"),
+        "{html}"
+    );
+    assert!(html.contains("Restart api</button>"), "{html}");
+    assert!(app.stacks.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_buttons_follow_each_services_state() {
+    let (app, browser) = chain_app().await;
+    let page = async || body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+
+    // Running: restart and stop; never deployed: none.
+    let html = page().await;
+    for service in ["db", "api", "worker"] {
+        assert_eq!(
+            controls_of(service_row(&html, service)),
+            [("restart", None), ("stop", None)],
+            "{service}"
+        );
+    }
+    assert_eq!(controls_of(service_row(&html, "storage")), []);
+    assert!(
+        html.contains(
+            r#"<div id="service-result" class="service-result" aria-live="polite"></div>"#
+        ),
+        "{html}"
+    );
+    // Each form carries the token for the JavaScript-off post.
+    assert!(
+        html.contains(&format!(
+            r#"<input type="hidden" name="csrf" value="{}">"#,
+            browser.csrf
+        )),
+        "{html}"
+    );
+
+    // Stopped: start, with who stopped it; a stopped dependency holds Start back, saying why.
+    app.stacks.stop(&["api", "worker"]);
+    let html = page().await;
+    let api = service_row(&html, "api");
+    assert_eq!(controls_of(api), [("start", None)]);
+    assert!(api.contains(">stopped</span>"), "{api}");
+    assert!(api.contains("stopped by @octocat"), "{api}");
+    let worker = service_row(&html, "worker");
+    assert_eq!(controls_of(worker), [("start", Some("start-why-worker"))]);
+    assert!(
+        worker.contains(r#"id="start-why-worker">api is stopped; start it first</span>"#),
+        "{worker}"
+    );
+    assert_eq!(
+        controls_of(service_row(&html, "db")),
+        [("restart", None), ("stop", None)]
+    );
+
+    // A deployment active or queued disables every action and says why.
+    for (active, queued, note) in [
+        (
+            Some((DeploymentId::from(9), DeploymentState::Pulling)),
+            None,
+            "Stop, start and restart wait until deployment #9 has finished.",
+        ),
+        (
+            None,
+            Some(DeploymentId::from(10)),
+            "Stop, start and restart wait until deployment #10 has finished.",
+        ),
+        (
+            Some((DeploymentId::from(9), DeploymentState::Pulling)),
+            Some(DeploymentId::from(10)),
+            "Stop, start and restart wait until deployment #9 and the queued #10 have finished.",
+        ),
+    ] {
+        {
+            let mut stacks = app.stacks.stacks.lock().unwrap();
+            stacks[0].active = active;
+            stacks[0].queued = queued;
+        }
+        let html = page().await;
+        assert!(
+            html.contains(&format!(
+                r#"<span class="card-note" id="services-busy">{note}</span>"#
+            )),
+            "{html}"
+        );
+        assert_eq!(
+            controls_of(service_row(&html, "db")),
+            [
+                ("restart", Some("services-busy")),
+                ("stop", Some("services-busy"))
+            ]
+        );
+        assert_eq!(
+            controls_of(service_row(&html, "api")),
+            [("start", Some("services-busy"))]
+        );
+        // The held-back reason outranks the busy one.
+        assert_eq!(
+            controls_of(service_row(&html, "worker")),
+            [("start", Some("start-why-worker"))]
+        );
+    }
+}
+
+#[tokio::test]
+async fn stop_start_and_restart_answer_with_the_outcome_and_the_card() {
+    let (app, browser) = chain_app().await;
+    let act = async |service: &str, action: &str, confirm: bool| {
+        let fields: &[(&str, &str)] = if confirm {
+            &[("confirm", service)]
+        } else {
+            &[]
+        };
+        let response = app
+            .send(post(
+                &format!("/stacks/notes/services/{service}/{action}"),
+                &browser,
+                FORM,
+                encoded(fields),
+            ))
+            .await;
+        (response.status(), body(response).await)
+    };
+
+    let (status, html) = act("api", "stop", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r#"<div class="flash flash-success" role="status">"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "Stopped api and with it worker. They stay stopped until you start each of them."
+        ),
+        "{html}"
+    );
+    // The services card comes along, out of band, with the new state.
+    let card = &html[html
+        .find(r#"<section class="card" id="services" aria-labelledby="services-title" hx-swap-oob="outerHTML">"#)
+        .expect("the card out of band")..];
+    assert_eq!(controls_of(service_row(card, "api")), [("start", None)]);
+    assert_eq!(
+        controls_of(service_row(card, "worker")),
+        [("start", Some("start-why-worker"))]
+    );
+    assert_eq!(
+        app.stacks.calls(),
+        [Call::StopService("notes".into(), "api".into())]
+    );
+    assert_eq!(app.stacks.operators(), [Operator::from("octocat")]);
+
+    // Stopping what is stopped needs no confirmation and changes nothing.
+    let (status, html) = act("api", "stop", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("api is stopped already; nothing changed."),
+        "{html}"
+    );
+
+    // Start on a service whose dependency is stopped is refused, naming it.
+    let (status, html) = act("worker", "start", false).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        html.contains("Cannot start worker: api is stopped; start it first."),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"id="services""#),
+        "the card comes along: {html}"
+    );
+
+    // Restart of a stopped service is refused.
+    let (status, html) = act("api", "restart", true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains("Cannot restart api: "), "{html}");
+
+    // Start needs no confirmation; a check that passed is a success, one that did not a
+    // warning that rolled nothing back.
+    let (status, html) = act("api", "start", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r#"<div class="flash flash-success" role="status">"#),
+        "{html}"
+    );
+    assert!(html.contains("Started api; its check passed."), "{html}");
+    *app.stacks.service_check.lock().unwrap() =
+        CheckOutcome::Failed("GET /healthz answered 503".into());
+    let (status, html) = act("api", "restart", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r#"<div class="flash flash-warning" role="status">"#),
+        "{html}"
+    );
+    assert!(
+        html.contains("Restarted api, but its check did not pass: GET /healthz answered 503. Nothing was rolled back"),
+        "{html}"
+    );
+
+    // While a deployment is active every action is refused, saying so.
+    app.stacks.stacks.lock().unwrap()[0].active =
+        Some((DeploymentId::from(9), DeploymentState::Pulling));
+    let calls = app.stacks.calls().len();
+    for (service, action) in [("db", "stop"), ("worker", "start"), ("db", "restart")] {
+        let (status, html) = act(service, action, true).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}");
+        assert!(
+            html.contains(&format!(
+                "Cannot {action} {service} while a deployment of notes is active or queued; try again once it has finished."
+            )),
+            "{html}"
+        );
+    }
+    // Their confirmations say so too, before asking.
+    let (status, html) = act("db", "stop", false).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!html.contains("confirm-box"), "{html}");
+    assert_eq!(app.stacks.calls().len(), calls, "nothing more was acted on");
+
+    // A service never deployed has nothing to act on.
+    app.stacks.stacks.lock().unwrap()[0].active = None;
+    let (status, html) = act("storage", "stop", true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{html}");
+}
+
+#[tokio::test]
+async fn without_javascript_the_actions_post_and_redirect() {
+    let (app, browser) = chain_app().await;
+    let plain = |path: &str, fields: &[(&str, &str)]| {
+        let mut fields = fields.to_vec();
+        fields.push(("csrf", &browser.csrf));
+        Request::post(path)
+            .header(header::COOKIE, &browser.cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, FORM)
+            .body(Body::from(encoded(&fields)))
+            .unwrap()
+    };
+
+    // The confirmation is a page of its own whose form posts without htmx.
+    let response = app.send(plain("/stacks/notes/services/db/stop", &[])).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(
+        html.contains("Stopping db also stops api and worker."),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<form class="inline-form service-action" method="post" action="/stacks/notes/services/db/stop">"#),
+        "{html}"
+    );
+    assert!(
+        !html.contains("hx-post=\"/stacks/notes/services/db/stop\""),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<input type="hidden" name="csrf" value="{}">"#,
+            browser.csrf
+        )),
+        "{html}"
+    );
+
+    // Confirmed, the action runs and the browser goes back to the services card.
+    for (path, fields) in [
+        ("/stacks/notes/services/db/stop", &[("confirm", "db")][..]),
+        ("/stacks/notes/services/db/start", &[][..]),
+        (
+            "/stacks/notes/services/db/restart",
+            &[("confirm", "db")][..],
+        ),
+    ] {
+        let response = app.send(plain(path, fields)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/stacks/notes#services",
+            "{path}"
+        );
+    }
+    assert_eq!(
+        app.stacks.calls(),
+        [
+            Call::StopService("notes".into(), "db".into()),
+            Call::StartService("notes".into(), "db".into()),
+            Call::RestartService("notes".into(), "db".into()),
+        ]
+    );
+
+    // A refusal is a page that says why.
+    app.stacks.stop(&["db", "api"]);
+    let response = app
+        .send(plain("/stacks/notes/services/api/start", &[]))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = body(response).await;
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(
+        html.contains("Cannot start api: db is stopped; start it first."),
+        "{html}"
+    );
+}
+
+/// The new markup adds no inline script or style (the CSP allows neither, ADR-0031).
+#[tokio::test]
+async fn the_service_actions_add_no_inline_script_or_style() {
+    let (app, browser) = chain_app().await;
+    app.stacks.stop(&["worker"]);
+    let page = body(app.get("/stacks/notes", Some(&browser.cookie)).await).await;
+    let confirm = body(
+        app.send(post(
+            "/stacks/notes/services/db/stop",
+            &browser,
+            FORM,
+            encoded(&[]),
+        ))
+        .await,
+    )
+    .await;
+    let done = body(
+        app.send(post(
+            "/stacks/notes/services/worker/start",
+            &browser,
+            FORM,
+            encoded(&[]),
+        ))
+        .await,
+    )
+    .await;
+    let card = &page[page.find(r#"id="services""#).unwrap()..];
+    let card = &card[..card.find("</section>").unwrap()];
+    for html in [card, &confirm, &done] {
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("style="), "{html}");
+        for handler in ["onclick=", "onsubmit=", "onchange=", "onload="] {
+            assert!(!html.contains(handler), "no inline handler: {html}");
         }
     }
 }

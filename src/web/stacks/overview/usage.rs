@@ -41,7 +41,10 @@ impl UsageLimits {
             .services
             .iter()
             .filter_map(|service| match service.state {
-                ServiceState::Running { generation, .. } => {
+                // A stopped service's kept container is its generation's: once started (with
+                // the page open), its cells are shown against the same limits.
+                ServiceState::Running { generation, .. }
+                | ServiceState::Stopped { generation, .. } => {
                     let limits = declarations
                         .in_effect(&service.name)
                         .map(|declared| declared.limits)

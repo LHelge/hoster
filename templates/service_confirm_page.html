@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}{{ confirm.label() }} of {{ stack }}{% endblock %}
+{% block crumb %}<a href="/stacks">~/stacks</a>/<a href="{{ stack_url }}">{{ stack }}</a>/services{% endblock %}
+{% block heading %}{{ confirm.label() }}{% endblock %}
+{% block content %}
+{{ confirm|safe }}
+<p class="actions"><a class="button ghost" href="{{ stack_url }}#services">Back to {{ stack }}</a></p>
+{% endblock %}

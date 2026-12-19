@@ -107,12 +107,7 @@ pub use updates::{StackUpdates, UpdateChoice, UpdateOffer};
 
 use certs::CertHosts;
 pub use certs::CertStatus;
-#[allow(
-    unused_imports,
-    reason = "the service controls of the UI (xfj.t2) render it"
-)]
-pub use controls::CheckOutcome;
-pub use controls::{StartOutcome, StopOutcome};
+pub use controls::{CheckOutcome, StartOutcome, StopOutcome};
 use engine::{Run, Target};
 use event_log::OperatorEvents;
 pub use event_log::{

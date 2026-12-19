@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use super::*;
 use crate::health::HealthStatus;
 use crate::stats::{Histogram, StatusClass, StatusCounts};
-use crate::store::{DeploymentId, Provenance, Resolution};
+use crate::store::{DeploymentId, Provenance, Resolution, Timestamp};
 use crate::web::auth::Session;
 use crate::web::auth::tests::TestApp;
 use crate::web::dashboard::tests::{MINUTE, bucket, history, hour};
@@ -64,6 +64,43 @@ fn condition_follows_deployments_then_services() {
     warned.last = Some(deployment(5, DeploymentState::LiveWithWarnings));
     assert_eq!(Condition::from(&warned), Condition::Degraded);
 
+    // A stopped service is neutral (ADR-0077 §6): the rest decide, and it is counted apart.
+    let stop = |service: &mut ServiceStatus| {
+        service.state = ServiceState::Stopped {
+            generation: 2,
+            digest: crate::web::stacks::tests::digest(9),
+            since: Timestamp::now(),
+            by: None,
+        };
+        service.restarts.crash_looping = true;
+        service.health.status = HealthStatus::Unhealthy;
+    };
+    let mut one_stopped = healthy();
+    stop(&mut one_stopped.services[1]);
+    one_stopped.stopped = 1;
+    assert_eq!(Condition::from(&one_stopped), Condition::Running);
+    let standing = Standing::from(&one_stopped);
+    assert!(standing.is(Condition::Running) && standing.is(Condition::Stopped));
+    assert!(!standing.is(Condition::Degraded));
+    let mut stopped_and_crashing = one_stopped.clone();
+    stopped_and_crashing.services[0].restarts.crash_looping = true;
+    assert_eq!(
+        Condition::from(&stopped_and_crashing),
+        Condition::Degraded,
+        "a stopped service hides no other's problem"
+    );
+    let mut all_stopped = one_stopped.clone();
+    stop(&mut all_stopped.services[0]);
+    all_stopped.stopped = 2;
+    assert_eq!(Condition::from(&all_stopped), Condition::Stopped);
+    let pills: Vec<String> = Standing::from(&all_stopped)
+        .pills()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(pills.len(), 1, "{pills:?}");
+    assert!(pills[0].contains("2 stopped"), "{pills:?}");
+
     let mut waiting = healthy();
     waiting.last = None;
     for service in &mut waiting.services {
@@ -97,7 +134,7 @@ fn the_filter_counts_every_condition_and_shows_only_the_chosen_one() {
         .iter()
         .map(|l| (l.label.as_str(), l.count, l.current))
         .collect();
-    // "not deployed" only shows while a stack is in it.
+    // "stopped" and "not deployed" only show while a stack is in them.
     assert_eq!(
         links,
         [
@@ -189,7 +226,7 @@ fn a_card_shows_the_webhook_commit_the_running_deploy_and_the_queue() {
         actor: "octocat".into(),
         tag: None,
     });
-    let card = StackCard::new(&status, Condition::Running, Some(&quiet()), now);
+    let card = StackCard::new(&status, Condition::Running.into(), Some(&quiet()), now);
     let last = card.last.as_ref().unwrap();
     assert_eq!(last.source, "webhook");
     assert_eq!(last.ago, "3 h ago");
@@ -206,7 +243,7 @@ fn a_card_shows_the_webhook_commit_the_running_deploy_and_the_queue() {
     // While a deployment runs it replaces the last one, and only its target is deploying.
     status.active = Some((DeploymentId::from(3), DeploymentState::Pulling));
     status.queued = Some(DeploymentId::from(4));
-    let card = StackCard::new(&status, Condition::Deploying, Some(&quiet()), now);
+    let card = StackCard::new(&status, Condition::Deploying.into(), Some(&quiet()), now);
     assert!(card.last.is_none());
     assert_eq!(
         card.active,
@@ -232,7 +269,7 @@ fn chips_put_failing_before_deploying() {
     status.services[1].state = ServiceState::NotDeployed;
     let card = StackCard::new(
         &status,
-        Condition::Degraded,
+        Condition::Degraded.into(),
         Some(&quiet()),
         SystemTime::now(),
     );
@@ -244,14 +281,35 @@ fn chips_put_failing_before_deploying() {
     assert_eq!(chips[0].0, Tone::Fail);
     assert_eq!(chips[0].1, "failing");
     assert!(chips[0].2.ends_with(", unhealthy"), "{}", chips[0].2);
-    assert_eq!(chips[1], (Tone::Neutral, "stopped", "not deployed"));
-    assert_eq!(card.services[1].shown_word(), Some("stopped"));
+    assert_eq!(chips[1], (Tone::Neutral, "not deployed", "not deployed"));
+    assert_eq!(card.services[1].shown_word(), Some("not deployed"));
     assert_eq!(card.services[1].spoken(), "not deployed");
+
+    // "stopped" is the operator's Stop alone (ADR-0077), and a deployment keeps it stopped.
+    status.active = Some((DeploymentId::from(4), DeploymentState::Pulling));
+    status.services[1].state = ServiceState::Stopped {
+        generation: 2,
+        digest: crate::web::stacks::tests::digest(2),
+        since: Timestamp::now(),
+        by: Some("octocat".into()),
+    };
+    let card = StackCard::new(
+        &status,
+        Condition::Deploying.into(),
+        Some(&quiet()),
+        SystemTime::now(),
+    );
+    assert_eq!(card.services[1].shown_word(), Some("stopped"));
+    assert_eq!(
+        card.services[1].spoken(),
+        "generation 2, stopped by @octocat until Start"
+    );
+    status.active = None;
 
     status.services[1].state = ServiceState::AwaitingFirstDigest;
     let card = StackCard::new(
         &status,
-        Condition::Degraded,
+        Condition::Degraded.into(),
         Some(&quiet()),
         SystemTime::now(),
     );
@@ -332,7 +390,7 @@ async fn a_card_shows_the_last_hour_of_its_stacks_routes() {
     .await;
     let card = StackCard::new(
         &healthy(),
-        Condition::Degraded,
+        Condition::Degraded.into(),
         Some(&history),
         SystemTime::now(),
     );
@@ -377,7 +435,7 @@ fn a_quiet_stack_shows_zeros_one_without_routes_none_and_an_unreadable_history_s
     let quiet = quiet();
     let card = StackCard::new(
         &healthy(),
-        Condition::Running,
+        Condition::Running.into(),
         Some(&quiet),
         SystemTime::now(),
     );
@@ -401,14 +459,24 @@ fn a_quiet_stack_shows_zeros_one_without_routes_none_and_an_unreadable_history_s
         .collect();
     assert_eq!(heights.len(), 1, "{spark}");
 
-    let unreadable = StackCard::new(&healthy(), Condition::Running, None, SystemTime::now());
+    let unreadable = StackCard::new(
+        &healthy(),
+        Condition::Running.into(),
+        None,
+        SystemTime::now(),
+    );
     assert!(matches!(unreadable.traffic, CardTraffic::Unreadable));
 
     let mut unrouted = healthy();
     unrouted.revision.toml =
         "version = 1\nname = \"notes\"\n\n[services.api]\nimage = \"ghcr.io/acme/notes\"\n".into();
     for history in [Some(&quiet), None] {
-        let card = StackCard::new(&unrouted, Condition::Running, history, SystemTime::now());
+        let card = StackCard::new(
+            &unrouted,
+            Condition::Running.into(),
+            history,
+            SystemTime::now(),
+        );
         assert!(card.routes.is_empty());
         assert!(matches!(card.traffic, CardTraffic::NoRoutes));
     }
@@ -505,4 +573,81 @@ async fn the_list_filters_by_query_and_counts_the_stacks_traffic() {
             .await
             .contains(r#"<h2><a href="/stacks/notes">"#)
     );
+}
+
+/// The stopped filter (ADR-0077 §6) lists every stack with a stopped service, whatever its
+/// condition, and the card shows the count next to the condition.
+#[test]
+fn the_stopped_filter_lists_every_stack_with_a_stopped_service() {
+    let stop = |status: &mut StackStatus, index: usize| {
+        status.services[index].state = ServiceState::Stopped {
+            generation: 2,
+            digest: crate::web::stacks::tests::digest(9),
+            since: Timestamp::now(),
+            by: Some("octocat".into()),
+        };
+        status.stopped += 1;
+    };
+    let mut blog = healthy();
+    blog.name = "blog".into();
+    blog.services[0].restarts.crash_looping = true;
+    stop(&mut blog, 1);
+    let mut crm = healthy();
+    crm.name = "crm".into();
+    stop(&mut crm, 0);
+    stop(&mut crm, 1);
+    let stacks = [healthy(), blog, crm];
+    let traffic = quiet();
+    let traffic = Some(&traffic);
+
+    let all = StackList::new(layout(), &stacks, traffic, None, SystemTime::now());
+    let links: Vec<(&str, usize)> = all
+        .filters
+        .iter()
+        .map(|l| (l.label.as_str(), l.count))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("all", 3),
+            ("running", 1),
+            ("degraded", 1),
+            ("deploying", 0),
+            ("failed", 0),
+            ("stopped", 2),
+        ]
+    );
+    let html = all.render().unwrap();
+    let card = |name: &str| {
+        let start = html
+            .find(&format!(r#"<a href="/stacks/{name}">{name}</a>"#))
+            .unwrap_or_else(|| panic!("no card of {name}: {html}"));
+        html[start..start + html[start..].find("</article>").unwrap()].to_owned()
+    };
+    let blog = card("blog");
+    assert!(blog.contains("degraded</span>"), "{blog}");
+    assert!(
+        blog.contains(r#"<span class="pill pill-neutral" title="1 service stopped by the operator until Start">1 stopped</span>"#),
+        "{blog}"
+    );
+    assert!(
+        blog.contains(r#"storage <span class="chip-state chip-state-neutral">stopped</span>"#),
+        "{blog}"
+    );
+    let crm = card("crm");
+    assert!(crm.contains(">2 stopped</span>"), "{crm}");
+    assert!(
+        !crm.contains("degraded") && !crm.contains("failed"),
+        "{crm}"
+    );
+
+    let stopped = StackList::new(
+        layout(),
+        &stacks,
+        traffic,
+        Some(Condition::Stopped),
+        SystemTime::now(),
+    );
+    let names: Vec<&str> = stopped.cards.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["blog", "crm"]);
 }

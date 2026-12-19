@@ -1,0 +1,73 @@
+{%- macro container_row(other, orphan) %}
+      <tr class="row-muted">
+        <td>{% if orphan %}<span class="mono service-name">{{ other.service }}</span><code class="service-container">{{ other.name }}</code>{% else %}<span aria-hidden="true">↳ </span><code>{{ other.name }}</code>{% endif %}</td>
+        <td>{{ other.role }}</td>
+        <td>{{ crate::web::Tone::Neutral.pill(other.state) }}</td>
+        {{ other.usage|safe }}
+        <td class="num">—</td>
+        <td class="mono nowrap">{{ other.port }}</td>
+        <td class="num">{% if let Some(generation) = other.generation %}{{ generation }}{% else %}—{% endif %}</td>
+        <td class="num">{% if let Some(up) = other.up %}<span title="{{ up.title(self.now()) }}">{{ up }}</span>{% else %}—{% endif %}</td>
+        <td class="row-actions">{% if let Some(terminal) = other.terminal %}<a class="mono" href="{{ terminal }}">{{ crate::web::Icon::Terminal }}terminal<span class="visually-hidden"> in {{ other.name }}</span></a>{% endif %}{% if let Some(files) = other.transfer %}<a class="mono" href="{{ files }}">files<span class="visually-hidden"> of {{ other.name }}</span></a>{% endif %}<a class="mono" href="{{ other.logs }}">logs<span class="visually-hidden"> of {{ other.name }}</span></a></td>
+      </tr>
+{%- endmacro %}
+{%- macro control(service, action, label, why) %}<form class="inline-form row-form service-action" method="post" action="{{ service.actions }}/{{ action }}" hx-post="{{ service.actions }}/{{ action }}" hx-target="#{{ self.result_id() }}" hx-disable="find button" hx-config="timeout:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="row-button{% if action == "stop" %} row-danger{% endif %}"{% if let Some(why) = why %} disabled aria-describedby="{{ why }}"{% endif %}>{% if action == "stop" %}{{ crate::web::Icon::Stop }}{% else if action == "start" %}{{ crate::web::Icon::Start }}{% else %}{{ crate::web::Icon::Restart }}{% endif %}{{ label }}<span class="visually-hidden"> {{ service.name }}</span></button></form>{%- endmacro %}
+<section class="card" id="services" aria-labelledby="services-title"{% if oob %} hx-swap-oob="outerHTML"{% endif %}>
+  <header class="card-head">
+    <h2 id="services-title">Services <span class="card-count">· {{ table.rows.len() }}{% if table.error.is_none() %} · {{ table.containers }} {% if table.containers == 1 %}container{% else %}containers{% endif %}{% endif %}</span></h2>
+    {%- if let Some(busy) = table.busy %}
+    <span class="card-note" id="services-busy">{{ busy }}</span>
+    {%- else if third_party %}
+    <span class="card-note">third-party tags are pinned to digests; Re-resolve tags previews newer ones</span>
+    {%- endif %}
+  </header>
+  {%- if let Some(error) = table.error %}
+  <p class="card-body card-error">Cannot list the containers: {{ error }}</p>
+  {%- endif %}
+  <div class="table-scroll"><table class="list services">
+    <thead>
+      <tr><th scope="col">Service</th><th scope="col">Image</th><th scope="col">State</th><th scope="col" class="num">CPU</th><th scope="col">Memory</th><th scope="col" class="num">Restarts</th><th scope="col">Port</th><th scope="col" class="num">Gen</th><th scope="col" class="num">Up</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr>
+    </thead>
+    {%- for service in table.rows %}
+    {%- let held = service.controls.held_back(service.name) %}
+    <tbody>
+      <tr>
+        <td><span class="mono service-name">{{ service.name }}</span>{% if let Some(container) = service.container %}<code class="service-container"><span class="visually-hidden">container </span>{{ container }}</code>{% endif %}{% if !service.depends_on.is_empty() %}<span class="service-deps">depends on {{ service.depends_on.join(", ") }}</span>{% endif %}{% if service.files > 0 %}<a class="service-deps" href="#files">{{ service.files }} config {% if service.files == 1 %}file{% else %}files{% endif %}</a>{% endif %}{% if let Some(limits) = service.limits %}<span class="service-deps" title="resource limits"><span class="visually-hidden">limits </span>{{ limits }}</span>{% endif %}{% if let Some(options) = service.options %}<span class="service-deps" title="runtime options"><span class="visually-hidden">runtime options </span>{{ options }}</span>{% endif %}</td>
+        <td><code class="wrap">{{ service.image }}</code>{% if service.ci_built %} <span class="tag">CI-built</span>{% endif %}{% if let Some(digest) = service.digest %}<code class="service-digest" title="{{ digest }}">{% if let Some(short) = service.short_digest %}{{ short }}{% endif %}</code>{% else %}<span class="service-digest">no digest</span>{% endif %}</td>
+        <td>{{ service.state }}<span class="visually-hidden">: {{ service.state_detail }}</span>
+          {%- if let Some(stopped) = service.stopped %}<span class="service-check service-stopped">{{ stopped.by }} · <time datetime="{{ stopped.at }}" title="{{ stopped.at }}">{{ stopped.ago }}</time></span>{% endif %}
+          {%- if let Some(why) = held %}<span class="service-check service-held" id="start-why-{{ service.name }}">{{ why }}</span>{% endif %}
+          {%- if let Some(check) = service.check %}<span class="service-check" title="{{ check.why }}"><span class="visually-hidden">health check </span>{{ check.check }} <span class="service-check-source">· {{ check.source }}</span></span>{% endif %}</td>
+        {%- if let Some(usage) = service.usage %}
+        {{ usage|safe }}
+        {%- else %}
+        <td class="num">—</td>
+        <td>—</td>
+        {%- endif %}
+        <td class="num">{{ service.restarts }}</td>
+        <td class="mono nowrap">{{ service.port }}</td>
+        <td class="num">{% if let Some(generation) = service.generation %}{{ generation }}{% else %}—{% endif %}</td>
+        <td class="num">{% if let Some(up) = service.up %}<span title="{{ up.title(self.now()) }}">{{ up }}</span>{% else %}—{% endif %}</td>
+        <td class="row-actions">
+          {%- let busy = self.busy_id() %}
+          {%- match service.controls %}
+          {%- when Controls::Running %}<div class="row-controls">{% call control(service, "restart", "restart", busy) %}{% endcall %}{% call control(service, "stop", "stop", busy) %}{% endcall %}</div>
+          {%- when Controls::Stopped with { blocked } %}<div class="row-controls">{% if blocked.is_empty() %}{% call control(service, "start", "start", busy) %}{% endcall %}{% else %}{% call control(service, "start", "start", Some(format!("start-why-{}", service.name))) %}{% endcall %}{% endif %}</div>
+          {%- when Controls::None %}
+          {%- endmatch %}
+          {%- if let Some(terminal) = service.terminal %}<a class="mono" href="{{ terminal }}">{{ crate::web::Icon::Terminal }}terminal<span class="visually-hidden"> in {{ service.name }}</span></a>{% endif %}{% if let Some(files) = service.transfer %}<a class="mono" href="{{ files }}">files<span class="visually-hidden"> of {{ service.name }}</span></a>{% endif %}{% if service.has_log %}<a class="mono" href="{{ service.logs }}">logs<span class="visually-hidden"> of {{ service.name }}</span></a>{% else %}<span class="muted">—</span>{% endif %}</td>
+      </tr>
+      {%- for other in service.others %}
+      {%- call container_row(other, false) %}{% endcall %}
+      {%- endfor %}
+    </tbody>
+    {%- endfor %}
+    {%- if !table.orphans.is_empty() %}
+    <tbody>
+      {%- for other in table.orphans %}
+      {%- call container_row(other, true) %}{% endcall %}
+      {%- endfor %}
+    </tbody>
+    {%- endif %}
+  </table></div>
+</section>

@@ -3,7 +3,9 @@
     <nav class="crumb" aria-label="Breadcrumb"><a href="/stacks">~/stacks</a>/{% if let Some(id) = header.deployment %}<a href="{{ header.url }}">{{ header.name }}</a>/<a href="{{ header.url }}/deployments">deployments</a>/{{ id }}{% else if header.crumb_tail().is_empty() %}{{ header.name }}{% else %}<a href="{{ header.url }}">{{ header.name }}</a>{{ header.crumb_tail() }}{% endif %}</nav>
     <div class="stack-title">
       <h1>{{ header.name }}</h1>
-      {{ header.pill }}
+      {%- for pill in header.pills %}
+      {{ pill }}
+      {%- endfor %}
     </div>
     <p class="stack-meta">
       <span>rev {{ header.revision }} <code title="{{ header.full_hash }}">{{ header.hash }}</code> · applied <time datetime="{{ header.applied_at }}" title="{{ header.applied_at }}">{{ header.applied_ago }}</time></span>

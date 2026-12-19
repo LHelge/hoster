@@ -827,7 +827,19 @@ fn paths_are_classified() {
         Access::from("/stacks/notes/services/api/files/upload"),
         Access::Upload
     );
+    for action in ["stop", "start", "restart"] {
+        assert_eq!(
+            Access::from(format!("/stacks/notes/services/api/{action}").as_str()),
+            Access::Control,
+            "{action}"
+        );
+    }
     for path in [
+        "/stacks/notes/services/api/stopx",
+        "/stacks/notes/services/api/stop/now",
+        "/stacks//services/api/stop",
+        "/stacks/notes/services//start",
+        "/stacks/notes/restart",
         "/stacks/notes/services/api/files",
         "/stacks/notes/services/api/files/download/x",
         "/stacks//services/api/files/upload",
@@ -837,6 +849,8 @@ fn paths_are_classified() {
         assert_eq!(Access::from(path), Access::Admin, "{path}");
     }
     assert!(Access::Download.needs_session() && Access::Upload.needs_session());
+    assert!(Access::Control.needs_session() && Access::Control.token_in_body());
+    assert!(!Access::Admin.token_in_body() && Access::Upload.token_in_body());
     assert!(Access::Poll.needs_session() && Access::Admin.needs_session());
     assert!(!Access::Public.needs_session());
 }

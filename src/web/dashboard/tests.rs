@@ -1354,3 +1354,70 @@ image = "ghcr.io/acme/jobs"
         "{html}"
     );
 }
+
+/// `name`, stopped by `by` (ADR-0077), with an old crash-loop flag left on it.
+fn stopped(name: &str, by: Option<&str>) -> ServiceStatus {
+    ServiceStatus {
+        state: ServiceState::Stopped {
+            generation: 4,
+            digest: digest(1),
+            since: Timestamp::now(),
+            by: by.map(str::to_owned),
+        },
+        ..service(name, HealthStatus::Unhealthy, 3, true)
+    }
+}
+
+/// A stopped service is neutral (ADR-0077 §6): never a warning, out of the healthy count, and
+/// it hides no other service's problem; the stack shows how many are stopped.
+#[test]
+fn a_stopped_service_is_counted_apart_and_hides_no_crash_loop() {
+    let now = SystemTime::now();
+    let mut blog = blog();
+    blog.services.push(stopped("cache", Some("octocat")));
+    blog.stopped = 1;
+    let overview = overview(vec![blog], Vec::new(), now);
+    assert_eq!(
+        kinds(&overview),
+        [(WarningKind::CrashLooping, "worker (blog)")],
+        "the stopped cache raises nothing; the crash loop still shows"
+    );
+    let html = compact(&overview.render().unwrap());
+    let blog_row = row(&html, "blog");
+    assert!(
+        blog_row.contains(&format!(
+            r#"<td><span class="pill pill-warn">{}degraded</span> <span class="pill pill-neutral" title="1 service stopped by the operator until Start">1 stopped</span></td>"#,
+            crate::web::Icon::Warning
+        )),
+        "{blog_row}"
+    );
+    assert!(
+        blog_row.contains(
+            r#"title="web: healthy, worker: crash looping, cache: stopped by @octocat">1/2</span>"#
+        ),
+        "{blog_row}"
+    );
+    assert!(
+        blog_row.contains(r#"<span class="dash-sub">1 stopped</span>"#),
+        "{blog_row}"
+    );
+
+    // A stack the operator stopped whole is stopped, not failed, and warns of nothing.
+    let mut crm = self::blog();
+    crm.name = "crm".into();
+    crm.services = vec![stopped("web", None), stopped("worker", Some("octocat"))];
+    crm.stopped = 2;
+    let overview = self::overview(vec![crm], Vec::new(), now);
+    assert!(overview.warnings.is_empty(), "{:?}", overview.warnings);
+    let html = compact(&overview.render().unwrap());
+    let crm_row = row(&html, "crm");
+    assert!(
+        crm_row.contains(r#"<td><span class="pill pill-neutral" title="2 services stopped by the operator until Start">2 stopped</span></td>"#),
+        "{crm_row}"
+    );
+    assert!(crm_row.contains(">0/0</span>"), "{crm_row}");
+    assert!(
+        html.contains("1 stopped"),
+        "the summary counts the stopped stack: {html}"
+    );
+}

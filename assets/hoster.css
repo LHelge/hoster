@@ -765,6 +765,7 @@ a.scatter-link:focus-visible .scatter-hit { stroke: var(--accent); stroke-width:
 }
 .flash-info { border-left-color: var(--progress); background: var(--progress-tint); }
 .flash-success { border-left-color: var(--ok); background: var(--ok-tint); }
+.flash-warning { border-left-color: var(--warn); background: var(--warn-tint); }
 .flash-error { border-left-color: var(--fail); background: var(--fail-tint); }
 
 /* ---- Logs: the stored logs view (ADR-0067, src/web/logs.rs) and a container's live log
@@ -1355,6 +1356,7 @@ a.scatter-link:focus-visible .scatter-hit { stroke: var(--accent); stroke-width:
 .stack-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; }
 .stack-card-head h2 { min-width: 0; margin: 0; font: 600 16px/1.3 var(--mono); overflow-wrap: anywhere; }
 .stack-card-head h2 a { color: var(--text); }
+.stack-pills { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 .stack-card-source { display: flex; flex-direction: column; gap: 4px; color: var(--text-2); font: 12px/1.6 var(--mono); }
 .stack-card-source code { color: var(--p95); font-size: inherit; }
 .stack-card-source .pill { font-size: 11px; }
@@ -2298,6 +2300,15 @@ td.cert-nowrap { white-space: nowrap; }
 .cert-next { display: block; margin-top: 3px; color: var(--muted); font: 11.5px/1.5 var(--mono); }
 td.cert-dns { min-width: 9rem; max-width: 15rem; }
 td.row-actions .inline-form { margin: 0; }
+/* The services card's Stop, Start and Restart (ADR-0077), on a line of their own above the
+   links; the button shows it is waiting while the action runs. */
+.row-controls { display: flex; justify-content: flex-end; margin-bottom: 2px; }
+.row-controls .row-button { display: inline-flex; align-items: center; gap: 4px; }
+.service-action.htmx-request button { cursor: progress; }
+.service-action.htmx-request button::after { content: "…"; }
+.service-stopped time { color: inherit; }
+.service-held { color: var(--warn); }
+.service-result > .flash, .service-result > .confirm-box { margin: 0 0 14px; }
 
 @media (max-width: 760px) {
   .page-help { margin-top: -6px; }
