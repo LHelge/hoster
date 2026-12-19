@@ -160,14 +160,21 @@ impl FakeProber {
 
     /// Waits until a probe on container port `port` has been made.
     pub(super) async fn probed(&self, port: u16) {
+        self.probed_times(port, 1).await;
+    }
+
+    /// Waits until `times` probes on container port `port` have been made.
+    pub(super) async fn probed_times(&self, port: u16, times: usize) {
         let pattern = Self::pattern(port);
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !self
+            while self
                 .probes
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|p| p.contains(&pattern))
+                .filter(|p| p.contains(&pattern))
+                .count()
+                < times
             {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }

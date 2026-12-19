@@ -184,6 +184,17 @@ impl Restarts {
         }
     }
 
+    /// The operator restarted the container at `now` (ADR-0077 §4): the next restart, if it
+    /// is needed, is due at once and waits the initial backoff after it. Nothing is recorded:
+    /// the restarts within the window, and a crash loop they make, end by the ordinary rule
+    /// ([`Self::running`]).
+    fn reset_backoff(&mut self, now: Instant) {
+        self.backoff = self.policy.initial_backoff;
+        if self.not_before.is_some() {
+            self.not_before = Some(now);
+        }
+    }
+
     pub(super) fn is_crash_looping(&self) -> bool {
         self.crash_looping
     }
@@ -445,6 +456,14 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         reconciler.hold_ends.remove(key);
         reconciler.deferred.remove(key);
         reconciler.past_holds.remove(key);
+    }
+
+    /// The operator restarted `key`'s container at `now` (ADR-0077 §4): its backoff is reset,
+    /// without a restart record or a crash-loop count.
+    pub(super) fn reset_backoff(&self, key: &ServiceGeneration, now: Instant) {
+        if let Some(restarts) = self.reconciler().restarts.get_mut(key) {
+            restarts.reset_backoff(now);
+        }
     }
 
     /// The earliest backed-off restart still ahead of `now`.
