@@ -2,10 +2,10 @@
 id: mt8
 title: Images and storage on the System page
 type: epic
-status: open
+status: done
 priority: P3
 created: "2026-11-08T18:22:30.041760937Z"
-updated: "2026-12-19T10:14:47.568863658Z"
+updated: "2026-12-19T12:18:40.252225302Z"
 tags:
   - design-followup
   - runtime
