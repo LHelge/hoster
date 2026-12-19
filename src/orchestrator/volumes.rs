@@ -249,6 +249,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             Err(err) => return Err(err.into()),
         }
         tracing::warn!(stack, volume, "deleted a kept volume");
+        self.forget_image_inventory();
         self.events
             .record(OperatorEvents::new(stack, by).volume_deleted(volume))
             .await;

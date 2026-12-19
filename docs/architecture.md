@@ -1896,3 +1896,30 @@ record is the event log (§11).
   each running service row of the stack overview and on its running container rows of other
   generations. File transfer (ADR-0076 §8) has its own card below the terminal, the one the
   files page shows (above).
+
+## 15. Image inventory
+
+The System page's images and storage (ADR-0078) read one `ImageInventory`
+(`src/orchestrator/inventory.rs`) through `Orchestrator::image_inventory`.
+
+- **Read.** `ContainerRuntime::disk_usage` (§1.11), `list_managed`, the `images` table and
+  `Store::image_uses`, in that order; the read time is kept as `read_at`.
+- **States.** Each image gets one, in this order: in use (podman counts a container, or a
+  managed container's `hoster.image@hoster.digest` is one of its repo digests; managed users are
+  named by stack and service, the rest of podman's count is "other containers"), kept (one of its
+  repo digests is in the `images` table and GC's `Retention` keeps the digest), not kept
+  (recorded, not kept), not hoster's (not recorded). `Retention` (`gc.rs`) is the only notion of
+  "kept": it also names the services keeping a digest (`Keeper`, current, in flight or
+  rollback), which the inventory lists for any image, in use or not.
+- **Totals.** Each image's own bytes (`size − shared_size`) count toward its state; shared layers
+  count once, as the largest shared size any image reports (exact for one common base, a lower
+  bound otherwise). Reclaimable, what "Prune unused" would free, is the own bytes of not kept
+  and not hoster's images, a lower bound. A total says whether every size in it was known.
+- **Cache.** 60 s from when the read started, by `tokio::time::Instant`. A read runs on its own
+  task, so it finishes even when every caller went away; callers arriving during it share it (a
+  `Shared` future in the slot), its failure included, unless it started more than 60 s ago,
+  when a new read replaces it. A failure is not cached. `forget_image_inventory` drops the
+  cache and detaches a read in progress, so a read that may predate a removal is never cached;
+  every container removal (through `container_removed`), GC's image removals and volume
+  deletions call it. `cached_image_inventory` answers from an unexpired cache only and never
+  waits on `df`.

@@ -1,14 +1,15 @@
 ---
 id: mt8.9t
 title: "Orchestrator: image inventory with in use / kept / not kept / not hoster's, cached"
-status: open
+status: done
 priority: P3
 created: "2026-12-19T10:14:38.143554900Z"
-updated: "2026-12-19T10:14:47.466804972Z"
+updated: "2026-12-19T10:56:26.827794832Z"
 tags:
   - runtime
 depends_on:
   - mt8.9z
+attempts: 1
 ---
 
 ## Summary
@@ -26,10 +27,10 @@ Also give totals: bytes of images per state (counting shared layers once; say ho
 Cache the result for 60 s (ADR-0078 §7), dropped after any removal, with the time it was read, so the page can say how old it is. A failed read is an error the page shows, not an empty list.
 
 ## Acceptance Criteria
-- [ ] One orchestrator method returns the inventory; the classification is unit-tested with the fake runtime for all four states, including an image both in use and kept, and a digest kept by two services
-- [ ] `Retention` stays the only definition of "kept"; GC behaviour unchanged (gc_tests pass)
-- [ ] Cache with a 60 s lifetime; concurrent callers share one `df`
-- [ ] No removal in this task
+- [x] One orchestrator method returns the inventory; the classification is unit-tested with the fake runtime for all four states, including an image both in use and kept, and a digest kept by two services
+- [x] `Retention` stays the only definition of "kept"; GC behaviour unchanged (gc_tests pass)
+- [x] Cache with a 60 s lifetime; concurrent callers share one `df`
+- [x] No removal in this task
 
 ## References
 - ADR-0078 §1 and §7, ADR-0041 (with its correction: the `images` table), ADR-0066 (cached reads, `—` for unknown)

@@ -38,6 +38,10 @@
 //! three successful ones and prunes the other images hoster pulled once a day
 //! ([`Orchestrator::run_garbage_collector`]).
 //!
+//! The image inventory (`inventory`, ADR-0078) joins podman's disk usage with the `images`
+//! table and GC's retention sets into the System page's images and volumes, cached for a minute
+//! ([`Orchestrator::image_inventory`]).
+//!
 //! Certificates (`certs`, ADR-0036): every apply tells the ACME task which hosts to ensure and
 //! which to forget ([`Orchestrator::connect_acme`]); the task's events are recorded and relayed
 //! on `ui_events` ([`Orchestrator::run_acme_events`], [`Orchestrator::certificates`]).
@@ -60,6 +64,7 @@ mod engine;
 mod event_log;
 mod exits;
 mod gc;
+mod inventory;
 pub mod machine;
 mod monitor;
 mod notes;
@@ -125,6 +130,20 @@ pub use event_log::{TerminalCloseReason, TerminalEvents};
 )]
 pub use exits::{ExitReason, MemoryLimit};
 pub use gc::GcSettings;
+#[allow(
+    unused_imports,
+    reason = "the System page's images section reads the inventory in a later task"
+)]
+pub use gc::{KeepReason, Keeper};
+use inventory::InventoryCache;
+#[allow(
+    unused_imports,
+    reason = "the System page's images section reads the inventory in a later task"
+)]
+pub use inventory::{
+    ByteTotal, ImageInventory, ImageState, InventoryError, InventoryImage, ServiceName,
+    StorageTotals,
+};
 use machine::Event;
 pub use notes::NoteKind;
 use plan::{Plan, SecretVersions};
@@ -789,6 +808,8 @@ pub struct Orchestrator<R> {
     events: EventLog,
     /// The container log followers (ADR-0067 §1), once connected.
     logs: OnceLock<LogFollowers<R>>,
+    /// The image inventory of the System page, cached (ADR-0078 §7).
+    inventory: InventoryCache,
 }
 
 /// What the orchestrator's lock guards: only in-memory data, never held across an `.await`.
@@ -999,6 +1020,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             ui_events,
             events,
             logs: OnceLock::new(),
+            inventory: InventoryCache::default(),
         })
     }
 
@@ -1019,11 +1041,13 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         }
     }
 
-    /// Container `id` was just removed: forget it.
-    fn forget_logs(&self, id: &ContainerId) {
+    /// Container `id` was just removed: its log follower forgets it, and the image inventory
+    /// is read again, since an image it used may be unused now (ADR-0078 §7).
+    fn container_removed(&self, id: &ContainerId) {
         if let Some(logs) = self.logs.get() {
             logs.forget(id);
         }
+        self.forget_image_inventory();
     }
 
     /// Container `id` was just stopped and is about to be removed: let its follower read what
@@ -2042,7 +2066,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             .collect();
         for container in &containers {
             self.runtime.remove(&container.id).await?;
-            self.forget_logs(&container.id);
+            self.container_removed(&container.id);
         }
         match self
             .runtime
@@ -2146,6 +2170,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             match self.runtime.remove_volume(&volume).await {
                 Ok(()) => {
                     tracing::info!(%stack, volume, "deleted volume");
+                    self.forget_image_inventory();
                     removed.push(volume);
                 }
                 Err(RuntimeError::NotFound {
@@ -2783,6 +2808,8 @@ mod controls_tests;
 mod deploy_events_tests;
 #[cfg(test)]
 mod gc_tests;
+#[cfg(test)]
+mod inventory_tests;
 #[cfg(test)]
 mod monitor_tests;
 #[cfg(test)]
