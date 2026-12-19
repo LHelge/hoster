@@ -1,6 +1,6 @@
 # ADR-0041: Rollback = redeploy a previous deployment; keep the last 3 successful images
 
-- Status: Accepted (resolves OQ-08, OQ-24)
+- Status: Accepted (resolves OQ-08, OQ-24; amended by ADR-0078, which lets the operator remove unused images from the System page, those hoster did not pull included)
 - Date: 2026-11-07
 
 ## Decision

@@ -13,7 +13,7 @@ depends_on:
 ---
 
 ## Summary
-Describe the "Images & storage" section in the user-facing wiki: what the four image states mean, that hoster keeps the current image and the last 3 successful ones per service for an offline rollback, that it removes only images it pulled (daily), what the UI lets you remove (per OQ-50's ADR), and volume sizes on the stack overview. `site/content/wiki/overview.md` already mentions the pruning; extend it there or in the page that best fits, and link from the backup guide where it talks about kept volumes. `aphid build` in `site/` must pass.
+Describe the "Images & storage" section in the user-facing wiki: what the four image states mean, that hoster keeps the current image and the last 3 successful ones per service for an offline rollback, that it removes only images it pulled (daily), what the UI lets you remove (ADR-0078: Remove on any unused image that is not kept; "Prune unused" also removes unused images hoster did not pull, so warn about images pulled by hand for later), and volume sizes on the stack overview. `site/content/wiki/overview.md` already mentions the pruning; extend it there or in the page that best fits, and link from the backup guide where it talks about kept volumes. `aphid build` in `site/` must pass.
 
 ## Acceptance Criteria
 - [ ] Wiki describes the section and the four states
@@ -22,4 +22,4 @@ Describe the "Images & storage" section in the user-facing wiki: what the four i
 
 ## References
 - `site/content/wiki/overview.md`, `site/content/wiki/backup.md`
-- ADR-0041, ADR resolving OQ-50
+- ADR-0041, ADR-0078

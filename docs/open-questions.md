@@ -1,6 +1,6 @@
 # Open questions
 
-Status: OQ-38, OQ-40, OQ-43 and OQ-50 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
+Status: OQ-38, OQ-40 and OQ-43 are open (OQ-43 has an interim answer). All others are resolved (OQ-30–OQ-34 were raised by the pre-implementation review and decided the same day, 2026-11-07).
 
 Resolved questions were decided by the project owner and recorded as an ADR. Each section keeps
 a pointer to the ADR that resolved it. New open questions are added here with options and a
@@ -53,7 +53,7 @@ Index:
 | [OQ-46](#oq-46-a-known-subnet-for-stack-networks) | ~~A known subnet for stack networks~~ **Resolved → ADR-0071 (one `network_pool`, a /24 per stack)** | — |
 | [OQ-48](#oq-48-a-terminal-into-a-running-container) | ~~A terminal into a running container, and file transfer~~ **Resolved → ADR-0076 (with the amendments below)** | — |
 | [OQ-49](#oq-49-stopping-starting-and-restarting-one-service-deleting-a-single-kept-volume) | ~~Stopping, starting and restarting one service; deleting a single kept volume~~ **Resolved → ADR-0077 (persistent stop with its dependents, deploys keep it stopped, in-place restart, one reminder after 24 h)** | — |
-| [OQ-50](#oq-50-removing-images-from-the-admin-ui) | Removing images from the admin UI: images hoster did not pull, prune now, events | `mt8` |
+| [OQ-50](#oq-50-removing-images-from-the-admin-ui) | ~~Removing images from the admin UI~~ **Resolved → ADR-0078 (never kept images; "Prune unused" = GC pass now plus unused images hoster did not pull)** | — |
 
 ---
 
@@ -900,6 +900,12 @@ cascade and the two refusals), ADR-0058 (a silent close and a reminder that is n
 problem) and ADR-0070 (`skipped`).
 
 ## OQ-50: Removing images from the admin UI
+
+**Resolved 2026-12-19 → [ADR-0078](adr/0078-images-and-storage-on-the-system-page.md).** The
+owner chose Q1 C (images hoster did not pull may be removed one at a time and are included in
+"Prune unused"), Q2 A, Q3 A, Q4 A and Q5 A. Q1 C and Q3 A combine as: "Prune unused" runs one GC
+pass now, then removes every unused image hoster did not pull, unforced, after one confirmation
+listing them all; the daily pass still removes only recorded images.
 
 **Problem.** The System page is to list the images in podman's store with their sizes and
 whether anything uses them (epic `mt8`, from the "Images & storage" section of

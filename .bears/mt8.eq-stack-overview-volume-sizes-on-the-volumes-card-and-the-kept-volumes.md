@@ -20,5 +20,5 @@ Show each volume's size on the stack overview: the Volumes card and the kept vol
 - [ ] Tests for a known, an unknown and a missing size
 
 ## References
-- ADR-0030, ADR-0066, ADR-0077 §7
+- ADR-0078 §7, ADR-0030, ADR-0066, ADR-0077 §7
 - `src/web/stacks/overview.rs`, `src/web/stacks/volumes.rs`
