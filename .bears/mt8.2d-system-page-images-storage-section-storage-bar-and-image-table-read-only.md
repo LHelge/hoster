@@ -1,14 +1,15 @@
 ---
 id: mt8.2d
 title: "System page: \"Images & storage\" section (storage bar and image table, read-only)"
-status: open
+status: done
 priority: P3
 created: "2026-12-19T10:14:38.158215768Z"
-updated: "2026-12-19T10:14:47.485838766Z"
+updated: "2026-12-19T11:15:16.978713003Z"
 tags:
   - web
 depends_on:
   - mt8.9t
+attempts: 1
 ---
 
 ## Summary
@@ -21,10 +22,10 @@ Add the "Images & storage" section of `docs/design/System.dc.html` to the System
 Follow the design system (ADR-0054): Catppuccin tokens, JetBrains Mono for machine-derived text, the unused tone from the design for "not kept"/"not hoster's". Add the section to the UI preview fixtures (`src/web/ui_preview.rs`).
 
 ## Acceptance Criteria
-- [ ] Section renders from the inventory; tests for the four states, an empty store and a failed read
-- [ ] Lazily loaded fragment route behind the same auth as the System page
-- [ ] UI preview shows the section with fixture data, light and dark
-- [ ] No remove or prune controls yet
+- [x] Section renders from the inventory; tests for the four states, an empty store and a failed read
+- [x] Lazily loaded fragment route behind the same auth as the System page
+- [x] UI preview shows the section with fixture data, light and dark
+- [x] No remove or prune controls yet
 
 ## References
 - `docs/design/System.dc.html` ("Images & storage")

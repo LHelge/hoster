@@ -37,7 +37,7 @@ use super::charts::{
     Buckets, LineChart, Percentiles, SeverityBars, SeverityCounts, Sparkline, StackedBars, Timeline,
 };
 use super::settings::{EffectiveConfig, Settings};
-use super::system::{Facts, LogFigures, LogHealth, System};
+use super::system::{Facts, FakeStorage, LogFigures, LogHealth, StorageSection, System};
 use super::ui::Tone;
 use crate::acme::{Backoff, DnsMismatch, DnsVerdict, Validity};
 use crate::config::ConfigSource;
@@ -2541,6 +2541,18 @@ impl Session<'_> {
         Self::inject(&Self::replace_div(page, id, main), oob_id, inner)
     }
 
+    /// `page` with the `<section>` whose id is `id` replaced by `fragment`, as an htmx
+    /// `outerHTML` swap does. The section holds no nested sections.
+    fn replace_section(page: &str, id: &str, fragment: &str) -> String {
+        let marker = format!(" id=\"{id}\"");
+        let at = page
+            .find(&marker)
+            .and_then(|at| page[..at].rfind("<section"))
+            .unwrap_or_else(|| panic!("no section#{id} in the page"));
+        let end = at + page[at..].find("</section>").unwrap() + "</section>".len();
+        format!("{}{}{}", &page[..at], fragment.trim_end(), &page[end..])
+    }
+
     /// `page` with `text`, HTML-escaped, in the `<textarea>` whose id is `id`: what someone
     /// typed or uploaded into it before the htmx request.
     fn fill_textarea(page: &str, id: &str, text: &str) -> String {
@@ -2649,6 +2661,8 @@ async fn ui_preview() {
             .parse()
             .unwrap(),
     );
+    // The images and storage section's inventory, changed for its failed state below.
+    let storage = std::sync::Arc::new(FakeStorage::sample());
     app.app.system = System::new(
         host.updater(releases, env!("CARGO_PKG_VERSION")),
         ShutdownRequest::default(),
@@ -2657,6 +2671,7 @@ async fn ui_preview() {
     .with_logs(std::sync::Arc::new(LogHealth::Open(Box::new(
         LogFigures::sample(SystemTime::now()),
     ))))
+    .with_storage(storage.clone(), app.resources.clone())
     .started_at(SystemTime::now() - (9 * DAY + 4 * HOUR));
     let browser = app.sign_in().await;
     let session = Session { app: &app, browser };
@@ -2723,7 +2738,13 @@ async fn ui_preview() {
         ("/telemetry/traces", "Telemetry: traces of every stack"),
         ("/telemetry/logs", "Telemetry: logs of every stack"),
     ] {
-        let html = session.get(url, StatusCode::OK).await;
+        let mut html = session.get(url, StatusCode::OK).await;
+        if url == "/system" {
+            // The images and storage section loads after the page, which a static server
+            // cannot answer: the page is written with the section loaded.
+            let section = session.get(StorageSection::PATH, StatusCode::OK).await;
+            html = Session::replace_section(&html, StorageSection::ID, &section);
+        }
         preview.write(&Preview::file_of("", url), label, &html);
     }
 
@@ -3131,6 +3152,18 @@ async fn ui_preview() {
         &Session::inject(&environment, "delete-result", &refused),
     );
     let system = session.get("/system", StatusCode::OK).await;
+    storage.set(Err(crate::orchestrator::InventoryError::Runtime(
+        RuntimeError::Unreachable {
+            socket: "/run/user/1000/podman/podman.sock".into(),
+            message: "connection refused".into(),
+        },
+    )));
+    let failed = session.get(StorageSection::PATH, StatusCode::OK).await;
+    preview.write(
+        "states/system-storage-failed.html",
+        "System: images and storage could not be read",
+        &Session::replace_section(&system, StorageSection::ID, &failed),
+    );
     let check = session.post("/system/check", &[]).await;
     preview.write(
         "states/system-update-available.html",

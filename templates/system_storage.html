@@ -1,0 +1,52 @@
+<section class="card storage-card" id="{{ Self::ID }}" aria-labelledby="storage-title" aria-live="polite">
+  <header class="card-head">
+    <h2 id="storage-title">Images &amp; storage{% if let Ok(view) = view %} <span class="card-count">· {{ view.images.len() }} images · {{ view.images_total }}</span>{% endif %}</h2>
+    <div class="storage-head-end">
+      {%- if let Ok(view) = view %}
+      <span class="card-note" title="{{ view.read_at }}">read {{ view.read_ago }} ago</span>
+      {%- endif %}
+    </div>
+  </header>
+  {%- match view %}
+  {%- when Ok(view) %}
+  <div class="storage-usage">
+    {{ view.bar }}
+    <ul class="storage-legend mono">
+      {%- for part in view.bar.parts %}
+      <li><span class="storage-swatch storage-{{ part.part }}" aria-hidden="true"></span>{{ part.part.name() }} {{ part.size }}</li>
+      {%- endfor %}
+      {%- if let Some(logs) = view.logs_elsewhere %}
+      <li>logs {{ logs }} <span class="muted">· on hoster's state dir, another filesystem</span></li>
+      {%- endif %}
+      <li class="storage-of">{{ view.of }}</li>
+    </ul>
+  </div>
+  {%- if view.images.is_empty() %}
+  <p class="card-body">podman's store holds no images.</p>
+  {%- else %}
+  <div class="table-scroll"><table class="list image-table">
+    <thead>
+      <tr><th scope="col">Image</th><th scope="col">State</th><th scope="col" class="num">Size</th><th scope="col">Created</th><th scope="col">Digest</th><th scope="col" class="storage-actions"><span class="visually-hidden">Actions</span></th></tr>
+    </thead>
+    <tbody>
+      {%- for image in view.images %}
+      <tr class="image-{{ image.state_class() }}{% if image.unused() %} image-unused{% endif %}" data-image="{{ image.id }}">
+        <td class="mono storage-ref">{% if image.references.is_empty() %}<span class="muted">&lt;none&gt;</span>{% else %}{% for reference in image.references %}<span>{{ reference }}</span>{% endfor %}{% endif %}</td>
+        <td class="mono storage-state">{{ image.state_text }}</td>
+        <td class="num nowrap">{{ image.size }}{% if let Some(shared) = image.shared %} <span class="muted" title="in layers other images use too">· {{ shared }} shared</span>{% endif %}</td>
+        <td class="mono nowrap">{% if let Some((ago, at)) = image.created %}<span class="muted" title="{{ at }}">{{ ago }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="mono nowrap storage-digest">{% if let Some((short, full)) = image.digest %}<span title="{{ full }}">{{ short }}</span>{% else %}<span title="{{ image.id }}">id {{ image.short_id }}</span>{% endif %}</td>
+        <td class="storage-actions"></td>
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table></div>
+  {%- endif %}
+  {%- when Err(error) %}
+  <div class="card-body storage-error">
+    <p class="flash flash-error" role="status">Cannot read podman's images and volumes: {{ error }}</p>
+    <button type="button" class="ghost" hx-get="{{ Self::PATH }}" hx-target="#{{ Self::ID }}" hx-swap="outerHTML">try again</button>
+  </div>
+  {%- endmatch %}
+  <p class="card-foot">Sizes are from podman's <code>system df</code>, read at most once a minute. Layers images share count once in the images' total. An image hoster pulled and no service keeps is removed at the next daily cleanup; hoster never removes the others on its own.</p>
+</section>

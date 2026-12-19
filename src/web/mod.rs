@@ -89,7 +89,7 @@ use self::settings::{
     EffectiveConfig, Notifications, Registries, RegistryControl, Settings, UpdatesSection,
 };
 use self::stacks::{StackControl, StackFile, Stacks};
-use self::system::{LocalHost, System};
+use self::system::{LocalHost, StorageFacts, StorageSection, System};
 use self::telemetry::Telemetry;
 use self::terminals::{Spool, Terminals};
 pub(crate) use self::ui::Tone;
@@ -273,6 +273,7 @@ impl WebApp {
                 .context("the admin origin is not a URL")?,
         );
         let updates = UpdatesSection::new(store.clone(), updates);
+        let storage: Arc<dyn StorageFacts> = orchestrator.clone();
         let mut app = WebApp::new(
             auth,
             &config.state_dir,
@@ -281,7 +282,9 @@ impl WebApp {
             Arc::new(orchestrator),
             Arc::new(registry),
             EffectiveConfig::from(config),
-            System::new(updater, shutdown, Arc::new(host)).with_logs(logs),
+            System::new(updater, shutdown, Arc::new(host))
+                .with_logs(logs)
+                .with_storage(storage, stats.resources().clone()),
             verifier,
             store,
             stats,
@@ -488,6 +491,7 @@ impl WebApp {
             .route("/system/check", post(System::check))
             .route("/system/update", post(System::update))
             .route("/system/version", get(System::version))
+            .route(StorageSection::PATH, get(System::storage))
             .route("/system/terminals/{id}/end", post(Terminals::end))
             .layer(Extension(self.system.clone()))
             .route(

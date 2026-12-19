@@ -129,6 +129,24 @@ impl ByteTotal {
     }
 }
 
+/// The sum of two totals: complete when both are.
+impl std::ops::Add for ByteTotal {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            complete: self.complete && other.complete,
+        }
+    }
+}
+
+impl std::iter::Sum for ByteTotal {
+    fn sum<I: Iterator<Item = Self>>(totals: I) -> Self {
+        totals.fold(Self::ZERO, std::ops::Add::add)
+    }
+}
+
 impl FromIterator<Option<u64>> for ByteTotal {
     fn from_iter<I: IntoIterator<Item = Option<u64>>>(sizes: I) -> Self {
         let mut total = Self::ZERO;
@@ -160,6 +178,21 @@ pub struct StorageTotals {
     /// every image hoster did not pull and no container uses. Layers only those images share
     /// are freed too but not counted, so this is a lower bound.
     pub reclaimable: ByteTotal,
+}
+
+impl StorageTotals {
+    /// Every image's bytes: the four states' own bytes and the shared layers once.
+    pub fn images(&self) -> ByteTotal {
+        [
+            self.in_use,
+            self.kept,
+            self.not_kept,
+            self.not_hosters,
+            self.shared,
+        ]
+        .into_iter()
+        .sum()
+    }
 }
 
 impl InventoryImage {
@@ -289,10 +322,7 @@ impl ImageInventory {
             not_hosters,
             shared,
             volumes: self.volumes.iter().map(|volume| volume.size).collect(),
-            reclaimable: ByteTotal {
-                bytes: not_kept.bytes.saturating_add(not_hosters.bytes),
-                complete: not_kept.complete && not_hosters.complete,
-            },
+            reclaimable: not_kept + not_hosters,
         }
     }
 

@@ -130,20 +130,19 @@ pub use event_log::{TerminalCloseReason, TerminalEvents};
 )]
 pub use exits::{ExitReason, MemoryLimit};
 pub use gc::GcSettings;
+pub use gc::KeepReason;
 #[allow(
     unused_imports,
-    reason = "the System page's images section reads the inventory in a later task"
+    reason = "named in the inventory's images; the UI reads them through its fields"
 )]
-pub use gc::{KeepReason, Keeper};
+pub use gc::Keeper;
 use inventory::InventoryCache;
+pub use inventory::{ByteTotal, ImageInventory, ImageState, InventoryError, InventoryImage};
 #[allow(
     unused_imports,
-    reason = "the System page's images section reads the inventory in a later task"
+    reason = "named in the inventory and its totals; the UI reads them through their fields"
 )]
-pub use inventory::{
-    ByteTotal, ImageInventory, ImageState, InventoryError, InventoryImage, ServiceName,
-    StorageTotals,
-};
+pub use inventory::{ServiceName, StorageTotals};
 use machine::Event;
 pub use notes::NoteKind;
 use plan::{Plan, SecretVersions};

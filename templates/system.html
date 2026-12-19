@@ -119,4 +119,11 @@
   {%- endif %}
 </section>
 {%- endif %}
+{%- if storage %}
+
+<section class="card storage-card" id="{{ StorageSection::ID }}" aria-labelledby="storage-title" hx-get="{{ StorageSection::PATH }}" hx-trigger="load" hx-swap="outerHTML">
+  <header class="card-head"><h2 id="storage-title">Images &amp; storage</h2></header>
+  <p class="card-body muted">Reading podman's images and volumes…</p>
+</section>
+{%- endif %}
 {% endblock %}

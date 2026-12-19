@@ -1,7 +1,9 @@
 //! The System page (ADR-0052): a version card (the running version with its target, schema and
 //! hoster's uptime, the installed current and previous versions), an update card for "check for
 //! updates" and "Apply update", the host's facts ([`HostFacts`], read on every render) and the
-//! log store's size, reach and losses ([`LogFacts`], ADR-0067, likewise).
+//! log store's size, reach and losses ([`LogFacts`], ADR-0067, likewise), and the images and
+//! storage section ([`StorageSection`], ADR-0078), loaded with htmx after the page because
+//! podman's `system df` can take seconds.
 //!
 //! - Checking asks GitHub only when the button is clicked (`POST /system/check`); the release
 //!   notes are shown as escaped preformatted text, never as HTML from the release body.
@@ -35,6 +37,7 @@ use super::terminals::{OpenTerminal, Terminals};
 use super::ui::Uptime;
 use crate::installation::Version;
 use crate::orchestrator::Operator;
+use crate::stats::ResourceUsage;
 use crate::supervisor::ShutdownRequest;
 use crate::update::{
     InstalledVersions, SourceError, UpdateCheck, UpdateError, UpdateOutcome, Updater,
@@ -50,6 +53,9 @@ struct Inner {
     host: Arc<dyn HostFacts>,
     /// The log store's figures; `None` leaves its card out (tests that do not need it).
     logs: Option<Arc<dyn LogFacts>>,
+    /// The image inventory and the resource sampler's disk figure; `None` leaves the images and
+    /// storage section out (tests that do not need it).
+    storage: Option<(Arc<dyn StorageFacts>, ResourceUsage)>,
     /// When this hoster started, for its uptime.
     started: SystemTime,
     /// Held while an update runs: a second one (a double submit, another tab) is refused
@@ -116,6 +122,7 @@ impl System {
             shutdown,
             host,
             logs: None,
+            storage: None,
             started: SystemTime::now(),
             updating: tokio::sync::Mutex::new(()),
         }))
@@ -126,6 +133,15 @@ impl System {
         Arc::get_mut(&mut self.0)
             .expect("set before the page is shared")
             .logs = Some(logs);
+        self
+    }
+
+    /// The same page with the images and storage section, showing the inventory of `images`
+    /// against the filesystem usage the resource sampler records in `resources`.
+    pub fn with_storage(mut self, images: Arc<dyn StorageFacts>, resources: ResourceUsage) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("set before the page is shared")
+            .storage = Some((images, resources));
         self
     }
 
@@ -199,8 +215,42 @@ impl System {
             },
             terminals: terminals.open_sessions(),
             max_terminals: Terminals::MAX_SESSIONS,
+            storage: system.0.storage.is_some(),
         })
         .into_response()
+    }
+
+    /// `GET /system/storage`: the images and storage section, which the page loads after it
+    /// has rendered (ADR-0078 §7). A failed read is the section with the error in it.
+    pub async fn storage(Extension(system): Extension<System>) -> Response {
+        let Some((images, resources)) = &system.0.storage else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let logs = async {
+            match &system.0.logs {
+                Some(logs) => Some(match logs.read().await {
+                    LogHealth::Open(figures) => figures.used_bytes,
+                    LogHealth::Unavailable(_) => None,
+                }),
+                None => None,
+            }
+        };
+        let (inventory, host, logs) = tokio::join!(images.inventory(), system.0.host.read(), logs);
+        let context = StorageContext {
+            disk: resources.host().latest().and_then(|sample| sample.disk),
+            storage_root: host
+                .engine
+                .and_then(|engine| engine.storage_root)
+                .map(|root| root.display().to_string()),
+            logs,
+            logs_elsewhere: host.data_disk.is_some(),
+        };
+        let inventory = inventory.map_err(|err| {
+            let message = Self::describe(&err);
+            tracing::warn!(error = %message, "reading podman's images and volumes failed");
+            message
+        });
+        Page(StorageSection::new(inventory, &context, SystemTime::now())).into_response()
     }
 
     /// `POST /system/check`: the latest stable release against the running version. This is
@@ -375,6 +425,8 @@ pub struct SystemPage {
     /// The open terminals (ADR-0076 §6), each with an End button.
     terminals: Vec<OpenTerminal>,
     max_terminals: usize,
+    /// Whether the images and storage section is loaded after the page.
+    storage: bool,
 }
 
 impl SystemPage {
@@ -413,14 +465,20 @@ pub struct Restarting {
 
 mod host;
 mod logs;
+mod storage;
 
 #[cfg(test)]
 pub use host::Facts;
 pub use host::{HostFacts, LocalHost};
 use logs::LogCard;
+#[cfg(test)]
+pub use logs::LogFigures;
+pub use logs::LogHealth;
 pub use logs::{LocalLogs, LogFacts, LogStoreState};
 #[cfg(test)]
-pub use logs::{LogFigures, LogHealth};
+pub use storage::FakeStorage;
+use storage::StorageContext;
+pub use storage::{StorageFacts, StorageSection};
 
 #[cfg(test)]
 mod tests;

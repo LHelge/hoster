@@ -2227,6 +2227,31 @@ dl.host-facts dt:last-of-type, dl.host-facts dd:last-of-type { border-bottom: 0;
 .log-card dd .meter { max-width: 320px; margin-top: 6px; }
 .log-losses-title { margin: 0; padding: 12px 18px 4px; border-top: 1px solid var(--divider); }
 .log-losses-none { margin: 0; padding: 4px 18px 14px; color: var(--muted); font: 12px/1.5 var(--mono); }
+/* Images & storage (src/web/system/storage.rs, ADR-0078): the storage bar, a server-drawn SVG
+   like the meter, its legend, and the image table. Not kept and not hoster's images are in the
+   unused tone (peach). */
+.storage-card { margin-top: 16px; max-width: 100%; }
+.storage-card > p.card-body { color: var(--muted); }
+.storage-head-end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.storage-usage { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; border-bottom: 1px solid var(--divider); }
+.storage-bar { display: block; width: 100%; height: 10px; border-radius: 5px; overflow: hidden; }
+.storage-track { fill: var(--border); }
+.storage-volumes { fill: var(--progress); background: var(--progress); }
+.storage-images { fill: var(--accent); background: var(--accent); }
+.storage-logs { fill: var(--p50); background: var(--p50); }
+.storage-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; padding: 0; color: var(--text-2); font-size: 12px; list-style: none; }
+.storage-legend li { display: flex; align-items: center; gap: 6px; }
+.storage-swatch { width: 10px; height: 10px; border-radius: 2px; }
+.storage-legend .storage-of { margin-left: auto; color: var(--muted); }
+table.image-table { min-width: 860px; }
+table.image-table td { font-size: 12px; }
+.storage-ref span { display: block; overflow-wrap: anywhere; }
+.storage-state { color: var(--text-2); }
+.image-unused .storage-state { color: var(--warn); }
+.storage-digest { color: var(--muted); font-size: 11px; }
+td.storage-actions, th.storage-actions { text-align: right; }
+.storage-error { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.storage-error > .flash { flex: 1 1 320px; margin: 0; }
 
 @media (max-width: 760px) {
   .version-card, .update-check { padding: 16px; }
@@ -2237,6 +2262,8 @@ dl.host-facts dt:last-of-type, dl.host-facts dd:last-of-type { border-bottom: 0;
   .log-card > .flash { margin: 12px 16px; }
   .log-losses-title { padding-inline: 16px; }
   .log-losses-none { padding-inline: 16px; }
+  .storage-usage { padding: 14px 16px; }
+  .storage-legend .storage-of { margin-left: 0; }
 }
 
 /* Certificates (src/web/certificates.rs) */
