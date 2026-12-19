@@ -88,7 +88,7 @@ use self::pages::{HostCard, ShellSource};
 use self::settings::{
     EffectiveConfig, Notifications, Registries, RegistryControl, Settings, UpdatesSection,
 };
-use self::stacks::{StackControl, StackFile, Stacks};
+use self::stacks::{StackControl, StackFile, Stacks, VolumeSizes};
 use self::system::{LocalHost, StorageFacts, StorageSection, System};
 use self::telemetry::Telemetry;
 use self::terminals::{Spool, Terminals};
@@ -401,6 +401,7 @@ impl WebApp {
             .route("/stacks/{name}/deploy", post(Stacks::deploy))
             .route("/stacks/{name}/remove", post(Stacks::remove))
             .route("/stacks/{name}/volumes/delete", post(Stacks::delete_volume))
+            .route(VolumeSizes::PATH, get(Stacks::volume_sizes))
             .route(
                 "/stacks/{name}/environment",
                 get(Stacks::environment).post(Stacks::save_secret),

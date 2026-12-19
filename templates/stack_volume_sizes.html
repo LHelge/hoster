@@ -1,0 +1,11 @@
+{%- match sizes %}
+{%- when Ok(sizes) %}
+{#- The placeholder that asked, without its trigger: htmx 4 skips the main swap when only
+    out-of-band content is left, which would leave the placeholder in place. -#}
+<div class="volume-sizes"></div>
+{%- for (name, size) in sizes %}
+<span class="volume-size" data-volume-size="{{ name }}" hx-swap-oob="outerHTML:[data-volume-size='{{ name }}']">{{ size }}</span>
+{%- endfor %}
+{%- when Err(error) %}
+<p class="card-foot card-error" role="status">Cannot read the volumes' sizes: {{ error }}</p>
+{%- endmatch %}

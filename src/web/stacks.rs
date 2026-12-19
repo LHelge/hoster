@@ -23,7 +23,8 @@
 //! is in `overview.rs`, under the header and tab bar every stack page shares (`frame.rs`), and
 //! its logs tab in `logs.rs`. The deployment history, live progress and "redeploy this one" are
 //! in `deployments.rs`. Deleting one kept volume from the danger zone (ADR-0077 §7) is in
-//! `volumes.rs`; stopping, starting and restarting one service from the services card
+//! `volumes.rs`, with the volumes' sizes the overview loads after it has rendered (ADR-0078 §7);
+//! stopping, starting and restarting one service from the services card
 //! (ADR-0077 §1–§5) in `controls.rs`.
 
 use std::collections::BTreeMap;
@@ -44,10 +45,10 @@ use super::auth::Session;
 use super::pages::{FlashKind, Layout, Page, Section, Shell};
 use super::terminals::Terminals;
 use crate::orchestrator::{
-    ApplyOutcome, ApplyPreview, CheckOutcome, CheckReport, DeployOutcome, Operator, Orchestrator,
-    OrchestratorError, RemoveOutcome, RemoveStack, SecretChange, StackSecret, StackStatus,
-    StackUpdates, StackVolume, StartOutcome, StopOutcome, UiEvent, UpdateChoice, UpdatePreview,
-    VolumeDeletion, WebhookDeploy, WebhookRead,
+    ApplyOutcome, ApplyPreview, CheckOutcome, CheckReport, DeployOutcome, ImageInventory,
+    InventoryError, Operator, Orchestrator, OrchestratorError, RemoveOutcome, RemoveStack,
+    SecretChange, StackSecret, StackStatus, StackUpdates, StackVolume, StartOutcome, StopOutcome,
+    UiEvent, UpdateChoice, UpdatePreview, VolumeDeletion, WebhookDeploy, WebhookRead,
 };
 use crate::runtime::ContainerRuntime;
 use crate::secrets::{Redactor, SecretError, SecretValue};
@@ -165,6 +166,14 @@ pub trait StackControl: Send + Sync + 'static {
         confirmation: &str,
         by: &Operator,
     ) -> Result<VolumeDeletion, OrchestratorError>;
+
+    /// The image inventory, with the volumes' sizes, when the cache holds one read in the last
+    /// minute; never waits on podman (ADR-0078 §7). See [`Orchestrator::cached_image_inventory`].
+    fn cached_inventory(&self) -> Option<Arc<ImageInventory>>;
+
+    /// The image inventory, from the cache or one read of podman's disk usage, which can take
+    /// seconds. See [`Orchestrator::image_inventory`].
+    async fn inventory(&self) -> Result<Arc<ImageInventory>, InventoryError>;
 
     /// See [`Orchestrator::rollback`].
     async fn rollback(
@@ -379,6 +388,14 @@ impl<R: ContainerRuntime> StackControl for Arc<Orchestrator<R>> {
         by: &Operator,
     ) -> Result<VolumeDeletion, OrchestratorError> {
         self.by(by).delete_volume(stack, volume, confirmation).await
+    }
+
+    fn cached_inventory(&self) -> Option<Arc<ImageInventory>> {
+        Orchestrator::cached_image_inventory(self)
+    }
+
+    async fn inventory(&self) -> Result<Arc<ImageInventory>, InventoryError> {
+        Orchestrator::image_inventory(self).await
     }
 
     async fn rollback(
@@ -1219,6 +1236,7 @@ pub use deployments::DeploymentView;
 pub(super) use list::{Ago, Condition, LastDeploy, RowTraffic, Standing, TrafficLine};
 pub(super) use overview::{StackView, UsageFeed};
 use updates::UpdatesCard;
+pub use volumes::VolumeSizes;
 
 #[cfg(test)]
 pub(super) mod tests;
