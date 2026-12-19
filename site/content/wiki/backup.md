@@ -93,9 +93,21 @@ podman volume export hoster-<stack>-<volume> --output ~/backups/hoster-<stack>-<
 
 `podman volume export` copies files as they are. For a database or anything else that writes
 continuously, consistency is the app's concern: stop the service first, or take a dump with the
-app's own tool and back up the dump instead. You can run the dump tool in a [[terminal]] in the
-admin UI and download the result, as the
+app's own tool and back up the dump instead. To stop it, press **stop** on its row of the stack
+overview's services card, export the volume, then press **start**
+([[overview#stopping-starting-and-restarting-a-service|Stopping a service]]). Stopping a service
+also stops the services that depend on it; start them again afterwards, one by one. You can run
+the dump tool in a [[terminal]] in the admin UI and download the result, as the
 [[backup#upgrading-postgres-to-a-new-major-version|Postgres upgrade below]] does with `pg_dump`.
+
+**Deleting a kept volume.** A volume that the stack file no longer mounts is kept, with its data.
+The stack overview's danger zone lists it under **Delete a kept volume**: type its podman name
+(`hoster-shop-pgdata`) and press **Delete volume**. Only a volume that neither the current stack
+file nor the revision last deployed declares can be deleted there; for any other, the row says
+why instead. hoster never forces the delete: it refuses while a deployment of the stack runs or
+is queued, and while a container still uses the volume, naming it (a stopped service's kept
+container counts). Removing the whole stack can still delete all of its volumes at once, behind
+the stack's name.
 
 # Restoring
 
@@ -151,7 +163,8 @@ A new PostgreSQL major version cannot use the data directory of an older one, so
 `postgres:18` to `postgres:19` in a stack file is not enough. On the old volume, the 19 image
 would set up a new, empty cluster next to the old data (images up to 17 refuse to start
 instead). The way through is a dump and a restore. Everything below happens in the admin
-UI, with a [[terminal]] and its file transfer, except deleting the old volume at the end.
+UI: the services card's **stop** and **start**, a [[terminal]] and its file transfer, and the
+danger zone to delete the old volume at the end.
 
 The example is the `db` service of the `shop` stack from the
 [[stack-format#3-2-worked-example-an-app-with-postgres-and-redis|stack format's worked example]],
@@ -174,12 +187,22 @@ and expect the volume at `/var/lib/postgresql`; 17 and older use `/var/lib/postg
 data directory itself (see the image's documentation on Docker Hub). The commands assume the
 image's defaults: the `postgres` system user, and no password asked on the local socket.
 
-**Plan the downtime.** hoster cannot pause a single service, so the app keeps running throughout.
-Anything it writes after the dump is lost, and between the switch to the new major and the end of
-the restore it sees an empty database. Pick a quiet time, or put the app in its own maintenance
-mode if it has one.
+**Plan the downtime.** The services that use the database, `app` and `worker`, are stopped from
+step 1 until step 7, so nothing writes to the database after the dump and nothing sees the new,
+empty one before the restore. Meanwhile `app`'s routes answer `503`. Pick a quiet time. If the
+upgrade takes longer than a day, hoster mails one reminder for each service still stopped
+([[notifications#which-events-send-mail|notifications]]).
 
-1. **Dump the old database.** Open a **terminal** on `db`'s row with **User** `postgres` and
+1. **Stop the app.** On the stack overview's services card, press **stop** on `app`'s row and
+   confirm, then the same on `worker`'s row
+   ([[overview#stopping-starting-and-restarting-a-service|Stopping a service]]). Nothing depends
+   on either of them, so each stops alone; the confirmation says so, and that `app`'s routes
+   answer 503 until you start it. Leave `db` and `cache` running: stopping `db` would stop `app`
+   and `worker` along with it, but the dump needs `db` running. Both rows now read "stopped" with
+   your login. Should CI deploy a new `app` image meanwhile, it is deployed and kept stopped, and
+   step 7 starts it.
+
+2. **Dump the old database.** Open a **terminal** on `db`'s row with **User** `postgres` and
    this **Command**:
 
    ```sh
@@ -190,23 +213,23 @@ mode if it has one.
    is not ended as idle during a long dump. `-v` prints one line per table, though: if a single
    table is so large that copying it takes over 30 minutes, run the dump detached instead, as
    [[terminal#long-running-jobs|Long-running jobs]] describes, and wait until it has finished
-   before step 3: the deploy stops the container and a detached job with it. When it finishes, the page says "The command exited
+   before step 4: the deploy stops the container and a detached job with it. When it finishes, the page says "The command exited
    with code 0." The dump goes into the old volume, outside the data directory: there it
-   survives the deploy in step 3 and stays with the old data until you delete the volume, so a
+   survives the deploy in step 4 and stays with the old data until you delete the volume, so a
    failed download can be tried again. `/tmp` would be in the container's own layer, which the
    deploy discards. (From 17 or older, the volume is the data directory itself: write the dump
-   to `/tmp/shop-17.dump` instead, and download it before step 3.)
+   to `/tmp/shop-17.dump` instead, and download it before step 4.)
 
    `pg_dump` copies one database and not the roles. If the app uses roles other than
    `POSTGRES_USER`, also run `pg_dumpall -U shop --roles-only -f /var/lib/postgresql/roles.sql`,
    move that file along with the dump, and replay it with `psql -U shop -d postgres -f
-   /tmp/roles.sql` before step 5.
+   /tmp/roles.sql` before step 6.
 
-2. **Download it.** On the same page's **Files** card (or `db`'s **files** page), download
+3. **Download it.** On the same page's **Files** card (or `db`'s **files** page), download
    `/var/lib/postgresql/shop-18.dump`. Keep this copy until the upgrade is done; it is also your
    backup.
 
-3. **Deploy the new major on a new volume.** Apply a new revision of the stack file with the new
+4. **Deploy the new major on a new volume.** Apply a new revision of the stack file with the new
    image, a **new volume name** and `init = true`:
 
    ```toml
@@ -231,43 +254,54 @@ mode if it has one.
    the bottom of the overview lists it by name. `init = true` is
    recommended for database services ([[terminal#a-database-service-should-use-init|why]]); the
    host needs podman's `catatonit` for it, which [[install|install.sh]] installs.
-   The step 1 session ended when `pg_dump` exited. If you have a shell open in `db`, the
-   preview says the deploy will end it; close it first. Wait for the deployment to go live.
+   `app` and `worker` stay stopped through the deploy: they depend on `db`, but only a running
+   service that depends on a stopped one is refused, not the other way round.
+   The step 2 session ended when `pg_dump` exited. If you have a shell open in `db`, the
+   preview says the deploy will end it; close it first. Wait for the deployment to go live. It
+   removes the old `db` container, so nothing uses the old volume from then on.
 
-4. **Upload the dump.** On `db`'s **files** page (the new generation is now the current one),
+5. **Upload the dump.** On `db`'s **files** page (the new generation is now the current one),
    upload `shop-18.dump` to the directory `/tmp`. The file is needed only until the restore has
    run, so the container's layer is the right place: the answer says it is in the container's
    own layer, and the next deploy of `db` removes it.
 
-5. **Restore.** Open a terminal on `db` with **User** `postgres` and the **Command**:
+6. **Restore.** Open a terminal on `db` with **User** `postgres` and the **Command**:
 
    ```sh
    pg_restore -v -U shop -d shop --clean --if-exists /tmp/shop-18.dump
    ```
 
-   `--clean --if-exists` drops what is already there before it restores it, in case the app
-   created its tables in the empty database meanwhile. `-v` keeps the session alive, with
-   step 1's caveat for a very large table. The page
+   Nothing has written to the new database, since `app` and `worker` are stopped;
+   `--clean --if-exists` drops whatever is there before restoring it, so the restore can be run
+   again after a failed attempt. `-v` keeps the session alive, with
+   step 2's caveat for a very large table. The page
    ends with the exit code: 0 means no errors. With errors, `pg_restore` goes on and exits 1;
    scroll back through the output for them.
 
-6. **Check.** Open a terminal on `db` with the user `postgres`, run `psql -U shop -d shop`,
-   look at the tables (`\dt`) and count the rows of a few that matter. Run `ANALYZE;`, since
-   `pg_restore` does not collect the planner's statistics. Then use the app. Remove the uploaded
-   dump with `rm /tmp/shop-18.dump` in the terminal if you need the space before the next deploy.
+7. **Check, then start the app.** Open a terminal on `db` with the user `postgres`, run
+   `psql -U shop -d shop`, look at the tables (`\dt`) and count the rows of a few that matter.
+   Run `ANALYZE;`, since `pg_restore` does not collect the planner's statistics. Then press
+   **start** on `app`'s row and on `worker`'s. Their dependencies, `db` and `cache`, run, so
+   Start is allowed; it starts each one's container and checks it, and the page says whether the
+   check passed. Then use the app. Remove the uploaded dump with `rm /tmp/shop-18.dump` in the
+   terminal if you need the space before the next deploy.
 
 **Going back.** Until you delete the old volume, applying the previous stack file again (image
-`postgres:18`, volume `pgdata`) returns to the data as it was at step 3, without anything
-written since.
+`postgres:18`, volume `pgdata`) returns to the data as it was at the dump, without anything
+written since step 7.
 
 **Deleting the old volume.** Once the app has run well on the new major for long enough that you
 will not go back, and you have kept the downloaded dump or taken a new backup, delete the old
-volume. The admin UI deletes volumes only together with the whole stack (the danger zone's
-"Also delete these volumes"), so delete this one on the host, as the `hoster` user:
+volume, and the dump of step 2 in it. In the danger zone at the bottom of the stack overview,
+**Delete a kept volume** lists `hoster-shop-pgdata`: type that name and press **Delete volume**.
+If its row shows a reason instead of the field, it cannot be deleted yet:
 
-```sh
-podman volume rm hoster-shop-pgdata
-```
+- "the current stack file mounts it": you applied the old stack file again;
+- "revision N, the one last deployed, still mounts it": the deployment of step 4 did not go
+  live. Deploy the active revision first.
+
+hoster also refuses while a deployment of the stack runs or is queued, and while a container
+still uses the volume, which it names. After step 4 none does.
 
 After that, applying or rolling back to a revision that still names `pgdata` creates it again,
 empty, and starts an empty Postgres 18 on it.

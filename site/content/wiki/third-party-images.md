@@ -343,7 +343,10 @@ A new major version of postgres can't start on an older version's data directory
 databases have the same rule. Re-resolving `postgres:17` stays on 17. Don't move to a new major
 with `latest` or by changing the tag in place. Instead:
 
-Do it when nobody uses the app: anything written between the dump and the restore is lost.
+Do it at a quiet time, and first stop the services that write to the database with **stop** on
+their rows of the stack overview ([[overview#stopping-starting-and-restarting-a-service|Stopping a service]]), so nothing is written between
+the dump and the restore. Leave the database running for the dump. [[backup#upgrading-postgres-to-a-new-major-version|Backing up]]
+walks through the same upgrade entirely in the admin UI.
 
 1. Dump the database through the running container, as the `hoster` user on the VPS.
    `podman ps --filter label=hoster.stack=tracker` names the container. Keep the dump, and see
@@ -354,17 +357,18 @@ Do it when nobody uses the app: anything written between the dump and the restor
    ```
 
 2. In the stack file, change the tag **and the volume's name** (`pgdata = …` to `pgdata18 = …`),
-   and apply. The new version starts on a new, empty volume, and the app may create an empty
-   schema in it. The old volume is kept: the stack's danger zone lists it, and applying the old
+   and apply. The new version starts on a new, empty volume; the stopped services stay
+   stopped through the deploy. The old volume is kept: the stack's danger zone lists it, and applying the old
    file goes back to it.
-3. Restore the dump into the new container, replacing whatever the app created:
+3. Restore the dump into the new container:
 
    ```sh
    podman exec -i <new db container> pg_restore -U tracker -d tracker --clean --if-exists < tracker-17.dump
    ```
 
-4. Check the app. Once it has run on the new version for a while, delete the old volume with
-   `podman volume rm hoster-tracker-pgdata`.
+4. Press **start** on the services you stopped, and check the app. Once it has run on the new
+   version for a while, delete the old volume in the stack's danger zone under **Delete a kept
+   volume**, typing `hoster-tracker-pgdata` ([[backup#volumes|Volumes]]).
 
 Read the image's release notes too: a major version sometimes moves its data directory or
 changes its defaults.

@@ -2,10 +2,10 @@
 id: xfj
 title: "Service controls: stop, start and restart one service; delete a kept volume"
 type: epic
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:05:08.199175226Z"
-updated: "2026-12-18T23:15:37.294710213Z"
+updated: "2026-12-19T03:59:52.548216795Z"
 tags:
   - orchestrator
   - web
@@ -76,3 +76,6 @@ One Rust task at a time. `xfj.3q` and `xfj.yr` both change `src/orchestrator/eng
 - ADR-0077 is accepted and indexed, `docs/architecture.md` matches, and the Postgres walkthrough uses Stop, Start and the UI volume delete.
 
 Not included: pause/unpause, scaling to several replicas, stopping or starting a whole stack in one action, scheduled stops, a CLI or API for these, deleting volumes the current stack file mounts, automatic rollback when a Start fails, a version bump or release post.
+
+## Correction (2026-12-19)
+Point 4 above says the zero-downtime replacement already exists as Redeploy. That is not so: a redeploy keeps a service whose digest and config are unchanged. See ADR-0077's Correction and the proposal `u2y`.
