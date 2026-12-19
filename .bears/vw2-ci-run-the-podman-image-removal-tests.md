@@ -1,13 +1,14 @@
 ---
 id: vw2
 title: "CI: run the podman image-removal tests"
-status: open
+status: done
 priority: P3
 created: "2026-12-19T12:19:26.185022999Z"
-updated: "2026-12-19T12:19:26.185022999Z"
+updated: "2026-12-19T14:02:55.941671966Z"
 tags:
   - ci
   - runtime
+attempts: 1
 ---
 
 ## Summary
