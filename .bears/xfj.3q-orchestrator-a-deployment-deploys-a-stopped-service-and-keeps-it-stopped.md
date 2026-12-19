@@ -1,15 +1,16 @@
 ---
 id: xfj.3q
 title: "Orchestrator: a deployment deploys a stopped service and keeps it stopped"
-status: open
+status: done
 priority: P1
 created: "2026-12-18T23:07:06.622854135Z"
-updated: "2026-12-18T23:07:06.622854135Z"
+updated: "2026-12-19T01:02:15.872988346Z"
 tags:
   - orchestrator
   - deploy
 depends_on:
   - xfj.9v
+attempts: 1
 ---
 
 ## Summary
@@ -25,11 +26,11 @@ A deploy while a service is stopped (a CI webhook with a new digest, an applied 
 - A service the deployment removes from the stack loses its mark at the commit (store task); its stopped container is removed with the rest.
 
 ## Acceptance
-- [ ] Orchestrator tests with the fake runtime: a new digest for a stopped service ends `Live`, the service is still stopped, no container of it was started or probed, the deployment's events name it as skipped, and Start then runs the new digest and passes; the same through an applied revision that changes its config, through `rollback`, and through the poller (no second deployment for the same digest afterwards); a mixed deployment (one stopped, one running start-first, one running stop-first) deploys the running ones with zero downtime as before; an abort leaves the stopped service stopped at its old pointer; a deployment targeting only what a stopped service already has is a `Noop`; a revision that drops a stopped service removes its container and mark; an apply, and a rollback, whose revision makes a running or a new service depend on a stopped one is rejected with the message naming both, and nothing is pulled or stored; Start of a new generation whose check fails is reported and not rolled back
-- [ ] `src/orchestrator/zero_downtime_tests.rs` still passes unchanged for stacks without stopped services
-- [ ] `TEST_HOSTER_PODMAN=1`: deploy a new digest to a stopped service on real podman, see no running container of it, Start, see the new generation running and healthy and the old container gone
-- [ ] Crash recovery (§5.4): a hoster restart in every state of such a deployment ends with the stopped service still stopped (extend the existing interrupted-deployment tests)
-- [ ] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
+- [x] Orchestrator tests with the fake runtime: a new digest for a stopped service ends `Live`, the service is still stopped, no container of it was started or probed, the deployment's events name it as skipped, and Start then runs the new digest and passes; the same through an applied revision that changes its config, through `rollback`, and through the poller (no second deployment for the same digest afterwards); a mixed deployment (one stopped, one running start-first, one running stop-first) deploys the running ones with zero downtime as before; an abort leaves the stopped service stopped at its old pointer; a deployment targeting only what a stopped service already has is a `Noop`; a revision that drops a stopped service removes its container and mark; an apply, and a rollback, whose revision makes a running or a new service depend on a stopped one is rejected with the message naming both, and nothing is pulled or stored; Start of a new generation whose check fails is reported and not rolled back
+- [x] `src/orchestrator/zero_downtime_tests.rs` still passes unchanged for stacks without stopped services
+- [x] `TEST_HOSTER_PODMAN=1`: deploy a new digest to a stopped service on real podman, see no running container of it, Start, see the new generation running and healthy and the old container gone
+- [x] Crash recovery (§5.4): a hoster restart in every state of such a deployment ends with the stopped service still stopped (extend the existing interrupted-deployment tests)
+- [x] `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test` pass
 
 ## References
 - ADR-0077 §2, §3; ADR-0017; ADR-0048; ADR-0056 Decision 2; ADR-0040; ADR-0041; ADR-0043; ADR-0061 (auto-updates)

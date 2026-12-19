@@ -947,6 +947,7 @@ impl From<OrchestratorError> for Outcome {
             | E::NotCancellable { .. }
             | E::NotDeployed { .. }
             | E::DependencyStopped { .. }
+            | E::StoppedDependency(_)
             | E::NoContainer { .. } => StatusCode::CONFLICT,
             E::Runtime(_) => StatusCode::BAD_GATEWAY,
             E::Secret(_) | E::Store(_) | E::Ports(_) => StatusCode::INTERNAL_SERVER_ERROR,

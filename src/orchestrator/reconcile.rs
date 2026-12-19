@@ -615,13 +615,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
 
         let pointers = self.store.services(stack).await?;
         let definition = self.committed_definition(stack).await?;
-        let marked: BTreeSet<Name> = self
-            .store
-            .stopped_services(stack)
-            .await?
-            .into_iter()
-            .filter_map(|mark| mark.service.parse().ok())
-            .collect();
+        let marked = self.marked(stack).await?;
         let (keep, old): (Vec<_>, Vec<_>) = containers
             .iter()
             .partition(|(generation, _)| is_current(&pointers, generation));

@@ -62,6 +62,7 @@ pub(crate) fn deployment(id: i64, state: DeploymentState) -> Deployment {
         updated_at: Timestamp::now(),
         committed_at: None,
         finished_at: state.is_terminal().then(Timestamp::now),
+        skipped: Vec::new(),
     }
 }
 
@@ -285,6 +286,7 @@ impl StackControl for FakeStacks {
             warnings: parsed.warnings,
             changed: self.changed.lock().unwrap().clone(),
             start_order: self.start_order.lock().unwrap().clone(),
+            kept_stopped: Vec::new(),
         })
     }
 
@@ -647,6 +649,7 @@ impl StackControl for FakeStacks {
                 Vec::new()
             },
             start_order: Vec::new(),
+            kept_stopped: Vec::new(),
         })
     }
 
@@ -718,6 +721,7 @@ impl StackControl for FakeStacks {
                 pins: Vec::new(),
                 changed: self.changed.lock().unwrap().clone(),
                 start_order: Vec::new(),
+                kept_stopped: Vec::new(),
             },
             revision: status.revision,
             file,
@@ -2434,6 +2438,7 @@ fn preview_lists_warnings_as_pre_flight_lines_with_their_source() {
         pins: Vec::new(),
         changed: vec!["web".into()],
         start_order: Vec::new(),
+        kept_stopped: Vec::new(),
     };
     let html = PreviewView::new(preview, toml.into(), None)
         .render()
@@ -2467,6 +2472,7 @@ fn preview_of_a_new_stack_says_so_and_lists_no_redeploy() {
         pins: Vec::new(),
         changed: Vec::new(),
         start_order: Vec::new(),
+        kept_stopped: Vec::new(),
     };
     let html = PreviewView::new(preview, NOTES.into(), None)
         .render()

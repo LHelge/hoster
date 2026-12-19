@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT service FROM deployment_skipped WHERE deployment_id = ? ORDER BY service",
+  "describe": {
+    "columns": [
+      {
+        "name": "service",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_skipped",
+            "name": "service"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fc80ffcb12c50e3e03664f2ebc53972663aca60d4a1317e13b33d75918a6e534"
+}

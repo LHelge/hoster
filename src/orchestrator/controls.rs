@@ -343,6 +343,17 @@ impl<R: ContainerRuntime> Orchestrator<R> {
             .collect())
     }
 
+    /// The services of `stack` the operator stopped: those with a stopped mark (ADR-0077 §1).
+    pub(super) async fn marked(&self, stack: &str) -> Result<BTreeSet<Name>> {
+        Ok(self
+            .store
+            .stopped_services(stack)
+            .await?
+            .into_iter()
+            .filter_map(|mark| mark.service.parse().ok())
+            .collect())
+    }
+
     /// Refuses a stack that does not exist, before its slot is taken.
     async fn known_stack(&self, stack: &str) -> Result<()> {
         if self.store.stack(stack).await?.is_none() {
@@ -377,13 +388,7 @@ impl<R: ContainerRuntime> Orchestrator<R> {
         let definition = definition
             .filter(|d| d.services.contains_key(&service_name))
             .ok_or_else(unknown_service)?;
-        let marked = self
-            .store
-            .stopped_services(stack)
-            .await?
-            .into_iter()
-            .filter_map(|mark| mark.service.parse().ok())
-            .collect();
+        let marked = self.marked(stack).await?;
         Ok(Subject {
             stack: stack_name,
             service: service_name,

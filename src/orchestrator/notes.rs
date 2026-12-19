@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::health::{Check, Elapsed, HealthStatus, ProbeOutput};
 use crate::stack::Name;
+use crate::store::Timestamp;
 
 /// A note the engine writes about its progress.
 pub(super) enum Note<'a> {
@@ -41,6 +42,15 @@ pub(super) enum Note<'a> {
     },
     /// `checking db with exec: pg_isready, declared in health.exec`.
     Checking { service: &'a Name, check: &'a Check },
+    /// `creating db without starting it: it is stopped` (ADR-0077 §3).
+    CreatingStopped(&'a Name),
+    /// `db: deployed, kept stopped (stopped by @octocat on 2026-12-19T09:30:00Z)`, or without
+    /// the login when the stop had none (ADR-0077 §3).
+    KeptStopped {
+        service: &'a Name,
+        by: Option<&'a str>,
+        at: Option<Timestamp>,
+    },
 }
 
 impl Note<'_> {
@@ -50,6 +60,8 @@ impl Note<'_> {
     const NEVER_RUN: &'static str = " has never run; ";
     const UNCHANGED_RUNNING: &'static str = " (unchanged) is running; ";
     const CHECKING: &'static str = "checking ";
+    const CREATING: &'static str = "creating ";
+    const KEPT_STOPPED: &'static str = ": deployed, kept stopped";
 }
 
 impl fmt::Display for Note<'_> {
@@ -97,6 +109,22 @@ impl fmt::Display for Note<'_> {
             Self::Checking { service, check } => {
                 write!(f, "{}{service} with {check:#}", Note::CHECKING)
             }
+            Self::CreatingStopped(service) => write!(
+                f,
+                "{}{service} without starting it: it is stopped",
+                Note::CREATING
+            ),
+            Self::KeptStopped { service, by, at } => {
+                write!(f, "{service}{}", Note::KEPT_STOPPED)?;
+                let at =
+                    at.map(|at| humantime::format_rfc3339_seconds(std::time::SystemTime::from(at)));
+                match (by, at) {
+                    (Some(by), Some(at)) => write!(f, " (stopped by @{by} on {at})"),
+                    (Some(by), None) => write!(f, " (stopped by @{by})"),
+                    (None, Some(at)) => write!(f, " (stopped on {at})"),
+                    (None, None) => Ok(()),
+                }
+            }
         }
     }
 }
@@ -128,13 +156,14 @@ impl TryFrom<&str> for NoteKind {
         if message.starts_with(Note::CHECKING) {
             return Ok(Self::Check);
         }
-        let wave = [Note::STARTING, Note::REPLACING]
+        let wave = [Note::STARTING, Note::REPLACING, Note::CREATING]
             .iter()
             .any(|prefix| message.starts_with(prefix))
             || [
                 Note::HEALTHY_AFTER,
                 Note::NEVER_RUN,
                 Note::UNCHANGED_RUNNING,
+                Note::KEPT_STOPPED,
             ]
             .iter()
             .any(|part| message.contains(part));
@@ -224,6 +253,29 @@ mod tests {
                     replaced: &db,
                 },
                 "starting app (unchanged) again: it exited while db was replaced",
+                NoteKind::Wave,
+            ),
+            (
+                Note::CreatingStopped(&db),
+                "creating db without starting it: it is stopped",
+                NoteKind::Wave,
+            ),
+            (
+                Note::KeptStopped {
+                    service: &db,
+                    by: Some("octocat"),
+                    at: Some(Timestamp::from_millis(1_797_672_600_000)),
+                },
+                "db: deployed, kept stopped (stopped by @octocat on 2026-12-19T09:30:00Z)",
+                NoteKind::Wave,
+            ),
+            (
+                Note::KeptStopped {
+                    service: &db,
+                    by: None,
+                    at: None,
+                },
+                "db: deployed, kept stopped",
                 NoteKind::Wave,
             ),
             (

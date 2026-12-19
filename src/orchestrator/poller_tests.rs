@@ -131,3 +131,39 @@ async fn first_sighting_of_a_service_that_runs_only_records() {
     assert_eq!(h.newest().await.id, webhook.id);
     assert_eq!(h.running("api").await, digest(1));
 }
+
+/// ADR-0077 §3: a new digest for a stopped tracked service is deployed and kept stopped, and
+/// since its pointer moved, the poller does not deploy the same digest again.
+#[tokio::test]
+async fn a_stopped_tracked_service_gets_the_new_digest_once_without_being_started() {
+    let h = harness().await;
+    let applied = h.apply(&tracked_notes()).await;
+    h.finish(applied.deployment.as_ref().unwrap()).await;
+    h.release(1);
+    let mut poller = h.poller();
+    poller.poll().await.unwrap();
+    assert_eq!(h.newest().await.state, DeploymentState::Live);
+    h.orchestrator.stop_service("notes", "api").await.unwrap();
+    h.runtime.take_starts();
+
+    h.release(2);
+    poller.poll().await.unwrap();
+    let deployed = h.newest().await;
+    assert_eq!(deployed.source, DeploymentSource::Poller);
+    assert_eq!(deployed.state, DeploymentState::Live, "{deployed:?}");
+    assert_eq!(deployed.skipped, ["api"]);
+    assert_eq!(h.running("api").await, digest(2));
+    assert!(h.runtime.take_starts().is_empty());
+    let tracked = h.orchestrator.tracked().await.unwrap();
+    assert_eq!(tracked[0].running, Some(digest(2).parse().unwrap()));
+
+    // Nothing more, from this poller or after a restart.
+    poller.poll().await.unwrap();
+    h.poller().poll().await.unwrap();
+    assert_eq!(h.newest().await.id, deployed.id);
+    assert!(h.runtime.take_starts().is_empty());
+    assert_eq!(
+        h.store.stopped_services("notes").await.unwrap()[0].service,
+        "api"
+    );
+}

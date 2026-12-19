@@ -273,6 +273,48 @@ async fn deployment_lifecycle_is_logged() {
     );
 }
 
+/// ADR-0077 §3: the services a deployment skips as stopped are recorded with it, in name
+/// order, replaced when it is re-planned, and go with it.
+#[tokio::test]
+async fn a_deployment_records_the_services_it_skips_as_stopped() {
+    let (_dir, store) = open().await;
+    store.add_revision("notes", "x").await.unwrap();
+    let d = deployment(&store, "notes").await;
+    assert!(d.skipped.is_empty());
+
+    store
+        .set_skipped(d.id, &["web".into(), "api".into()])
+        .await
+        .unwrap();
+    let read = store.deployment(d.id).await.unwrap().unwrap();
+    assert_eq!(read.skipped, ["api", "web"]);
+    assert_eq!(
+        store.deployments("notes", 1).await.unwrap()[0].skipped,
+        ["api", "web"]
+    );
+    store.set_skipped(d.id, &["web".into()]).await.unwrap();
+    assert_eq!(
+        store.deployment(d.id).await.unwrap().unwrap().skipped,
+        ["web"]
+    );
+    store.set_skipped(d.id, &[]).await.unwrap();
+    assert!(
+        store
+            .deployment(d.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .skipped
+            .is_empty()
+    );
+
+    let unknown = DeploymentId::from(999);
+    assert!(matches!(
+        store.set_skipped(unknown, &["web".into()]).await,
+        Err(StoreError::UnknownDeployment(id)) if id == unknown
+    ));
+}
+
 #[tokio::test]
 async fn unknown_stack_and_deployment_are_errors() {
     let (_dir, store) = open().await;
@@ -2094,6 +2136,7 @@ mod migrations {
                 (2, 'notes', 1, 2, 'pulling', 'ui', 2, 2, NULL, NULL, NULL, NULL, NULL, NULL,
                 NULL, NULL);
         INSERT INTO deployment_targets VALUES (1, 'api', 'sha256:aa');
+        INSERT INTO deployment_skipped VALUES (1, 'api');
         INSERT INTO deployment_events (deployment_id, from_state, to_state, message, at)
             VALUES (1, NULL, 'pending', NULL, 1), (2, NULL, 'pending', NULL, 2);
         INSERT INTO services VALUES ('notes', 'api', 1, 'sha256:aa', 'cfg', 1, 1);
